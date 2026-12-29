@@ -70,18 +70,12 @@ impl HighlightColor {
     }
 
     /// The palette colour closest to an RGB value.
-    pub fn nearest([r, g, b]: [u8; 3]) -> Self {
-        let distance = |c: &Self| {
-            let (cr, cg, cb) = c.swatch_rgb();
-            [(r, cr), (g, cg), (b, cb)]
-                .into_iter()
-                .map(|(a, b)| (f64::from(a) - b * 255.0).powi(2))
-                .sum::<f64>()
+    pub fn nearest(rgb: [u8; 3]) -> Self {
+        let far = |c: [u8; 3]| -> i32 {
+            c.iter().zip(rgb).map(|(a, b)| (i32::from(*a) - i32::from(b)).pow(2)).sum()
         };
-        Self::ALL
-            .into_iter()
-            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
-            .unwrap_or_default()
+        let distance = |c: &Self| far(c.rgb()).min(far(crate::mark::highlight_ink(c.rgb())));
+        Self::ALL.into_iter().min_by_key(distance).unwrap_or_default()
     }
 
     pub fn rgb(self) -> [u8; 3] {

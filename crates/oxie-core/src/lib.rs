@@ -8,6 +8,7 @@ pub mod fill_text;
 pub mod form;
 pub mod geometry;
 pub mod layout;
+pub mod mark;
 pub mod notes_export;
 pub mod page_range;
 pub mod redact;
@@ -62,6 +63,7 @@ pub use geometry::{
     ViewportRect, page_to_pdf_point, page_to_pdf_rect, pdf_to_page_point, pdf_to_page_rect,
 };
 pub use layout::{LayoutConfig, LayoutEngine, PageLayout};
+pub use mark::{MarkStyle, highlight_ink};
 pub use notes_export::{ExportedNote, NotesSection, notes_to_docx, notes_to_markdown};
 pub use page_range::{parse_page_ranges, parse_split_groups, split_every_n};
 pub use shape::{Shape, ShapeFill, ShapeKind, ShapeStyle, evened};

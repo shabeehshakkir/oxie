@@ -53,6 +53,7 @@ pub const FPDF_ANNOT_UNDERLINE: FPDF_ANNOTATION_SUBTYPE = 10;
 pub const FPDF_ANNOT_STRIKEOUT: FPDF_ANNOTATION_SUBTYPE = 12;
 pub const FPDF_ANNOT_FREETEXT: FPDF_ANNOTATION_SUBTYPE = 3;
 pub const FPDF_ANNOT_STAMP: FPDF_ANNOTATION_SUBTYPE = 13;
+pub const FPDF_ANNOT_SQUIGGLY: FPDF_ANNOTATION_SUBTYPE = 11;
 pub const FPDF_ANNOT_INK: FPDF_ANNOTATION_SUBTYPE = 15;
 pub const FPDF_ANNOT_WIDGET: FPDF_ANNOTATION_SUBTYPE = 20;
 pub const FPDF_ANNOT_FLAG_PRINT: c_int = 1 << 2;
@@ -478,6 +479,7 @@ pub struct PdfiumFns {
     pub FPDFPageObj_SetStrokeColor:
         unsafe extern "C" fn(FPDF_PAGEOBJECT, c_uint, c_uint, c_uint, c_uint) -> FPDF_BOOL,
     pub FPDFPageObj_SetStrokeWidth: unsafe extern "C" fn(FPDF_PAGEOBJECT, c_float) -> FPDF_BOOL,
+    pub FPDFPageObj_SetBlendMode: unsafe extern "C" fn(FPDF_PAGEOBJECT, *const c_char),
     pub FPDFPageObj_SetLineCap: unsafe extern "C" fn(FPDF_PAGEOBJECT, c_int) -> FPDF_BOOL,
     pub FPDFPageObj_SetLineJoin: unsafe extern "C" fn(FPDF_PAGEOBJECT, c_int) -> FPDF_BOOL,
     pub FPDFPageObj_SetDashArray:
@@ -744,6 +746,7 @@ impl PdfiumLib {
             FPDFPageObj_SetFillColor: sym!(FPDFPageObj_SetFillColor),
             FPDFPageObj_SetStrokeColor: sym!(FPDFPageObj_SetStrokeColor),
             FPDFPageObj_SetStrokeWidth: sym!(FPDFPageObj_SetStrokeWidth),
+            FPDFPageObj_SetBlendMode: sym!(FPDFPageObj_SetBlendMode),
             FPDFPageObj_SetLineCap: sym!(FPDFPageObj_SetLineCap),
             FPDFPageObj_SetLineJoin: sym!(FPDFPageObj_SetLineJoin),
             FPDFPageObj_SetDashArray: sym!(FPDFPageObj_SetDashArray),

@@ -12,16 +12,16 @@ use lopdf::{
     StringFormat,
 };
 use oxie_core::{
-    EncryptOptions, EngineError, PageIndex, PageRect, PageSize, PageText, RedactionRegion, ScrubOptions,
+    EncryptOptions, EngineError, PageFrame, PageIndex, PageRect, PageSize, PageText, RedactionRegion, ScrubOptions,
     ScrubReport, TextChar, rects_intersect,
 };
 
 use crate::bindings::{
     FPDF_DOCUMENT, FPDF_PAGE, FPDFBitmap_BGRA, FS_RECTF, PdfiumLib,
 };
-use crate::edit::page_box_origin_and_height;
 use crate::redact_content::Area;
 use crate::render::render_page_content;
+use crate::signature::page_frame;
 
 /// Read `N` cryptographically random bytes from `/dev/urandom`.
 fn read_os_random<const N: usize>() -> Result<[u8; N], EngineError> {
@@ -251,33 +251,6 @@ pub fn encrypt_pdf_bytes(bytes: &[u8], opts: &EncryptOptions) -> Result<Vec<u8>,
     Ok(out)
 }
 
-/// Convert PDF user-space bounds `(l, b, r, t)` into top-down page space.
-fn pdf_bounds_to_page_rect(
-    l: f32,
-    b: f32,
-    r: f32,
-    t: f32,
-    ox: f32,
-    oy: f32,
-    box_h: f32,
-) -> PageRect {
-    let min_x = l.min(r) - ox;
-    let max_x = l.max(r) - ox;
-    let min_y_pdf = b.min(t);
-    let max_y_pdf = b.max(t);
-    let y = box_h - (max_y_pdf - oy);
-    PageRect::new(min_x, y, max_x - min_x, max_y_pdf - min_y_pdf)
-}
-
-/// Convert a top-down `PageRect` into PDF user-space `(left, bottom, right, top)`.
-fn page_rect_to_pdf(r: PageRect, ox: f32, oy: f32, box_h: f32) -> (f32, f32, f32, f32) {
-    let left = r.x + ox;
-    let right = r.right() + ox;
-    let top = (box_h - r.y) + oy;
-    let bottom = (box_h - r.bottom()) + oy;
-    (left.min(right), bottom.min(top), left.max(right), bottom.max(top))
-}
-
 /// Replace the page with a picture of itself in which `rects` are black. Nothing of the original
 /// text or images is left.
 fn flatten_page(
@@ -287,7 +260,7 @@ fn flatten_page(
     page_size: PageSize,
     rects: &[PageRect],
 ) -> Result<(), EngineError> {
-    let (ox, oy, box_h) = page_box_origin_and_height(lib, page, page_size);
+    let frame = page_frame(lib, page, page_size);
 
     // 1. Remove annotations intersecting any redaction region.
     let annot_count = unsafe { (lib.fns.FPDFPage_GetAnnotCount)(page) };
@@ -307,7 +280,7 @@ fn flatten_page(
         if ok == 0 {
             continue;
         }
-        let annot_rect = pdf_bounds_to_page_rect(r.left, r.bottom, r.right, r.top, ox, oy, box_h);
+        let annot_rect = frame.rect_from_pdf([r.left, r.bottom, r.right, r.top]);
         if rects.iter().any(|&rr| rects_intersect(annot_rect, rr)) {
             unsafe {
                 (lib.fns.FPDFPage_RemoveAnnot)(page, annot_idx);
@@ -383,8 +356,8 @@ fn flatten_page(
                 0.0,
                 0.0,
                 page_size.height_pt as f64,
-                ox as f64,
-                oy as f64,
+                frame.left as f64,
+                frame.bottom as f64,
             )
         };
         let ok_ins = if ok_bmp != 0 && ok_mat != 0 {
@@ -437,12 +410,9 @@ pub(crate) fn pdf_areas(
         if page.is_null() {
             return Err(EngineError::PageOutOfRange(index.0));
         }
-        let (ox, oy, box_h) = page_box_origin_and_height(lib, page, page_sizes[index.as_usize()]);
+        let frame = page_frame(lib, page, page_sizes[index.as_usize()]);
         unsafe { (lib.fns.FPDF_ClosePage)(page) };
-        let areas = rects.iter().map(|&r| {
-            let (l, b, r, t) = page_rect_to_pdf(r, ox, oy, box_h);
-            [l, b, r, t].map(f64::from)
-        });
+        let areas = rects.iter().map(|&r| frame.rect_to_pdf(r).map(f64::from));
         out.insert(index, areas.collect());
     }
     Ok(out)
@@ -524,14 +494,18 @@ pub(crate) fn flatten_pages(
         if page.is_null() {
             return Err(EngineError::PageOutOfRange(index.0));
         }
-        // The regions are measured on the page before it is turned.
+        let shown = page_frame(lib, page, page_sizes[index.as_usize()]);
         let turn = unsafe { (lib.fns.FPDFPage_GetRotation)(page) };
         let mut size = page_sizes[index.as_usize()];
         if turn % 2 != 0 {
             size = PageSize::new(size.height_pt, size.width_pt);
         }
         unsafe { (lib.fns.FPDFPage_SetRotation)(page, 0) };
-        let result = flatten_page(lib, doc, page, size, &by_page[&index]);
+        // The page is drawn before it is turned, so the regions have to be too.
+        let flat = PageFrame { quarter_turns: 0, ..shown };
+        let rects: Vec<PageRect> =
+            by_page[&index].iter().map(|&r| flat.rect_from_pdf(shown.rect_to_pdf(r))).collect();
+        let result = flatten_page(lib, doc, page, size, &rects);
         unsafe {
             (lib.fns.FPDFPage_SetRotation)(page, turn);
             (lib.fns.FPDF_ClosePage)(page);

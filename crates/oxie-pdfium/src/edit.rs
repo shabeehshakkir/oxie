@@ -8,58 +8,23 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxie_core::{
     AutoCropMode, BASELINE_DROP, CheckStyle, DocumentCommand, EngineError, FILL_INSET_PT,
-    FILL_LINE_HEIGHT, InvalidationScope, MarkupKind, PageIndex, PagePoint, PageRect, PageRotation,
+    FILL_LINE_HEIGHT, InvalidationScope, MarkStyle, MarkupKind, PageFrame, PageIndex, PagePoint, PageRect, PageRotation,
     PageSize, comb_characters, comb_font_size, compute_move_pages_dest, detect_content_bounds_bgra,
     fit_text, union_content_bounds, unrotate_page_rect,
 };
 
 use crate::bindings::{
-    FPDF_ANNOT_FLAG_PRINT, FPDF_ANNOT_FREETEXT, FPDF_ANNOT_STAMP, FPDF_ANNOT_HIGHLIGHT, FPDF_ANNOT_INK, FPDF_ANNOT_LINK, FPDF_ANNOT_WIDGET,
+    FPDF_ANNOT_FLAG_PRINT, FPDF_ANNOT_FREETEXT, FPDF_ANNOT_STAMP, FPDF_ANNOT_HIGHLIGHT, FPDF_ANNOT_INK, FPDF_ANNOT_LINK, FPDF_ANNOT_SQUIGGLY, FPDF_ANNOT_WIDGET,
     FPDF_ANNOT_STRIKEOUT, FPDF_ANNOT_TEXT, FPDF_ANNOT_UNDERLINE, FPDF_DOCUMENT,
     FPDF_FILEWRITE, FPDF_FILLMODE_NONE, FPDF_FILLMODE_WINDING, FPDF_FORMHANDLE,
     FPDF_NO_INCREMENTAL, FPDF_PAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_TEXT, FPDF_PAGEOBJECT,
     FPDF_TEXTRENDERMODE_INVISIBLE, FPDFANNOT_COLORTYPE_Color, FPDFBitmap_BGRA, FS_MATRIX,
     FS_POINTF, FS_QUADPOINTSF, FS_RECTF, FS_SIZEF, PdfiumLib, encode_utf16le_nul,
 };
-use crate::markup::{find_markup, recolor};
+use crate::markup::{draw_turned_lines, find_markup, place_styled, recolor};
 use crate::{shape, signature};
 
 const LINECAP_ROUND: i32 = 1;
-
-/// Returns `(origin_x, origin_y, box_height)` in PDF user space for mapping top-down
-/// page-space coordinates back to PDF user space (handles non-zero `/CropBox`).
-pub(crate) fn page_box_origin_and_height(
-    lib: &PdfiumLib,
-    page: FPDF_PAGE,
-    page_size: PageSize,
-) -> (f32, f32, f32) {
-    let mut bbox = FS_RECTF {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-    if unsafe { (lib.fns.FPDF_GetPageBoundingBox)(page, &mut bbox) } != 0 {
-        let h = (bbox.top - bbox.bottom).abs();
-        if h > 0.1 {
-            return (bbox.left.min(bbox.right), bbox.bottom.min(bbox.top), h);
-        }
-    }
-    (0.0, 0.0, page_size.height_pt)
-}
-
-fn page_point_to_pdf(pt: PagePoint, ox: f32, oy: f32, box_h: f32) -> (f32, f32) {
-    (pt.x + ox, (box_h - pt.y) + oy)
-}
-
-/// Returns `(left, bottom, right, top)` in PDF user space.
-fn page_rect_to_pdf(r: PageRect, ox: f32, oy: f32, box_h: f32) -> (f32, f32, f32, f32) {
-    let left = r.x + ox;
-    let right = r.right() + ox;
-    let top = (box_h - r.y) + oy;
-    let bottom = (box_h - r.bottom()) + oy;
-    (left.min(right), bottom.min(top), left.max(right), bottom.max(top))
-}
 
 fn refresh_page_sizes(lib: &PdfiumLib, doc: FPDF_DOCUMENT, page_sizes: &mut Vec<PageSize>) {
     let count = unsafe { (lib.fns.FPDF_GetPageCount)(doc) }.max(0);
@@ -84,7 +49,7 @@ fn load_page_for_edit(
     doc: FPDF_DOCUMENT,
     page_index: PageIndex,
     page_sizes: &[PageSize],
-) -> Result<(FPDF_PAGE, PageSize, f32, f32, f32), EngineError> {
+) -> Result<(FPDF_PAGE, PageSize, PageFrame), EngineError> {
     let size = page_sizes
         .get(page_index.as_usize())
         .copied()
@@ -93,11 +58,20 @@ fn load_page_for_edit(
     if page.is_null() {
         return Err(EngineError::PageOutOfRange(page_index.0));
     }
-    let (ox, oy, box_h) = page_box_origin_and_height(lib, page, size);
-    Ok((page, size, ox, oy, box_h))
+    Ok((page, size, signature::page_frame(lib, page, size)))
 }
 
-fn set_annot_contents(lib: &PdfiumLib, annot: *mut c_void, note: &str) {
+/// Matrix that puts something at a spot of `PageFrame::upright_rect`, standing upright.
+fn upright_at(frame: &PageFrame, x: f32, y: f32) -> FS_MATRIX {
+    let [a, b, c, d, e, f] = frame.upright();
+    FS_MATRIX { a, b, c, d, e: a * x + c * y + e, f: b * x + d * y + f }
+}
+
+fn rect_to_pdf(frame: &PageFrame, r: PageRect) -> (f32, f32, f32, f32) {
+    frame.rect_to_pdf(r).into()
+}
+
+pub(crate) fn set_annot_contents(lib: &PdfiumLib, annot: *mut c_void, note: &str) {
     let trimmed = note.trim();
     if trimmed.is_empty() {
         return;
@@ -139,8 +113,8 @@ pub fn text_to_replace(
     page: PageIndex,
     rect: PageRect,
 ) -> Result<(Option<PrintedStyle>, bool), EngineError> {
-    let (page, _, ox, oy, box_h) = load_page_for_edit(lib, doc, page, page_sizes)?;
-    let area = page_rect_to_pdf(rect, ox, oy, box_h);
+    let (page, _, frame) = load_page_for_edit(lib, doc, page, page_sizes)?;
+    let area = rect_to_pdf(&frame, rect);
     let mut in_annotation = false;
     remove_annots(lib, page, &[FPDF_ANNOT_FREETEXT], |a| {
         in_annotation |= is_centred_in(a, area);
@@ -215,6 +189,7 @@ pub fn apply_command_to_doc(
         DocumentCommand::AddMarkup {
             page: page_idx,
             kind,
+            style,
             rects,
             color,
             note,
@@ -222,9 +197,16 @@ pub fn apply_command_to_doc(
             if rects.is_empty() {
                 return Err(EngineError::Edit("no text selection to mark up".to_string()));
             }
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            if *kind == MarkupKind::Highlight && *style != MarkStyle::Plain {
+                let drawn = place_styled(lib, page, &frame, *style, rects, *color, note);
+                unsafe { (lib.fns.FPDF_ClosePage)(page) };
+                drawn?;
+                return Ok(("Add Highlight".to_string(), InvalidationScope::SinglePage(*page_idx)));
+            }
             let subtype = match kind {
                 MarkupKind::Highlight => FPDF_ANNOT_HIGHLIGHT,
+                MarkupKind::Underline if *style == MarkStyle::Wavy => FPDF_ANNOT_SQUIGGLY,
                 MarkupKind::Underline => FPDF_ANNOT_UNDERLINE,
                 MarkupKind::Strikeout => FPDF_ANNOT_STRIKEOUT,
             };
@@ -239,22 +221,15 @@ pub fn apply_command_to_doc(
             let mut union_t = f32::NEG_INFINITY;
 
             for r in rects {
-                let (l, b, ri, t) = page_rect_to_pdf(*r, ox, oy, box_h);
+                let (l, b, ri, t) = rect_to_pdf(&frame, *r);
                 union_l = union_l.min(l);
                 union_b = union_b.min(b);
                 union_r = union_r.max(ri);
                 union_t = union_t.max(t);
                 // PDF spec 12.5.6.2 QuadPoints order: top-left, top-right, bottom-left, bottom-right.
-                let quad = FS_QUADPOINTSF {
-                    x1: l,
-                    y1: t,
-                    x2: ri,
-                    y2: t,
-                    x3: l,
-                    y3: b,
-                    x4: ri,
-                    y4: b,
-                };
+                let ((x1, y1), (x2, y2)) = (frame.to_pdf(r.x, r.y), frame.to_pdf(r.right(), r.y));
+                let ((x3, y3), (x4, y4)) = (frame.to_pdf(r.x, r.bottom()), frame.to_pdf(r.right(), r.bottom()));
+                let quad = FS_QUADPOINTSF { x1, y1, x2, y2, x3, y3, x4, y4 };
                 unsafe { (lib.fns.FPDFAnnot_AppendAttachmentPoints)(annot, &quad) };
             }
             let rect = FS_RECTF {
@@ -277,6 +252,7 @@ pub fn apply_command_to_doc(
             }
             set_annot_contents(lib, annot, note);
             unsafe {
+                draw_turned_lines(lib, annot, &frame, *color);
                 (lib.fns.FPDFPage_CloseAnnot)(annot);
                 (lib.fns.FPDF_ClosePage)(page);
             }
@@ -295,19 +271,14 @@ pub fn apply_command_to_doc(
             if note.trim().is_empty() {
                 return Err(EngineError::Edit("note text cannot be empty".to_string()));
             }
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let (px, py) = page_point_to_pdf(*point, ox, oy, box_h);
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let [left, bottom, right, top] = frame.rect_to_pdf(PageRect::new(point.x, point.y, 24.0, 24.0));
             let annot = unsafe { (lib.fns.FPDFPage_CreateAnnot)(page, FPDF_ANNOT_TEXT) };
             if annot.is_null() {
                 unsafe { (lib.fns.FPDF_ClosePage)(page) };
                 return Err(EngineError::Edit("failed to create note annotation".to_string()));
             }
-            let rect = FS_RECTF {
-                left: px,
-                bottom: py - 24.0,
-                right: px + 24.0,
-                top: py,
-            };
+            let rect = FS_RECTF { left, top, right, bottom };
             unsafe {
                 (lib.fns.FPDFAnnot_SetColor)(
                     annot,
@@ -339,8 +310,7 @@ pub fn apply_command_to_doc(
             if valid_strokes.is_empty() {
                 return Err(EngineError::Edit("ink stroke needs at least two points".to_string()));
             }
-            let (page, size, ..) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let frame = signature::page_frame(lib, page, size);
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
             let annot = unsafe { (lib.fns.FPDFPage_CreateAnnot)(page, FPDF_ANNOT_INK) };
             if annot.is_null() {
                 unsafe { (lib.fns.FPDF_ClosePage)(page) };
@@ -438,8 +408,8 @@ pub fn apply_command_to_doc(
             if text.trim().is_empty() {
                 return Err(EngineError::Edit("text cannot be empty".to_string()));
             }
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let (base_x, base_y) = page_point_to_pdf(*point, ox, oy, box_h);
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let (base_x, _, _, base_y) = frame.upright_rect(PageRect::new(point.x, point.y, 0.0, 0.0));
             let font_name = CString::new("Helvetica").expect("valid font");
             let size = font_size_pt.clamp(6.0, 144.0);
             let mut inserted = 0usize;
@@ -459,14 +429,7 @@ pub fn apply_command_to_doc(
                     unsafe { (lib.fns.FPDFPageObj_Destroy)(obj) };
                     continue;
                 }
-                let matrix = FS_MATRIX {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e: base_x,
-                    f: base_y - (idx as f32) * size * 1.25 - size * 0.85,
-                };
+                let matrix = upright_at(&frame, base_x, base_y - (idx as f32) * size * 1.25 - size * 0.85);
                 unsafe {
                     (lib.fns.FPDFPageObj_SetFillColor)(
                         obj,
@@ -502,15 +465,15 @@ pub fn apply_command_to_doc(
             color,
             note,
         } => {
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let annot = find_markup(lib, page, (ox, oy, box_h), *kind, *bounds)
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let annot = find_markup(lib, page, &frame, *kind, *bounds)
                 .map(|i| unsafe { (lib.fns.FPDFPage_GetAnnot)(page, i) })
                 .filter(|a| !a.is_null());
             if let Some(annot) = annot {
                 let text = encode_utf16le_nul(note.trim());
                 unsafe {
                     if let Some(color) = color {
-                        recolor(lib, annot, *color);
+                        recolor(lib, annot, &frame, *color);
                     }
                     (lib.fns.FPDFAnnot_SetStringValue)(annot, c"Contents".as_ptr(), text.as_ptr());
                     (lib.fns.FPDFPage_CloseAnnot)(annot);
@@ -531,8 +494,8 @@ pub fn apply_command_to_doc(
             kind,
             bounds,
         } => {
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let removed = find_markup(lib, page, (ox, oy, box_h), *kind, *bounds)
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let removed = find_markup(lib, page, &frame, *kind, *bounds)
                 .is_some_and(|i| unsafe { (lib.fns.FPDFPage_RemoveAnnot)(page, i) } != 0);
             unsafe { (lib.fns.FPDF_ClosePage)(page) };
             if removed {
@@ -568,8 +531,7 @@ pub fn apply_command_to_doc(
             page: page_idx,
             point,
         } => {
-            let (page, size, ..) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let frame = signature::page_frame(lib, page, size);
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
             let (px, py) = frame.to_pdf(point.x, point.y);
             let count = unsafe { (lib.fns.FPDFPage_GetAnnotCount)(page) };
             let mut removed = false;
@@ -890,7 +852,7 @@ pub fn apply_command_to_doc(
             if form_handle.is_null() {
                 return Err(EngineError::Edit("form environment unavailable".to_string()));
             }
-            let (page, _sz, _ox, _oy, _box_h) =
+            let (page, ..) =
                 load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
             unsafe { (lib.fns.FORM_OnAfterLoadPage)(page, form_handle) };
             let annot = unsafe { (lib.fns.FPDFPage_GetAnnot)(page, *annot_index as c_int) };
@@ -936,7 +898,7 @@ pub fn apply_command_to_doc(
             if form_handle.is_null() {
                 return Err(EngineError::Edit("form environment unavailable".to_string()));
             }
-            let (page, _sz, _ox, _oy, _box_h) =
+            let (page, ..) =
                 load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
             unsafe { (lib.fns.FORM_OnAfterLoadPage)(page, form_handle) };
             let annot = unsafe { (lib.fns.FPDFPage_GetAnnot)(page, *annot_index as c_int) };
@@ -985,7 +947,7 @@ pub fn apply_command_to_doc(
             if form_handle.is_null() {
                 return Err(EngineError::Edit("form environment unavailable".to_string()));
             }
-            let (page, _sz, _ox, _oy, _box_h) =
+            let (page, ..) =
                 load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
             unsafe { (lib.fns.FORM_OnAfterLoadPage)(page, form_handle) };
             let annot = unsafe { (lib.fns.FPDFPage_GetAnnot)(page, *annot_index as c_int) };
@@ -1030,15 +992,16 @@ pub fn apply_command_to_doc(
             style,
             color,
         } => {
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let (l, b, r, t) = page_rect_to_pdf(*rect, ox, oy, box_h);
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let (l, b, r, t) = frame.upright_rect(*rect);
             let w = (r - l).max(4.0);
             let h = (t - b).max(4.0);
 
             // Replace any existing mark inside this box instead of stacking duplicates.
-            clear_inner_marks(lib, page, (l, b, r, t), clearing);
-            remove_mark_annots(lib, page, l, b, r, t);
+            clear_inner_marks(lib, page, rect_to_pdf(&frame, *rect), clearing);
+            remove_mark_annots(lib, page, &frame, *rect);
 
+            let upright = upright_at(&frame, 0.0, 0.0);
             match style {
                 CheckStyle::Check => {
                     let tick_w = (w.min(h) * 0.14).clamp(1.2, 2.8);
@@ -1058,6 +1021,7 @@ pub fn apply_command_to_doc(
                             );
                             (lib.fns.FPDFPageObj_SetStrokeWidth)(obj, tick_w);
                             (lib.fns.FPDFPath_SetDrawMode)(obj, FPDF_FILLMODE_NONE, 1);
+                            (lib.fns.FPDFPageObj_TransformF)(obj, &upright);
                             (lib.fns.FPDFPage_InsertObject)(page, obj);
                         }
                     }
@@ -1081,7 +1045,8 @@ pub fn apply_command_to_doc(
                                 );
                                 (lib.fns.FPDFPageObj_SetStrokeWidth)(obj, cross_w);
                                 (lib.fns.FPDFPath_SetDrawMode)(obj, FPDF_FILLMODE_NONE, 1);
-                                (lib.fns.FPDFPage_InsertObject)(page, obj);
+                                (lib.fns.FPDFPageObj_TransformF)(obj, &upright);
+                            (lib.fns.FPDFPage_InsertObject)(page, obj);
                             }
                         }
                     }
@@ -1139,6 +1104,7 @@ pub fn apply_command_to_doc(
                                 255,
                             );
                             (lib.fns.FPDFPath_SetDrawMode)(obj, FPDF_FILLMODE_WINDING, 0);
+                            (lib.fns.FPDFPageObj_TransformF)(obj, &upright);
                             (lib.fns.FPDFPage_InsertObject)(page, obj);
                         }
                     }
@@ -1158,10 +1124,9 @@ pub fn apply_command_to_doc(
             page: page_idx,
             rect,
         } => {
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let (l, b, r, t) = page_rect_to_pdf(*rect, ox, oy, box_h);
-            clear_inner_marks(lib, page, (l, b, r, t), clearing);
-            remove_mark_annots(lib, page, l, b, r, t);
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            clear_inner_marks(lib, page, rect_to_pdf(&frame, *rect), clearing);
+            remove_mark_annots(lib, page, &frame, *rect);
             unsafe {
                 (lib.fns.FPDFPage_GenerateContent)(page);
                 (lib.fns.FPDF_ClosePage)(page);
@@ -1181,8 +1146,8 @@ pub fn apply_command_to_doc(
             clear_existing,
             clear_rect,
         } => {
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let (l, b, r, t) = page_rect_to_pdf(clear_rect.unwrap_or(*rect), ox, oy, box_h);
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let (l, b, r, t) = rect_to_pdf(&frame, clear_rect.unwrap_or(*rect));
 
             // Replacing printed text keeps the look of the text it replaces.
             let mut style = None;
@@ -1219,7 +1184,7 @@ pub fn apply_command_to_doc(
             let PrintedStyle { ink, bold } =
                 style.unwrap_or(PrintedStyle { ink: [color[0], color[1], color[2]], bold: false });
 
-            let (l, b, r, t) = page_rect_to_pdf(*rect, ox, oy, box_h);
+            let (l, b, r, t) = frame.upright_rect(*rect);
             if !new_text.trim().is_empty() {
                 let fitted = fit_text(new_text, r - l, t - b, *font_size_pt);
                 let size = fitted.size;
@@ -1241,14 +1206,7 @@ pub fn apply_command_to_doc(
                         unsafe { (lib.fns.FPDFPageObj_Destroy)(obj) };
                         continue;
                     }
-                    let matrix = FS_MATRIX {
-                        a: 1.0,
-                        b: 0.0,
-                        c: 0.0,
-                        d: 1.0,
-                        e: l + FILL_INSET_PT,
-                        f: start_y - li as f32 * size * FILL_LINE_HEIGHT,
-                    };
+                    let matrix = upright_at(&frame, l + FILL_INSET_PT, start_y - li as f32 * size * FILL_LINE_HEIGHT);
                     unsafe {
                         (lib.fns.FPDFPageObj_SetFillColor)(
                             obj,
@@ -1286,12 +1244,12 @@ pub fn apply_command_to_doc(
             if cell_rects.is_empty() {
                 return Err(EngineError::Edit("comb field has no slots".to_string()));
             }
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
             let mut union = cell_rects[0];
             for &cr in &cell_rects[1..] {
                 union = union.union(cr);
             }
-            let (ul, ub, ur, ut) = page_rect_to_pdf(union, ox, oy, box_h);
+            let (ul, ub, ur, ut) = rect_to_pdf(&frame, union);
 
             // Text from another app sits in an annotation; the page beneath stays as it is.
             if *clear_existing
@@ -1316,7 +1274,7 @@ pub fn apply_command_to_doc(
                 }
                 if need_cover {
                     for &cell in cell_rects {
-                        cover_area(lib, page, page_rect_to_pdf(cell, ox, oy, box_h), 1.2);
+                        cover_area(lib, page, rect_to_pdf(&frame, cell), 1.2);
                     }
                 }
             }
@@ -1330,7 +1288,7 @@ pub fn apply_command_to_doc(
                 let Some(&cr) = cell_rects.get(idx) else {
                     break;
                 };
-                let (l, b, r, t) = page_rect_to_pdf(cr, ox, oy, box_h);
+                let (l, b, r, t) = frame.upright_rect(cr);
                 let size = comb_font_size(*font_size_pt, r - l, t - b);
                 let obj =
                     unsafe { (lib.fns.FPDFPageObj_NewTextObj)(doc, font_name.as_ptr(), size) };
@@ -1352,14 +1310,7 @@ pub fn apply_command_to_doc(
                 let half_w = if ok_bounds { (ol + or) * 0.5 } else { size * 0.26 };
                 let e = (l + r) * 0.5 - half_w;
                 let f = (b + t) * 0.5 - size * BASELINE_DROP;
-                let matrix = FS_MATRIX {
-                    a: 1.0,
-                    b: 0.0,
-                    c: 0.0,
-                    d: 1.0,
-                    e,
-                    f,
-                };
+                let matrix = upright_at(&frame, e, f);
                 unsafe {
                     (lib.fns.FPDFPageObj_SetFillColor)(
                         obj,
@@ -1726,7 +1677,7 @@ pub fn embed_ocr_text_layers(
         if ocr_res.words.is_empty() {
             continue;
         }
-        let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+        let (page, _, frame) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
         let mut page_words = 0usize;
 
         for word in &ocr_res.words {
@@ -1755,16 +1706,11 @@ pub fn embed_ocr_text_layers(
                 && or > ol;
             let nat_w = if has_bounds { (or - ol).max(0.5) } else { word.rect.width.max(0.5) };
             let sx = (word.rect.width / nat_w).clamp(0.25, 4.0);
-            let (pdf_l, pdf_b, _pdf_r, pdf_t) = page_rect_to_pdf(word.rect, ox, oy, box_h);
-            let baseline_y = pdf_b + (pdf_t - pdf_b) * 0.16;
-            let matrix = FS_MATRIX {
-                a: sx,
-                b: 0.0,
-                c: 0.0,
-                d: 1.0,
-                e: pdf_l - if has_bounds { ol * sx } else { 0.0 },
-                f: baseline_y,
-            };
+            let (left, bottom, _, top) = frame.upright_rect(word.rect);
+            let baseline_y = bottom + (top - bottom) * 0.16;
+            let mut matrix = upright_at(&frame, left - if has_bounds { ol * sx } else { 0.0 }, baseline_y);
+            matrix.a *= sx;
+            matrix.b *= sx;
             unsafe {
                 (lib.fns.FPDFPageObj_TransformF)(obj, &matrix);
                 if (lib.fns.FPDFPage_InsertObject)(page, obj) != 0 {
@@ -1902,15 +1848,14 @@ fn is_centred_in(a: &FS_RECTF, (l, b, r, t): (f32, f32, f32, f32)) -> bool {
 
 /// Delete tick-sized stamps and ink belonging to a checkbox. A hand-drawn tick often
 /// spills into the box above or below; it belongs to the one it covers most.
-fn remove_mark_annots(lib: &PdfiumLib, page: FPDF_PAGE, l: f32, b: f32, r: f32, t: f32) -> bool {
+fn remove_mark_annots(lib: &PdfiumLib, page: FPDF_PAGE, frame: &PageFrame, r: PageRect) -> bool {
     remove_annots(lib, page, &[FPDF_ANNOT_STAMP, FPDF_ANNOT_INK], |a| {
-        let (left, right) = (a.left.min(a.right), a.left.max(a.right));
-        let (low, high) = (a.bottom.min(a.top), a.bottom.max(a.top));
-        let width = (right.min(r) - left.max(l)).max(0.0);
-        let covered = |shift: f32| width * (high.min(t + shift) - low.max(b + shift)).max(0.0);
-        let row = (t - b) * 1.2;
-        (right - left).max(high - low) <= crate::form::MAX_MARK_PT
-            && covered(0.0) >= (r - l) * (t - b) * 0.3
+        let a = frame.rect_from_pdf([a.left, a.bottom, a.right, a.top]);
+        let width = (a.right().min(r.right()) - a.x.max(r.x)).max(0.0);
+        let covered = |shift: f32| width * (a.bottom().min(r.bottom() + shift) - a.y.max(r.y + shift)).max(0.0);
+        let row = r.height * 1.2;
+        a.width.max(a.height) <= crate::form::MAX_MARK_PT
+            && covered(0.0) >= r.width * r.height * 0.3
             && covered(0.0) >= covered(row).max(covered(-row))
     })
 }

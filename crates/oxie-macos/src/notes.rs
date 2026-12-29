@@ -2,7 +2,7 @@
 //! kept beside it.
 
 use oxie_core::{
-    AnnotationStore, DocumentCommand, HighlightColor, MarkupKind, NoteKind, PageIndex, PageMarkup,
+    AnnotationStore, DocumentCommand, HighlightColor, MarkupKind, NoteKind, PageIndex, PageMarkup, highlight_ink,
     PagePoint, PageRect, StudyAnnotation,
 };
 
@@ -67,12 +67,14 @@ impl NoteItem {
     }
 }
 
-/// How strongly each kind of markup is painted.
-fn markup_alpha(kind: NoteKind) -> u8 {
-    match kind {
-        NoteKind::Markup(MarkupKind::Highlight) => 130,
-        _ => 235,
-    }
+/// What a mark of this color is painted with. Highlights get a bright, full ink, which leaves the
+/// text under it black.
+pub fn markup_color(kind: NoteKind, rgb: [u8; 3]) -> [u8; 4] {
+    let ([r, g, b], alpha) = match kind {
+        NoteKind::Markup(MarkupKind::Highlight) => (highlight_ink(rgb), 255),
+        _ => (rgb, 235),
+    };
+    [r, g, b, alpha]
 }
 
 fn same_place(stored: &StudyAnnotation, m: &PageMarkup) -> bool {
@@ -136,18 +138,18 @@ impl DocumentTabState {
         match source {
             NoteRef::Stored(id) => self.update_annotation(id, text.to_string(), color),
             NoteRef::Pdf { page, kind, bounds } => {
-                let rgb = color.rgb();
+                let [r, g, b, alpha] = markup_color(kind, color.rgb());
                 if let Some(m) = self.markup_mut(page, kind, bounds) {
                     m.note = text.to_string();
                     if recolor {
-                        m.color = rgb;
+                        m.color = [r, g, b];
                     }
                 }
                 self.submit_command(DocumentCommand::UpdateMarkup {
                     page,
                     kind,
                     bounds,
-                    color: recolor.then(|| [rgb[0], rgb[1], rgb[2], markup_alpha(kind)]),
+                    color: recolor.then_some([r, g, b, alpha]),
                     note: text.to_string(),
                 });
                 self.bookmarks_dirty = true;

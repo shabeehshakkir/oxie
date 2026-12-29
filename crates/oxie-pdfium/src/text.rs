@@ -1,52 +1,11 @@
 use oxie_core::{
-    EngineError, LinkTarget, PageIndex, PageLink, PageRect, PageSize, PageText, PdfRect, TextChar,
-    pdf_to_page_rect,
+    EngineError, LinkTarget, PageIndex, PageLink, PageRect, PageSize, PageText, TextChar,
 };
 
 use crate::bindings::{
-    FPDF_DOCUMENT, FPDF_LINK, FPDF_PAGE, FS_RECTF, PDFACTION_GOTO, PDFACTION_URI, PdfiumLib,
+    FPDF_DOCUMENT, FPDF_LINK, FS_RECTF, PDFACTION_GOTO, PDFACTION_URI, PdfiumLib,
 };
-
-/// Returns `(origin_x, origin_y, height_pt)` of the visible page bounding box
-/// (MediaBox intersected with CropBox) so PDF user-space coordinates align with
-/// rendered page tiles even when `/CropBox` has a non-zero origin.
-fn page_box(lib: &PdfiumLib, page: FPDF_PAGE, page_size: PageSize) -> (f32, f32, f32) {
-    let mut bbox = FS_RECTF {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-    if unsafe { (lib.fns.FPDF_GetPageBoundingBox)(page, &mut bbox) } != 0 {
-        let h = (bbox.top - bbox.bottom).abs();
-        if h > 0.1 {
-            let origin_y = bbox.bottom.min(bbox.top);
-            let origin_x = bbox.left.min(bbox.right);
-            return (origin_x, origin_y, h);
-        }
-    }
-    (0.0, 0.0, page_size.height_pt)
-}
-
-fn box_rect_to_page_rect(
-    left: f32,
-    bottom: f32,
-    right: f32,
-    top: f32,
-    origin_x: f32,
-    origin_y: f32,
-    box_h: f32,
-) -> PageRect {
-    pdf_to_page_rect(
-        PdfRect::new(
-            left - origin_x,
-            bottom - origin_y,
-            right - origin_x,
-            top - origin_y,
-        ),
-        box_h,
-    )
-}
+use crate::signature::page_frame;
 
 pub fn extract_page_text(
     lib: &PdfiumLib,
@@ -60,7 +19,7 @@ pub fn extract_page_text(
         return Err(EngineError::PageOutOfRange(page_index.0));
     }
 
-    let (origin_x, origin_y, box_h) = page_box(lib, page, page_size);
+    let frame = page_frame(lib, page, page_size);
     let text_page = unsafe { (lib.fns.FPDFText_LoadPage)(page) };
     if text_page.is_null() {
         unsafe { (lib.fns.FPDF_ClosePage)(page) };
@@ -87,15 +46,7 @@ pub fn extract_page_text(
         };
         let loose_ok = unsafe { (lib.fns.FPDFText_GetLooseCharBox)(text_page, i, &mut loose) };
         let rect = if loose_ok != 0 && (loose.right - loose.left).abs() > 0.01 && (loose.top - loose.bottom).abs() > 0.01 {
-            box_rect_to_page_rect(
-                loose.left,
-                loose.bottom,
-                loose.right,
-                loose.top,
-                origin_x,
-                origin_y,
-                box_h,
-            )
+            frame.rect_from_pdf([loose.left, loose.bottom, loose.right, loose.top])
         } else {
             let (mut left, mut right, mut bottom, mut top) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
             let ok = unsafe {
@@ -109,15 +60,7 @@ pub fn extract_page_text(
                 )
             };
             if ok != 0 {
-                box_rect_to_page_rect(
-                    left as f32,
-                    bottom as f32,
-                    right as f32,
-                    top as f32,
-                    origin_x,
-                    origin_y,
-                    box_h,
-                )
+                frame.rect_from_pdf([left as f32, bottom as f32, right as f32, top as f32])
             } else {
                 PageRect::new(0.0, 0.0, 0.0, 0.0)
             }
@@ -162,7 +105,7 @@ pub fn extract_page_links(
         return Err(EngineError::PageOutOfRange(page_index.0));
     }
 
-    let (origin_x, origin_y, box_h) = page_box(lib, page, page_size);
+    let frame = page_frame(lib, page, page_size);
     let mut links = Vec::new();
     let mut start_pos = 0_i32;
     let mut link: FPDF_LINK = std::ptr::null_mut();
@@ -177,15 +120,7 @@ pub fn extract_page_links(
         if unsafe { (lib.fns.FPDFLink_GetAnnotRect)(link, &mut raw_rect) } == 0 {
             continue;
         }
-        let rect = box_rect_to_page_rect(
-            raw_rect.left,
-            raw_rect.bottom,
-            raw_rect.right,
-            raw_rect.top,
-            origin_x,
-            origin_y,
-            box_h,
-        );
+        let rect = frame.rect_from_pdf([raw_rect.left, raw_rect.bottom, raw_rect.right, raw_rect.top]);
 
         let dest = unsafe { (lib.fns.FPDFLink_GetDest)(doc, link) };
         if !dest.is_null() {
@@ -272,15 +207,7 @@ pub fn extract_page_links(
                         (lib.fns.FPDFLink_GetRect)(web_links, i, r_idx, &mut l, &mut t, &mut r, &mut b)
                     } != 0
                     {
-                        let rect = box_rect_to_page_rect(
-                            l as f32,
-                            b as f32,
-                            r as f32,
-                            t as f32,
-                            origin_x,
-                            origin_y,
-                            box_h,
-                        );
+                        let rect = frame.rect_from_pdf([l as f32, b as f32, r as f32, t as f32]);
                         let dup = links.iter().any(|existing| {
                             existing.rect.intersects(rect)
                                 && matches!(&existing.target, LinkTarget::ExternalUri(u) if u == &uri)

@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,8 @@ pub enum GroupKind {
     Collection,
     /// Its members are in reading order.
     Series,
+    /// A topic or category, with the number of its color.
+    Tag(u8),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +31,8 @@ pub struct Group {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Library {
     pub folders: Vec<PathBuf>,
+    /// PDFs added on their own.
+    pub files: BTreeSet<PathBuf>,
     pub groups: Vec<Group>,
     pub favorites: BTreeSet<PathBuf>,
     /// Titles typed by the user.
@@ -48,7 +52,9 @@ pub fn read<R>(f: impl FnOnce(&Library) -> R) -> R {
     LIBRARY.with_borrow_mut(|slot| {
         f(slot.get_or_insert_with(|| {
             let text = store_path().and_then(|p| fs::read_to_string(p).ok());
-            Library::parse(&text.unwrap_or_default())
+            let mut library = Library::parse(&text.unwrap_or_default());
+            library.keep_grouped();
+            library
         }))
     })
 }
@@ -59,6 +65,7 @@ pub fn edit<R>(f: impl FnOnce(&mut Library) -> R) -> R {
     LIBRARY.with_borrow_mut(|slot| {
         let library = slot.get_or_insert_default();
         let result = f(library);
+        library.keep_grouped();
         if let Some(file) = store_path() {
             write_whole(&file, &library.to_text());
         }
@@ -114,6 +121,9 @@ impl Library {
             let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
             match fields[..] {
                 ["folder", path] => library.folders.push(path.into()),
+                ["file", path] => {
+                    library.files.insert(path.into());
+                }
                 ["favorite", path] => {
                     library.favorites.insert(path.into());
                 }
@@ -123,6 +133,12 @@ impl Library {
                 [kind @ ("collection" | "series"), id, name] => {
                     if let Ok(id) = id.parse() {
                         let kind = if kind == "series" { GroupKind::Series } else { GroupKind::Collection };
+                        library.groups.push(Group { id, name: name.to_string(), kind, members: Vec::new() });
+                    }
+                }
+                ["tag", id, name, color] => {
+                    if let (Ok(id), Ok(color)) = (id.parse(), color.parse()) {
+                        let kind = GroupKind::Tag(color);
                         library.groups.push(Group { id, name: name.to_string(), kind, members: Vec::new() });
                     }
                 }
@@ -144,10 +160,16 @@ impl Library {
         for f in &self.folders {
             add(&["folder", &f.to_string_lossy()]);
         }
+        for f in &self.files {
+            add(&["file", &f.to_string_lossy()]);
+        }
         for g in &self.groups {
             let id = g.id.to_string();
-            let kind = if g.kind == GroupKind::Series { "series" } else { "collection" };
-            add(&[kind, &id, &g.name]);
+            match g.kind {
+                GroupKind::Collection => add(&["collection", &id, &g.name]),
+                GroupKind::Series => add(&["series", &id, &g.name]),
+                GroupKind::Tag(color) => add(&["tag", &id, &g.name, &color.to_string()]),
+            }
             for m in &g.members {
                 add(&["member", &id, &m.to_string_lossy()]);
             }
@@ -171,6 +193,31 @@ impl Library {
         }
     }
 
+    /// Whether a PDF is in the library by itself and not through one of the folders.
+    pub fn is_single(&self, path: &Path) -> bool {
+        !self.folders.iter().any(|f| path.starts_with(f))
+    }
+
+    /// What is in a group or a favorite stays in the library when it leaves the group.
+    fn keep_grouped(&mut self) {
+        let grouped = self.groups.iter().flat_map(|g| &g.members).chain(&self.favorites);
+        let single: Vec<PathBuf> = grouped.filter(|p| self.is_single(p)).cloned().collect();
+        self.files.extend(single);
+    }
+
+    /// Forget PDFs that were added on their own, wherever they are listed.
+    pub fn remove_files(&mut self, paths: &[PathBuf]) {
+        for p in paths {
+            self.files.remove(p);
+            self.favorites.remove(p);
+            self.titles.remove(p);
+        }
+        let gone: HashSet<&PathBuf> = paths.iter().collect();
+        for g in &mut self.groups {
+            g.members.retain(|m| !gone.contains(m));
+        }
+    }
+
     pub fn group(&self, id: u32) -> Option<&Group> {
         self.groups.iter().find(|g| g.id == id)
     }
@@ -191,6 +238,73 @@ impl Library {
         id
     }
 
+    /// The tag with this name, however it is capitalized.
+    pub fn tag_named(&self, name: &str) -> Option<u32> {
+        let name = name.to_lowercase();
+        self.groups.iter().find(|g| g.is_tag() && g.name.to_lowercase() == name).map(|g| g.id)
+    }
+
+    /// `name`, or with a number behind it if that is taken.
+    pub fn free_name(&self, name: &str) -> String {
+        let taken = |n: &String| self.groups.iter().any(|g| g.name == *n);
+        let mut names = std::iter::once(name.to_string()).chain((2..).map(|i| format!("{name} {i}")));
+        names.find(|n| !taken(n)).unwrap_or_default()
+    }
+
+    /// Name a group. A tag that gets the name of another becomes part of it.
+    pub fn rename_group(&mut self, id: u32, name: &str) {
+        let Some(at) = self.groups.iter().position(|g| g.id == id) else { return };
+        match self.tag_named(name).filter(|other| *other != id && self.groups[at].is_tag()) {
+            Some(other) => {
+                let members = self.groups.remove(at).members;
+                if let Some(g) = self.group_mut(other) {
+                    g.append(&members);
+                }
+            }
+            None => self.groups[at].name = name.to_string(),
+        }
+    }
+
+    /// The names and colors of a PDF's tags.
+    pub fn tags_of(&self, path: &Path) -> Vec<(String, u8)> {
+        let tag = |g: &Group| match g.kind {
+            GroupKind::Tag(color) if g.members.iter().any(|m| m == path) => Some((g.name.clone(), color)),
+            _ => None,
+        };
+        self.groups.iter().filter_map(tag).collect()
+    }
+
+    /// The names of the tags of every PDF that has any.
+    pub fn tag_names(&self) -> HashMap<PathBuf, String> {
+        let mut names: HashMap<PathBuf, String> = HashMap::new();
+        for g in self.groups.iter().filter(|g| g.is_tag()) {
+            for m in &g.members {
+                let text = names.entry(m.clone()).or_default();
+                text.push_str(&g.name);
+                text.push(' ');
+            }
+        }
+        names
+    }
+
+    /// Take the tag off `paths` if all of them have it, or else put it on all.
+    pub fn toggle_tag(&mut self, id: u32, paths: &[PathBuf]) {
+        let Some(tag) = self.group_mut(id) else { return };
+        let tagged: HashSet<&PathBuf> = tag.members.iter().collect();
+        if paths.iter().all(|p| tagged.contains(p)) {
+            let picked: HashSet<&PathBuf> = paths.iter().collect();
+            tag.members.retain(|m| !picked.contains(m));
+        } else {
+            tag.append(paths);
+        }
+    }
+
+    /// The first color that no tag has yet.
+    pub fn unused_color(&self) -> u8 {
+        let used = |c: &u8| self.groups.iter().any(|g| g.kind == GroupKind::Tag(*c));
+        (0..crate::tags::COLORS).find(|c| !used(c)).unwrap_or(0)
+    }
+
     pub fn set_favorite(&mut self, path: &Path, on: bool) {
         if on {
             self.favorites.insert(path.to_path_buf());
@@ -209,30 +323,27 @@ impl Library {
 }
 
 impl Group {
+    pub fn is_tag(&self) -> bool {
+        matches!(self.kind, GroupKind::Tag(_))
+    }
+
     /// Put `paths` before the member now at `at`, moving those already here.
     pub fn insert(&mut self, paths: &[PathBuf], at: usize) {
         let at = at.min(self.members.len());
-        let anchor = self.members[at..].iter().find(|m| !paths.contains(m)).cloned();
-        self.members.retain(|m| !paths.contains(m));
+        let moving: HashSet<&PathBuf> = paths.iter().collect();
+        let anchor = self.members[at..].iter().find(|m| !moving.contains(m)).cloned();
+        self.members.retain(|m| !moving.contains(m));
         let at = anchor
             .and_then(|a| self.members.iter().position(|m| *m == a))
             .unwrap_or(self.members.len());
-        let mut fresh: Vec<PathBuf> = Vec::new();
-        for p in paths {
-            if !fresh.contains(p) {
-                fresh.push(p.clone());
-            }
-        }
-        self.members.splice(at..at, fresh);
+        let mut seen = HashSet::new();
+        self.members.splice(at..at, paths.iter().filter(|p| seen.insert(*p)).cloned());
     }
 
     /// Like `insert` at the end, but leaves the ones already here where they are.
     pub fn append(&mut self, paths: &[PathBuf]) {
-        for p in paths {
-            if !self.members.contains(p) {
-                self.members.push(p.clone());
-            }
-        }
+        let mut here: HashSet<PathBuf> = self.members.iter().cloned().collect();
+        self.members.extend(paths.iter().filter(|p| here.insert((*p).clone())).cloned());
     }
 
     pub fn sort_by_volume(&mut self) {
@@ -399,6 +510,56 @@ mod tests {
         assert_eq!(Library::parse(&lib.to_text()), lib);
         assert_eq!(lib.group(id).unwrap().members, paths(&["/x/Vol 2.pdf", "/x/Vol 10.pdf"]));
         assert_eq!(lib.groups[1].members, paths(&["/x/b.pdf", "/x/a.pdf"]), "a collection keeps its order");
+    }
+
+    #[test]
+    fn tags_are_kept_and_go_on_and_off() {
+        let files = paths(&["/x/a.pdf", "/x/b.pdf"]);
+        let mut lib = Library::default();
+        assert_eq!(lib.unused_color(), 0);
+        let id = lib.add_group("Queueing\tTheory", GroupKind::Tag(0), &files[..1]);
+        let other = lib.add_group("To Cite", GroupKind::Tag(4), &files);
+        lib.add_group("Thesis", GroupKind::Collection, &files);
+        assert_eq!(Library::parse(&lib.to_text()), lib);
+        assert_eq!(lib.unused_color(), 1);
+        assert_eq!(lib.tag_named("to cite"), Some(other));
+        assert_eq!(lib.tag_named("thesis"), None, "a collection is no tag");
+
+        lib.toggle_tag(id, &files);
+        assert_eq!(lib.group(id).unwrap().members, files, "goes on the one that lacked it");
+        assert_eq!(lib.tags_of(&files[1]), [("Queueing\tTheory".to_string(), 0), ("To Cite".to_string(), 4)]);
+        lib.toggle_tag(id, &files);
+        assert_eq!(lib.tags_of(&files[1]), [("To Cite".to_string(), 4)]);
+
+        assert_eq!(lib.free_name("New Tag"), "New Tag");
+        let new = lib.add_group("New Tag", GroupKind::Tag(1), &paths(&["/x/c.pdf"]));
+        assert_eq!(lib.free_name("New Tag"), "New Tag 2");
+        lib.rename_group(new, "Later");
+        assert_eq!(lib.group(new).unwrap().name, "Later");
+        lib.rename_group(new, "to cite");
+        assert!(lib.group(new).is_none(), "joins the tag that has the name");
+        assert_eq!(lib.group(other).unwrap().members, paths(&["/x/a.pdf", "/x/b.pdf", "/x/c.pdf"]));
+    }
+
+    #[test]
+    fn single_pdfs_stay_until_they_are_removed() {
+        let mut lib = Library { folders: paths(&["/x"]), ..Default::default() };
+        let files = paths(&["/x/a.pdf", "/y/b.pdf"]);
+        lib.files.insert("/z/c.pdf".into());
+        let id = lib.add_group("Thesis", GroupKind::Collection, &files);
+        lib.keep_grouped();
+        let single: Vec<_> = lib.files.iter().cloned().collect();
+        assert_eq!(single, paths(&["/y/b.pdf", "/z/c.pdf"]), "the one in a folder is there anyway");
+        assert_eq!(Library::parse(&lib.to_text()), lib);
+        lib.groups.clear();
+        lib.keep_grouped();
+        assert!(lib.files.contains(&files[1]), "deleting the group keeps its PDFs");
+        let again = lib.add_group("Thesis", GroupKind::Collection, &files);
+        assert_eq!(again, id);
+        lib.remove_files(&files[1..]);
+        lib.keep_grouped();
+        assert!(!lib.files.contains(&files[1]));
+        assert_eq!(lib.group(again).unwrap().members, files[..1]);
     }
 
     #[test]

@@ -15,14 +15,15 @@ use objc2_app_kit::{
     NSCollectionViewDelegate, NSCollectionViewDelegateFlowLayout, NSCollectionViewDropOperation,
     NSCollectionViewFlowLayout, NSCollectionViewItem, NSCollectionViewLayout, NSColor,
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSFont, NSImage,
-    NSImageView, NSIndexPathNSCollectionViewAdditions as _, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponseOK, NSOpenPanel,
+    NSControl, NSImageView, NSTextView, NSIndexPathNSCollectionViewAdditions as _, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponseOK, NSOpenPanel,
     NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSPasteboardTypeFileURL,
     NSPasteboardWriting, NSPopUpButton, NSSavePanel, NSScrollView, NSSearchField, NSSearchFieldDelegate,
     NSSegmentSwitchTracking, NSSegmentedControl, NSSplitViewController, NSSplitViewItem,
     NSTableCellView, NSTableColumn, NSTableViewStyle, NSTextAlignment, NSTextField,
     NSTextFieldDelegate, NSView, NSViewController, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTabbingMode, NSWindowToolbarStyle, NSWorkspace,
+    NSControlStateValueMixed, NSControlStateValueOff, NSControlStateValueOn, NSWindowTabbingMode,
+    NSWindowToolbarStyle, NSWorkspace,
     NSMenuToolbarItem, NSPathControl, NSPathControlItem, NSPathStyle, NSSearchToolbarItem, NSToolbar,
     NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
     NSToolbarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier, NSToolbarSpaceItemIdentifier,
@@ -36,6 +37,8 @@ use oxie_core::NotesSection;
 use oxie_pdfium::PdfiumEngine;
 
 use crate::motion;
+use crate::tags;
+use crate::folder_art;
 use crate::glass::sf_symbol_sized;
 use crate::library::{
     self, GroupKind, Progress, ReadingLog, file_name, natural_order, progress, stem, up_next,
@@ -60,6 +63,10 @@ const FOLDERS: isize = 0;
 const FILES: isize = 1;
 const ITEM_ID: &str = "pdf";
 const NOTES: &str = "Highlights & Notes";
+const GROUPS: &str = "Groups";
+const TAGS: &str = "Tags";
+/// On menu items that make a group of the selected PDFs.
+const WITH_SELECTION: isize = 1;
 
 const ID_BACK: &str = "library.back";
 const ID_FORWARD: &str = "library.forward";
@@ -77,6 +84,8 @@ enum Source {
     All,
     Reading,
     Favorites,
+    /// PDFs added on their own.
+    Single,
     Notes,
     Heading(&'static str),
     Folder(PathBuf),
@@ -324,7 +333,13 @@ define_class!(
                 return NSDragOperation::Link;
             }
             let on_group = item.is_some_and(|i| matches!(node(i).ivars().source, Source::Group(_)));
-            if on_group && index == -1 && files.iter().any(|f| is_pdf(f)) {
+            if !files.iter().any(|f| is_pdf(f)) {
+                NSDragOperation::None
+            } else if on_group && index == -1 {
+                NSDragOperation::Link
+            } else if info.draggingSource().is_none() {
+                // From elsewhere, into the library as a whole.
+                unsafe { ov.setDropItem_dropChildIndex(None, -1) };
                 NSDragOperation::Link
             } else {
                 NSDragOperation::None
@@ -346,7 +361,7 @@ define_class!(
     unsafe impl NSOutlineViewDelegate for LibraryController {
         #[unsafe(method_id(outlineView:viewForTableColumn:item:))]
         fn cell(&self, _ov: &NSOutlineView, _col: Option<&NSTableColumn>, item: &AnyObject) -> Option<Retained<NSView>> {
-            Some(Retained::into_super(sidebar_cell(self.mtm(), node(item))))
+            Some(Retained::into_super(sidebar_cell(self, node(item))))
         }
 
         #[unsafe(method(outlineView:isGroupItem:))]
@@ -463,18 +478,33 @@ define_class!(
                 Some(Source::Folder(path)) => {
                     self.add_item(menu, "Open All as Tabs", sel!(sideOpenAll:));
                     self.add_item(menu, "Show in Finder", sel!(sideShowInFinder:));
-                    self.add_item(menu, "Make a Series from This Folder…", sel!(sideMakeSeries:));
+                    self.add_item(menu, "Make a Series from This Folder", sel!(sideMakeSeries:));
                     if library::read(|l| l.folders.contains(&path)) {
                         menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
                         self.add_item(menu, "Remove Folder from Library", sel!(sideRemove:));
                     }
                 }
                 Some(Source::Group(id)) => {
+                    let kind = library::read(|l| l.group(id).map(|g| g.kind));
+                    self.add_item(menu, "Add PDFs…", sel!(sideAdd:));
                     self.add_item(menu, "Open All as Tabs", sel!(sideOpenAll:));
-                    if library::read(|l| l.group(id).is_some_and(|g| g.kind == GroupKind::Series)) {
+                    if kind == Some(GroupKind::Series) {
                         self.add_item(menu, "Sort by Volume Number", sel!(sideSortVolumes:));
                     }
-                    self.add_item(menu, "Rename…", sel!(sideRename:));
+                    self.add_item(menu, "Rename", sel!(sideRename:));
+                    if let Some(GroupKind::Tag(now)) = kind {
+                        let colors = NSMenu::new(self.mtm());
+                        for (color, name) in (0..tags::COLORS).zip(tags::NAMES) {
+                            let item = self.add_item(&colors, name, sel!(sideColor:));
+                            item.setImage(Some(&tags::dot(color, 16.0)));
+                            item.setTag(id as isize * 16 + color as isize);
+                            item.setState(if color == now { NSControlStateValueOn } else { NSControlStateValueOff });
+                        }
+                        let holder = NSMenuItem::new(self.mtm());
+                        holder.setTitle(&NSString::from_str("Color"));
+                        holder.setSubmenu(Some(&colors));
+                        menu.addItem(&holder);
+                    }
                     menu.addItem(&NSMenuItem::separatorItem(self.mtm()));
                     self.add_item(menu, "Delete…", sel!(sideRemove:));
                 }
@@ -505,8 +535,36 @@ define_class!(
                     unsafe { operation.write(NSCollectionViewDropOperation::Before) };
                     if inside { NSDragOperation::Move } else { NSDragOperation::Link }
                 }
+                None if !inside && files.iter().any(|f| is_pdf(f)) => NSDragOperation::Link,
                 _ => NSDragOperation::None,
             }
+        }
+
+        #[unsafe(method(controlTextDidEndEditing:))]
+        fn typed_all(&self, n: &NSNotification) {
+            let field = n.object().and_then(|o| o.downcast::<NSTextField>().ok());
+            if let Some(field) = field
+                && let Some(id) = self.group_of(&field)
+            {
+                let name = field.stringValue().to_string().split_whitespace().collect::<Vec<_>>().join(" ");
+                if !name.is_empty() {
+                    library::edit(|l| l.rename_group(id, &name));
+                }
+                // Once the field is done with this.
+                DispatchQueue::main().exec_async(refresh);
+            }
+        }
+
+        /// Escape leaves the name as it was.
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        fn key_in_field(&self, field: &NSControl, _editor: &NSTextView, command: Sel) -> bool {
+            let id = if command == sel!(cancelOperation:) { self.group_of(field) } else { None };
+            if let Some(id) = id {
+                let old = library::read(|l| l.group(id).map(|g| g.name.clone())).unwrap_or_default();
+                field.setStringValue(&NSString::from_str(&old));
+                self.views().window.makeFirstResponder(Some(&self.views().outline));
+            }
+            id.is_some()
         }
 
         #[unsafe(method(controlTextDidChange:))]
@@ -520,31 +578,38 @@ define_class!(
             self.search_changed();
         }
 
-        #[unsafe(method(libraryAddFolder:))]
-        fn add_folder(&self, _s: Option<&AnyObject>) {
-            let panel = NSOpenPanel::openPanel(self.mtm());
-            panel.setCanChooseFiles(false);
-            panel.setCanChooseDirectories(true);
-            panel.setAllowsMultipleSelection(true);
-            panel.setPrompt(Some(&NSString::from_str("Add")));
-            panel.setMessage(Some(&NSString::from_str(
-                "Choose folders of PDFs. Your files stay where they are.",
-            )));
-            if panel.runModal() == NSModalResponseOK {
-                let folders: Vec<PathBuf> =
-                    panel.URLs().iter().filter_map(|u| u.path()).map(|p| PathBuf::from(p.to_string())).collect();
-                self.add_dropped_folders(&folders);
-            }
+        #[unsafe(method(libraryAdd:))]
+        fn add_files(&self, _s: Option<&AnyObject>) {
+            self.choose_files(None);
+        }
+
+        /// The button in an empty library or group.
+        #[unsafe(method(libraryFill:))]
+        fn fill(&self, _s: Option<&AnyObject>) {
+            self.choose_files(self.open_group().map(|g| g.0));
         }
 
         #[unsafe(method(libraryNewCollection:))]
-        fn new_collection(&self, _s: Option<&AnyObject>) {
-            self.make_group(GroupKind::Collection, "", self.selection());
+        fn new_collection(&self, item: Option<&NSMenuItem>) {
+            self.make_group(GroupKind::Collection, "New Group", self.files_for(item));
         }
 
         #[unsafe(method(libraryNewSeries:))]
-        fn new_series(&self, _s: Option<&AnyObject>) {
-            self.make_group(GroupKind::Series, "", self.selection());
+        fn new_series(&self, item: Option<&NSMenuItem>) {
+            self.make_group(GroupKind::Series, "New Series", self.files_for(item));
+        }
+
+        #[unsafe(method(libraryNewTag:))]
+        fn new_tag(&self, item: Option<&NSMenuItem>) {
+            let color = library::read(|l| l.unused_color());
+            self.make_group(GroupKind::Tag(color), "New Tag", self.files_for(item));
+        }
+
+        #[unsafe(method(gridTag:))]
+        fn tag_selected(&self, item: &NSMenuItem) {
+            let picked = self.selection();
+            library::edit(|l| l.toggle_tag(item.tag() as u32, &picked));
+            self.update();
         }
 
         #[unsafe(method(libraryLayout:))]
@@ -687,6 +752,29 @@ define_class!(
             self.update();
         }
 
+        #[unsafe(method(gridForget:))]
+        fn forget_selected(&self, _s: Option<&AnyObject>) {
+            let picked = self.selection();
+            let (title, text) = if picked.len() == 1 {
+                (format!("Remove “{}” from your library?", self.title(&picked[0])), "It stays on your Mac, but leaves its groups and tags.")
+            } else {
+                (format!("Remove {} PDFs from your library?", picked.len()), "They stay on your Mac, but leave their groups and tags.")
+            };
+            if confirm(self.mtm(), &title, text, "Remove") {
+                library::edit(|l| l.remove_files(&picked));
+                self.ivars().data.borrow_mut().files.retain(|p, _| !picked.contains(p));
+                self.refresh();
+            }
+        }
+
+        #[unsafe(method(sideAdd:))]
+        fn side_add(&self, _s: Option<&AnyObject>) {
+            if let Some(source @ Source::Group(id)) = self.source_at(self.views().outline.clickedRow()) {
+                self.visit(source);
+                self.choose_files(Some(id));
+            }
+        }
+
         #[unsafe(method(sideOpenAll:))]
         fn side_open_all(&self, _s: Option<&AnyObject>) {
             if let Some(source) = self.source_at(self.views().outline.clickedRow()) {
@@ -722,12 +810,16 @@ define_class!(
 
         #[unsafe(method(sideRename:))]
         fn side_rename(&self, _s: Option<&AnyObject>) {
-            let Some(Source::Group(id)) = self.source_at(self.views().outline.clickedRow()) else { return };
-            let old = library::read(|l| l.group(id).map(|g| g.name.clone())).unwrap_or_default();
-            if let Some(name) = ask_for_text(self.mtm(), "Rename", "", "Rename", &old, false) {
-                library::edit(|l| l.group_mut(id).map(|g| g.name = name));
-                self.update();
+            if let Some(Source::Group(id)) = self.source_at(self.views().outline.clickedRow()) {
+                self.name_in_sidebar(id);
             }
+        }
+
+        #[unsafe(method(sideColor:))]
+        fn side_color(&self, item: &NSMenuItem) {
+            let (id, color) = (item.tag() as u32 / 16, item.tag() as u8 % 16);
+            library::edit(|l| l.group_mut(id).map(|g| g.kind = GroupKind::Tag(color)));
+            self.update();
         }
 
         #[unsafe(method(sideRemove:))]
@@ -750,12 +842,6 @@ define_class!(
         }
     }
 );
-
-fn folder_icon(path: &Path, size: f64) -> Retained<NSImage> {
-    let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&path.to_string_lossy()));
-    icon.setSize(NSSize::new(size, size));
-    icon
-}
 
 fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
     let system = unsafe {
@@ -852,8 +938,8 @@ fn label(mtm: MainThreadMarker, size: f64, weight: f64, color: &NSColor, frame: 
     l
 }
 
-fn sidebar_cell(mtm: MainThreadMarker, node: &Node) -> Retained<NSTableCellView> {
-    let iv = node.ivars();
+fn sidebar_cell(c: &LibraryController, node: &Node) -> Retained<NSTableCellView> {
+    let (mtm, iv) = (c.mtm(), node.ivars());
     let (w, h) = (SIDE - 24.0, 28.0);
     let cell = NSTableCellView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, w, h));
     let heading = matches!(iv.source, Source::Heading(_));
@@ -864,11 +950,22 @@ fn sidebar_cell(mtm: MainThreadMarker, node: &Node) -> Retained<NSTableCellView>
     let text = label(mtm, size, weight, &color, rect(x, 6.0, room, 17.0));
     text.setStringValue(&NSString::from_str(&iv.name));
     text.setAutoresizingMask(NSAutoresizingMaskOptions::ViewWidthSizable);
+    if matches!(iv.source, Source::Group(_)) {
+        text.setEditable(true);
+        unsafe { text.setDelegate(Some(ProtocolObject::from_ref(c))) };
+    }
     cell.addSubview(&text);
     unsafe { cell.setTextField(Some(&text)) };
     if !heading {
         let icon = NSImageView::initWithFrame(mtm.alloc(), rect(2.0, 5.0, 18.0, 18.0));
-        icon.setImage(sf_symbol_sized(iv.symbol, "", 13.0, 0.0).as_deref());
+        let tag = match iv.source {
+            Source::Group(id) => library::read(|l| l.group(id).map(|g| g.kind)),
+            _ => None,
+        };
+        match tag {
+            Some(GroupKind::Tag(color)) => icon.setImage(Some(&tags::dot(color, 18.0))),
+            _ => icon.setImage(sf_symbol_sized(iv.symbol, "", 13.0, 0.0).as_deref()),
+        }
         cell.addSubview(&icon);
         unsafe { cell.setImageView(Some(&icon)) };
         let count = label(mtm, 11.0, 0.0, &NSColor::secondaryLabelColor(), rect(w - 40.0, 7.0, 38.0, 14.0));
@@ -949,7 +1046,7 @@ impl LibraryController {
         (self.ivars().save_reading)();
         let (folders, members) = library::read(|l| {
             let mut members: Vec<PathBuf> = l.groups.iter().flat_map(|g| g.members.clone()).collect();
-            members.extend(l.favorites.iter().cloned());
+            members.extend(l.favorites.iter().chain(&l.files).cloned());
             (l.folders.clone(), members)
         });
         {
@@ -1000,6 +1097,12 @@ impl LibraryController {
     fn update(&self) {
         self.update_sidebar();
         self.update_grid();
+        // The notes may have been those of a group or folder that is gone.
+        let notes_in = self.ivars().data.borrow().notes_in.clone();
+        if !self.note_sources().iter().flatten().any(|s| s.0 == notes_in) {
+            self.ivars().data.borrow_mut().notes_in = Source::All;
+            self.gather_notes();
+        }
     }
 
     fn make_node(
@@ -1031,6 +1134,9 @@ impl LibraryController {
 
     fn update_sidebar(&self) {
         let v = self.views();
+        if self.is_naming() {
+            return;
+        }
         let counts = [Source::All, Source::Reading, Source::Favorites].map(|s| {
             let n = self.files_of(&s).len();
             (s, n)
@@ -1041,6 +1147,10 @@ impl LibraryController {
             .zip(names)
             .map(|((source, n), (name, symbol))| self.make_node(source, name, symbol, n, Vec::new()))
             .collect();
+        let single = self.files_of(&Source::Single).len();
+        if single > 0 {
+            roots.push(self.make_node(Source::Single, "Single PDFs", "doc", single, Vec::new()));
+        }
         roots.push(self.make_node(Source::Notes, NOTES, "highlighter", 0, Vec::new()));
         let (folders, groups) = library::read(|l| (l.folders.clone(), l.groups.clone()));
         if !folders.is_empty() {
@@ -1056,6 +1166,7 @@ impl LibraryController {
             let nodes = nodes.collect();
             roots.push(self.make_node(Source::Heading("Folders"), "Folders", "", 0, nodes));
         }
+        let (tags, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(library::Group::is_tag);
         if !groups.is_empty() {
             let nodes = groups.iter().map(|g| {
                 let symbol = if g.kind == GroupKind::Series { "square.stack" } else { "tray.full" };
@@ -1063,7 +1174,15 @@ impl LibraryController {
                 self.make_node(Source::Group(g.id), &g.name, symbol, n, Vec::new())
             });
             let nodes = nodes.collect();
-            roots.push(self.make_node(Source::Heading("Collections"), "Collections", "", 0, nodes));
+            roots.push(self.make_node(Source::Heading(GROUPS), GROUPS, "", 0, nodes));
+        }
+        if !tags.is_empty() {
+            let nodes = tags.iter().map(|g| {
+                let n = self.files_of(&Source::Group(g.id)).len();
+                self.make_node(Source::Group(g.id), &g.name, "tag", n, Vec::new())
+            });
+            let nodes = nodes.collect();
+            roots.push(self.make_node(Source::Heading(TAGS), TAGS, "", 0, nodes));
         }
 
         self.ivars().rebuilding.set(true);
@@ -1077,6 +1196,8 @@ impl LibraryController {
         let row = (0..v.outline.numberOfRows()).find(|&r| self.source_at(r).as_ref() == Some(&source));
         let hidden = || match &source {
             Source::Folder(f) => folders.iter().any(|root| f.starts_with(root)),
+            // They may only just have been added, and not be found yet.
+            Source::Single => library::read(|l| l.files.iter().any(|f| l.is_single(f))),
             _ => false,
         };
         if let Some(row) = row {
@@ -1221,6 +1342,7 @@ impl LibraryController {
             Source::All | Source::Notes | Source::Heading(_) => all().collect(),
             Source::Folder(folder) => all().filter(|p| p.starts_with(folder)).collect(),
             Source::Favorites => library::read(|l| all().filter(|p| l.favorites.contains(p)).collect()),
+            Source::Single => library::read(|l| all().filter(|p| l.is_single(p)).collect()),
             Source::Reading => {
                 let reading = |p: &PathBuf| {
                     let pages = d.files.get(p).and_then(|f| f.details.as_ref()).map_or(0, |i| i.pages);
@@ -1266,8 +1388,10 @@ impl LibraryController {
         let search = self.ivars().data.borrow().search.to_lowercase();
         let words: Vec<&str> = search.split_whitespace().collect();
         if !words.is_empty() {
+            let tags = library::read(library::Library::tag_names);
             files.retain(|p| {
-                let text = format!("{} {} {}", self.title(p), file_name(p), self.author(p)).to_lowercase();
+                let tags = tags.get(p).map_or("", String::as_str);
+                let text = format!("{} {} {} {tags}", self.title(p), file_name(p), self.author(p)).to_lowercase();
                 words.iter().all(|w| text.contains(w))
             });
         }
@@ -1316,6 +1440,7 @@ impl LibraryController {
             Source::Notes => NOTES.into(),
             Source::Reading => "Reading Now".into(),
             Source::Favorites => "Favorites".into(),
+            Source::Single => "Single PDFs".into(),
             Source::Folder(f) => file_name(f),
             Source::Group(id) => library::read(|l| l.group(*id).map(|g| g.name.clone())).unwrap_or_default(),
         };
@@ -1472,7 +1597,7 @@ impl LibraryController {
         let items = way.iter().map(|f| {
             let item = NSPathControlItem::new();
             item.setTitle(&NSString::from_str(&file_name(f)));
-            item.setImage(Some(&folder_icon(f, 16.0)));
+            item.setImage(Some(&folder_art::image(16.0)));
             item
         });
         v.path.setPathItems(&NSArray::from_retained_slice(&items.collect::<Vec<_>>()));
@@ -1497,8 +1622,21 @@ impl LibraryController {
 
     fn folder_tile(&self, at: usize) -> Option<Folder> {
         let (path, count) = self.ivars().data.borrow().folders.get(at)?.clone();
-        let icon = folder_icon(&path, 88.0);
-        Some(Folder { name: file_name(&path), count: counted(count, "PDF"), icon, path })
+        let covers = self.folder_covers(&path);
+        Some(Folder { name: file_name(&path), count: counted(count, "PDF"), covers, path })
+    }
+
+    /// The covers of the first two PDFs in a folder, by name, that have one.
+    fn folder_covers(&self, folder: &Path) -> Vec<Retained<NSImage>> {
+        let mut inside: Vec<PathBuf> = {
+            let d = self.ivars().data.borrow();
+            let readable = |f: &library_scan::Found| {
+                !f.offline && f.details.as_ref().is_some_and(|i| i.state == FileState::Readable)
+            };
+            d.files.values().filter(|f| f.path.starts_with(folder) && readable(f)).map(|f| f.path.clone()).collect()
+        };
+        inside.sort_by_cached_key(|p| NaturalKey(p.to_string_lossy().into_owned()));
+        inside.iter().filter_map(|p| self.cover(p)).take(2).collect()
     }
 
     fn file_at(&self, at: &NSIndexPath) -> Option<PathBuf> {
@@ -1551,7 +1689,7 @@ impl LibraryController {
             (library::read(|l| l.folders.is_empty()), d.scanning && d.files.is_empty(), lost)
         };
         let (title, text, button) = if whole > 0 {
-            ("No Matches", "Try another title, author or file name.", false)
+            ("No Matches", "Try another title, author, tag or file name.", false)
         } else if lost {
             (
                 "Oxie Can’t Open This Folder",
@@ -1562,13 +1700,16 @@ impl LibraryController {
             match source {
                 Source::All if no_folders => (
                     "Bring Your PDFs Together",
-                    "Add a folder of papers or books. Your files stay where they are.",
+                    "Add papers and books, or whole folders of them. Your files stay where they are.",
                     true,
                 ),
                 _ if scanning => ("Looking for PDFs…", "", false),
                 Source::Reading => ("Nothing Started Yet", "PDFs you are partway through show up here.", false),
                 Source::Favorites => ("No Favorites Yet", "Right-click a PDF and choose Add to Favorites.", false),
-                Source::Group(_) => ("Nothing Here Yet", "Drag PDFs here from the Finder, or from your library onto its name.", false),
+                Source::Group(id) if library::read(|l| l.group(*id).is_some_and(library::Group::is_tag)) => {
+                    ("No PDFs with This Tag", "Drag PDFs onto its name, or right-click them and choose Tags.", true)
+                }
+                Source::Group(_) => ("Nothing Here Yet", "Drag PDFs here from the Finder, or from your library onto its name.", true),
                 _ => ("No PDFs Here", "PDFs you put in this folder show up here.", false),
             }
         };
@@ -1581,6 +1722,8 @@ impl LibraryController {
         v.empty_title.setStringValue(&NSString::from_str(title));
         v.empty_text.setStringValue(&NSString::from_str(text));
         v.empty_button.setHidden(!button);
+        let what = if self.open_group().is_some() { "Add PDFs…" } else { "Add PDFs or Folders…" };
+        v.empty_button.setTitle(&NSString::from_str(what));
     }
 
     fn search_changed(&self) {
@@ -1702,9 +1845,12 @@ impl LibraryController {
     fn note_sources(&self) -> Vec<Option<(Source, String)>> {
         let mut out = vec![Some((Source::All, "All PDFs".to_string())), Some((Source::Favorites, "Favorites".into()))];
         let (folders, groups) = library::read(|l| (l.folders.clone(), l.groups.clone()));
-        if !groups.is_empty() {
-            out.push(None);
-            out.extend(groups.into_iter().map(|g| Some((Source::Group(g.id), g.name))));
+        let (tags, groups): (Vec<_>, Vec<_>) = groups.into_iter().partition(library::Group::is_tag);
+        for groups in [groups, tags] {
+            if !groups.is_empty() {
+                out.push(None);
+                out.extend(groups.into_iter().map(|g| Some((Source::Group(g.id), g.name))));
+            }
         }
         if !folders.is_empty() {
             out.push(None);
@@ -1899,6 +2045,7 @@ impl LibraryController {
             .map(|i| i + 1);
         let (title, author, reading) = (self.title(&path), self.author(&path), self.progress(&path));
         let favorite = library::read(|l| l.favorites.contains(&path));
+        let tags = library::read(|l| l.tags_of(&path));
         let place = path.parent().map(file_name).unwrap_or_default();
         let cover = self.cover(&path);
         let d = self.ivars().data.borrow();
@@ -1906,7 +2053,7 @@ impl LibraryController {
         let (offline, state) = (file.offline, file.details.as_ref().map(|i| i.state));
         let pages = file.details.as_ref().map_or(0, |i| i.pages);
         drop(d);
-        Some(Card { path, title, author, place, pages, progress: reading, favorite, offline, state, number, cover })
+        Some(Card { path, title, author, place, pages, progress: reading, favorite, tags, offline, state, number, cover })
     }
 
     fn selection(&self) -> Vec<PathBuf> {
@@ -1936,43 +2083,75 @@ impl LibraryController {
         }
     }
 
-    fn add_dropped_folders(&self, files: &[PathBuf]) -> bool {
-        let folders: Vec<_> = files.iter().filter(|f| f.is_dir()).collect();
-        let Some(first) = folders.first() else { return false };
-        library::edit(|l| folders.iter().for_each(|f| l.add_folder(f)));
-        let first = std::fs::canonicalize(first).unwrap_or_else(|_| first.to_path_buf());
-        self.ivars().data.borrow_mut().source = Source::Folder(first);
+    /// Add folders and PDFs to the library, and the PDFs to `group` if there is one.
+    fn take_in(&self, files: Vec<PathBuf>, group: Option<u32>, before: Option<&Path>) -> bool {
+        let (folders, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| f.is_dir());
+        let files = pdfs(files);
+        if folders.is_empty() && files.is_empty() {
+            return false;
+        }
+        library::edit(|l| {
+            folders.iter().for_each(|f| l.add_folder(f));
+            let single: Vec<PathBuf> = files.iter().filter(|f| l.is_single(f)).cloned().collect();
+            l.files.extend(single);
+        });
+        if let (Some(id), false) = (group, files.is_empty()) {
+            self.add_to_group(id, &files, before);
+        }
+        // Go where the new ones are, unless they went into a group.
+        let to = match folders.first() {
+            Some(first) => Some(Source::Folder(std::fs::canonicalize(first).unwrap_or_else(|_| first.clone()))),
+            None if group.is_some() => None,
+            None if library::read(|l| files.iter().any(|f| l.is_single(f))) => Some(Source::Single),
+            None => Some(Source::All),
+        };
         self.refresh();
+        if let Some(to) = to {
+            self.visit(to);
+        }
         true
     }
 
-    fn drop_on_sidebar(&self, files: Vec<PathBuf>, target: Option<Source>) -> bool {
-        if self.add_dropped_folders(&files) {
-            return true;
+    /// Choose PDFs, or folders of them, to add.
+    fn choose_files(&self, group: Option<u32>) {
+        let name = group.and_then(|id| library::read(|l| l.group(id).map(|g| g.name.clone())));
+        let text = match name {
+            Some(name) => format!("Choose PDFs for “{name}”. Your files stay where they are."),
+            None => "Choose PDFs, or folders of them. Your files stay where they are.".to_string(),
+        };
+        let panel = NSOpenPanel::openPanel(self.mtm());
+        panel.setCanChooseFiles(true);
+        panel.setCanChooseDirectories(group.is_none());
+        panel.setAllowsMultipleSelection(true);
+        #[allow(deprecated)]
+        panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str("pdf")])));
+        panel.setPrompt(Some(&NSString::from_str("Add")));
+        panel.setMessage(Some(&NSString::from_str(&text)));
+        if panel.runModal() == NSModalResponseOK {
+            let files = panel.URLs().iter().filter_map(|u| u.path()).map(|p| PathBuf::from(p.to_string())).collect();
+            self.take_in(files, group, None);
         }
-        let Some(Source::Group(id)) = target else { return false };
-        self.add_to_group(id, &pdfs(files), None);
-        true
+    }
+
+    fn drop_on_sidebar(&self, files: Vec<PathBuf>, target: Option<Source>) -> bool {
+        match target {
+            Some(Source::Group(id)) => self.take_in(files, Some(id), None),
+            _ => self.take_in(files, None, None),
+        }
     }
 
     /// PDFs in the empty space go to the end of the group, folders go into the library.
     fn over_space(&self, info: &ProtocolObject<dyn NSDraggingInfo>, drop: bool) -> bool {
         let files = dragged_files(info);
         let inside = info.draggingSource().is_some();
-        let fits = files.iter().any(|f| f.is_dir())
-            || files.iter().any(|f| is_pdf(f))
-                && self.open_group().is_some_and(|g| g.1 == GroupKind::Series || !inside);
+        let sorts = self.open_group().is_some_and(|g| g.1 == GroupKind::Series);
+        let fits = files.iter().any(|f| f.is_dir()) || files.iter().any(|f| is_pdf(f)) && (sorts || !inside);
         fits && (!drop || self.drop_on_grid(files, usize::MAX))
     }
 
     fn drop_on_grid(&self, files: Vec<PathBuf>, at: usize) -> bool {
-        if self.add_dropped_folders(&files) {
-            return true;
-        }
-        let Some((id, _)) = self.open_group() else { return false };
         let before = self.ivars().data.borrow().shown.get(at).cloned();
-        self.add_to_group(id, &pdfs(files), before.as_deref());
-        true
+        self.take_in(files, self.open_group().map(|g| g.0), before.as_deref())
     }
 
     fn add_to_group(&self, id: u32, files: &[PathBuf], before: Option<&Path>) {
@@ -1991,15 +2170,63 @@ impl LibraryController {
         if new { self.refresh() } else { self.update() }
     }
 
+    /// The PDFs a new group starts with: the selected ones, if it was made from their menu.
+    fn files_for(&self, item: Option<&NSMenuItem>) -> Vec<PathBuf> {
+        if item.is_some_and(|i| i.tag() == WITH_SELECTION) { self.selection() } else { Vec::new() }
+    }
+
+    /// Make a group in the sidebar, ready to be named.
     fn make_group(&self, kind: GroupKind, name: &str, files: Vec<PathBuf>) {
-        let (title, text) = match kind {
-            GroupKind::Collection => ("New Collection", "A group of PDFs from any folder. The files don’t move."),
-            GroupKind::Series => ("New Series", "PDFs in reading order, such as the volumes of a book."),
+        let tagging = matches!(kind, GroupKind::Tag(_)) && !files.is_empty();
+        let id = library::edit(|l| {
+            let name = l.free_name(name);
+            l.add_group(&name, kind, &files)
+        });
+        let heading = if matches!(kind, GroupKind::Tag(_)) { TAGS } else { GROUPS };
+        self.ivars().data.borrow_mut().folded.remove(&Source::Heading(heading));
+        // PDFs that get a tag stay in view.
+        if tagging {
+            self.update();
+        } else {
+            self.views().search.setStringValue(&NSString::from_str(""));
+            self.search_changed();
+            self.visit(Source::Group(id));
+        }
+        self.name_in_sidebar(id);
+    }
+
+    /// Edit the name of a group where it stands.
+    fn name_in_sidebar(&self, id: u32) {
+        let outline = &self.views().outline;
+        let Some(row) = (0..outline.numberOfRows()).find(|&r| self.source_at(r) == Some(Source::Group(id))) else {
+            return;
         };
-        let Some(name) = ask_for_text(self.mtm(), title, text, "Create", name, false) else { return };
-        let id = library::edit(|l| l.add_group(&name, kind, &files));
-        self.ivars().data.borrow_mut().source = Source::Group(id);
-        self.update();
+        outline.scrollRowToVisible(row);
+        let cell = outline.viewAtColumn_row_makeIfNecessary(0, row, true);
+        let text = cell.and_then(|c| c.downcast::<NSTableCellView>().ok()).and_then(|c| unsafe { c.textField() });
+        if let Some(text) = text {
+            self.views().window.makeFirstResponder(Some(&text));
+        }
+    }
+
+    /// A name in the sidebar is being typed, so its row has to stay.
+    fn is_naming(&self) -> bool {
+        let v = self.views();
+        let editor = v.window.firstResponder().and_then(|r| r.downcast::<NSTextView>().ok());
+        let field = editor.filter(|e| e.isFieldEditor()).and_then(|e| e.delegate());
+        field.is_some_and(|f| {
+            let f: &AnyObject = (*f).as_ref();
+            f.downcast_ref::<NSView>().is_some_and(|f| f.isDescendantOf(&v.outline))
+        })
+    }
+
+    /// The group whose name this field in the sidebar holds.
+    fn group_of(&self, field: &NSView) -> Option<u32> {
+        let outline = &self.views().outline;
+        match field.isDescendantOf(outline).then(|| self.source_at(outline.rowForView(field)))?? {
+            Source::Group(id) => Some(id),
+            _ => None,
+        }
     }
 
     fn add_item(&self, menu: &NSMenu, title: &str, action: Sel) -> Retained<NSMenuItem> {
@@ -2034,24 +2261,55 @@ impl LibraryController {
         let title = if all_favorites { "Remove from Favorites" } else { "Add to Favorites" };
         self.add_item(&menu, title, sel!(gridFavorite:));
 
+        let (tags, collections): (Vec<_>, Vec<_>) =
+            library::read(|l| l.groups.clone()).into_iter().partition(library::Group::is_tag);
+        let tag_menu = NSMenu::new(mtm);
+        for t in &tags {
+            let item = self.add_item(&tag_menu, &t.name, sel!(gridTag:));
+            item.setTag(t.id as isize);
+            if let GroupKind::Tag(color) = t.kind {
+                item.setImage(Some(&tags::dot(color, 16.0)));
+            }
+            let with = picked.iter().filter(|p| t.members.contains(p)).count();
+            item.setState(match with {
+                0 => NSControlStateValueOff,
+                n if n == picked.len() => NSControlStateValueOn,
+                _ => NSControlStateValueMixed,
+            });
+        }
+        if !tags.is_empty() {
+            tag_menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        self.add_item(&tag_menu, "New Tag", sel!(libraryNewTag:)).setTag(WITH_SELECTION);
+        let holder = NSMenuItem::new(mtm);
+        holder.setTitle(&NSString::from_str("Tags"));
+        holder.setSubmenu(Some(&tag_menu));
+        menu.addItem(&holder);
+
         let groups = NSMenu::new(mtm);
-        for g in library::read(|l| l.groups.clone()) {
+        for g in collections {
             let item = self.add_item(&groups, &g.name, sel!(gridAddToGroup:));
             item.setTag(g.id as isize);
         }
         if groups.numberOfItems() > 0 {
             groups.addItem(&NSMenuItem::separatorItem(mtm));
         }
-        self.add_item(&groups, "New Collection…", sel!(libraryNewCollection:));
-        self.add_item(&groups, "New Series…", sel!(libraryNewSeries:));
+        self.add_item(&groups, "New Group", sel!(libraryNewCollection:)).setTag(WITH_SELECTION);
+        self.add_item(&groups, "New Series", sel!(libraryNewSeries:)).setTag(WITH_SELECTION);
         let holder = NSMenuItem::new(mtm);
-        holder.setTitle(&NSString::from_str("Add to Collection"));
+        holder.setTitle(&NSString::from_str("Add to Group"));
         holder.setSubmenu(Some(&groups));
         menu.addItem(&holder);
         if picked.len() == 1 {
             self.add_item(&menu, "Edit Title…", sel!(gridEditTitle:));
         }
-        if let Some((id, _)) = self.open_group() {
+        if library::read(|l| picked.iter().all(|p| l.is_single(p))) {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            self.add_item(&menu, "Remove from Library…", sel!(gridForget:));
+        }
+        if let Some((id, kind)) = self.open_group()
+            && !matches!(kind, GroupKind::Tag(_))
+        {
             let name = library::read(|l| l.group(id).map(|g| g.name.clone())).unwrap_or_default();
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             self.add_item(&menu, &format!("Remove from “{name}”"), sel!(gridRemove:));
@@ -2224,10 +2482,11 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     items.push(menu_item(ID_EXPORT, "square.and.arrow.up", "Export Notes", &export));
 
     let add = NSMenu::new(mtm);
-    c.add_item(&add, "Add Folder…", sel!(libraryAddFolder:));
+    c.add_item(&add, "Add PDFs or Folders…", sel!(libraryAdd:));
     add.addItem(&NSMenuItem::separatorItem(mtm));
-    c.add_item(&add, "New Collection…", sel!(libraryNewCollection:));
-    c.add_item(&add, "New Series…", sel!(libraryNewSeries:));
+    c.add_item(&add, "New Group", sel!(libraryNewCollection:));
+    c.add_item(&add, "New Series", sel!(libraryNewSeries:));
+    c.add_item(&add, "New Tag", sel!(libraryNewTag:));
     items.push(menu_item(ID_ADD, "plus", "Add", &add));
 
     let search_item = NSSearchToolbarItem::initWithItemIdentifier(mtm.alloc(), &NSString::from_str(ID_SEARCH));
@@ -2273,7 +2532,7 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     }
     let scope = unsafe {
         NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
-            &NSArray::from_retained_slice(&["Inside PDFs", "Titles & Authors"].map(NSString::from_str)),
+            &NSArray::from_retained_slice(&["Inside PDFs", "Titles, Authors & Tags"].map(NSString::from_str)),
             NSSegmentSwitchTracking::SelectOne,
             Some(c),
             Some(sel!(libraryScope:)),
@@ -2360,9 +2619,9 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
         l.setAlignment(NSTextAlignment::Center);
         empty.addSubview(l);
     }
-    let empty_button = button("Add Folder…", sel!(libraryAddFolder:));
+    let empty_button = button("Add PDFs or Folders…", sel!(libraryFill:));
     empty_button.setBezelColor(Some(&NSColor::controlAccentColor()));
-    empty_button.setFrame(rect(145.0, 8.0, 130.0, 30.0));
+    empty_button.setFrame(rect(115.0, 8.0, 190.0, 30.0));
     empty.addSubview(&empty_button);
     let empty_area = EmptyArea::new(mtm, scroll.frame());
     empty_area.setAutoresizingMask(both);

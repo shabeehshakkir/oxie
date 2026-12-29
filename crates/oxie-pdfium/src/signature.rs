@@ -100,9 +100,9 @@ pub(crate) fn stored_text(lib: &PdfiumLib, annot: FPDF_ANNOTATION, key: &CStr) -
     Some(String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string())
 }
 
-/// Whether this is a signature or shape of Oxie's. A small one is still not a tick.
+/// Whether this is a signature, shape or highlight of Oxie's. A small one is still not a tick.
 pub(crate) fn is_drawing(lib: &PdfiumLib, annot: FPDF_ANNOTATION) -> bool {
-    [ART_KEY, crate::shape::SHAPE_KEY].iter().any(|key| stored_text(lib, annot, key).is_some())
+    [ART_KEY, crate::shape::SHAPE_KEY, crate::markup::MARK_KEY].iter().any(|key| stored_text(lib, annot, key).is_some())
 }
 
 fn read(lib: &PdfiumLib, annot: FPDF_ANNOTATION, frame: &PageFrame) -> Option<PlacedSignature> {

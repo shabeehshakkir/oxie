@@ -16,7 +16,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use oxie_core::{
-    DocumentCommand, EngineError, HighlightColor, LayoutMode, MarkupKind, PageIndex, PageSize,
+    DocumentCommand, EngineError, HighlightColor, LayoutMode, MarkStyle, MarkupKind, NoteKind, PageIndex, PageSize,
     ReadingTheme, SaveMode,
 };
 
@@ -26,8 +26,9 @@ use crate::highlight_bar::{
 };
 use crate::hud::{FloatingHud, HudCallbacks, NextVolume};
 use crate::inspector::InspectorPanel;
+use crate::mark_bar::{self, MarkBar};
 use crate::motion::set_shown;
-use crate::notes::NoteRef;
+use crate::notes::{NoteRef, markup_color};
 use crate::redact_panel::RedactPanel;
 use crate::organizer::{OrganizerCallbacks, PageOrganizerView};
 use crate::pdf_view::{OxiePdfView, PdfViewCallbacks, existing_note_target, write_pasteboard};
@@ -68,6 +69,7 @@ pub struct OxieWindowController {
     form_sub_bar: FormSubBar,
     text_sub_bar: TextSubBar,
     shape_bar: ShapeBar,
+    mark_bar: MarkBar,
     hud: FloatingHud,
     next_volume: NextVolume,
     organizer: PageOrganizerView,
@@ -346,6 +348,13 @@ impl OxieWindowController {
                     if let Some(rc) = wh_ed_tool.borrow().upgrade()
                         && let Ok(mut c) = rc.try_borrow_mut()
                     {
+                        let again = {
+                            let st = c.state.borrow();
+                            st.edit_tool == tool && st.selection.is_none()
+                        };
+                        // The picked tool clicked once more: its styles.
+                        let open = c.mark_bar.open.get();
+                        c.mark_bar.open.set(if again { !open } else { open && tool.is_markup_selection() });
                         c.select_edit_tool(tool);
                         if tool == EditTool::Sign {
                             c.signing.soon(sel!(signShowMenu:));
@@ -435,6 +444,22 @@ impl OxieWindowController {
             }),
         );
         main_container.addSubview(&shape_bar.view);
+
+        let wh_mark = weak_holder.clone();
+        let mark_bar = MarkBar::new(
+            mtm,
+            Box::new(move |kind, style| {
+                if let Some(rc) = wh_mark.borrow().upgrade()
+                    && let Ok(mut c) = rc.try_borrow_mut()
+                {
+                    mark_bar::choose(kind, style);
+                    // Text selected beforehand is what to mark.
+                    c.commit_selection_markup();
+                    c.refresh_status();
+                }
+            }),
+        );
+        main_container.addSubview(&mark_bar.view);
 
         // Floating interactive Liquid Glass bottom page & zoom HUD pill.
         let wh_p = weak_holder.clone();
@@ -637,19 +662,14 @@ impl OxieWindowController {
                 on_save_new: Box::new(move |page, rects, _quote, note, color| {
                     if let Some(rc) = wh_save_n.borrow().upgrade() {
                         let c = rc.borrow();
-                        let (r, g, b) = color.swatch_rgb();
-                        let rgba = [
-                            (r * 255.0).round() as u8,
-                            (g * 255.0).round() as u8,
-                            (b * 255.0).round() as u8,
-                            130,
-                        ];
+                        let rgba = markup_color(NoteKind::Markup(MarkupKind::Highlight), color.rgb());
                         {
                             let mut st = c.state.borrow_mut();
                             st.set_highlight_color_synced(color);
                             st.submit_command(DocumentCommand::AddMarkup {
                                 page,
                                 kind: MarkupKind::Highlight,
+                                style: mark_bar::chosen(MarkupKind::Highlight),
                                 rects,
                                 color: rgba,
                                 note,
@@ -708,6 +728,7 @@ impl OxieWindowController {
             form_sub_bar,
             text_sub_bar,
             shape_bar,
+            mark_bar,
             hud,
             next_volume,
             organizer,
@@ -960,6 +981,11 @@ impl OxieWindowController {
         self.shape_bar
             .set_visible(self.open_tools.is_some() && edit_tool == EditTool::Shape);
         self.shape_bar.sync(self.state.borrow().shape_style);
+        let styles = edit_tool.markup_kind().filter(|k| MarkStyle::choices(*k).len() > 1);
+        if let Some(kind) = styles {
+            self.mark_bar.sync(kind, [active_rgba[0], active_rgba[1], active_rgba[2]]);
+        }
+        self.mark_bar.set_visible(self.open_tools.is_some() && styles.is_some() && self.mark_bar.open.get());
         let size = self.pdf_view.inline_text_size();
         self.text_sub_bar
             .sync(size.unwrap_or_else(|| self.state.borrow().text_size_pt));
@@ -1010,6 +1036,8 @@ impl OxieWindowController {
         self.text_sub_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.shape_bar
+            .reposition(sz.width, sz.height, top_margin, self.find_visible);
+        self.mark_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.search_bar.reposition(sz.width, sz.height, top_margin);
         self.sidebar.sync_top_inset(top_chrome);
@@ -1563,16 +1591,13 @@ impl OxieWindowController {
                 .map(|(p, r, q)| (p, r, q, st.active_edit_color))
         };
         if let Some((page, rects, _quote, rgba)) = snap {
-            let alpha = match kind {
-                MarkupKind::Highlight => 128,
-                MarkupKind::Underline | MarkupKind::Strikeout => 235,
-            };
-            let color = [rgba[0], rgba[1], rgba[2], alpha];
+            let color = markup_color(NoteKind::Markup(kind), [rgba[0], rgba[1], rgba[2]]);
             {
                 let mut st = self.state.borrow_mut();
                 st.submit_command(DocumentCommand::AddMarkup {
                     page,
                     kind,
+                    style: mark_bar::chosen(kind),
                     rects,
                     color,
                     note: String::new(),
@@ -1622,6 +1647,8 @@ impl OxieWindowController {
         self.form_sub_bar.set_visible(false);
         self.text_sub_bar.set_visible(false);
         self.shape_bar.set_visible(false);
+        self.mark_bar.open.set(false);
+        self.mark_bar.set_visible(false);
         self.pdf_view.render_now();
         self.refresh_status();
     }
@@ -1688,7 +1715,6 @@ impl OxieWindowController {
             st.highlight_mode = tool.is_markup_selection();
             st.hand_tool = false;
             st.hover_page_pt = None;
-            st.needs_redraw = true;
             st.needs_redraw = true;
             if tool == EditTool::FormFill {
                 let vis = st.layout.visible_pages(st.viewport.visible_doc_rect());

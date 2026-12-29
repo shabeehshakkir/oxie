@@ -4,8 +4,8 @@
 use std::ffi::{c_int, c_ulong};
 
 use oxie_core::{
-    EngineError, FormField, FormFieldKind, FormFieldSource, PageFormLayout, PageIndex, PageRect,
-    PageSize, PageText, PdfRect, TextChar, TypedNote, VectorBox, VectorSegment, analyze_page_form, pdf_to_page_rect,
+    EngineError, FormField, FormFieldKind, FormFieldSource, PageFormLayout, PageFrame, PageIndex, PageRect,
+    PageSize, PageText, TextChar, TypedNote, VectorBox, VectorSegment, analyze_page_form,
 };
 
 use crate::bindings::{
@@ -42,37 +42,6 @@ fn transform_pt(m: FS_MATRIX, x: f32, y: f32) -> (f32, f32) {
     (m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)
 }
 
-pub(crate) fn page_box_origin_and_height(
-    lib: &PdfiumLib,
-    page: FPDF_PAGE,
-    page_size: PageSize,
-) -> (f32, f32, f32) {
-    let mut bbox = FS_RECTF {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-    if unsafe { (lib.fns.FPDF_GetPageBoundingBox)(page, &mut bbox) } != 0 {
-        let h = (bbox.top - bbox.bottom).abs();
-        if h > 0.1 {
-            return (bbox.left.min(bbox.right), bbox.bottom.min(bbox.top), h);
-        }
-    }
-    (0.0, 0.0, page_size.height_pt)
-}
-
-pub(crate) fn pdf_to_top_down(l: f32, b: f32, r: f32, t: f32, ox: f32, oy: f32, box_h: f32) -> PageRect {
-    pdf_to_page_rect(
-        PdfRect::new(l - ox, b - oy, r - ox, t - oy),
-        box_h,
-    )
-}
-
-fn pdf_pt_to_top_down(x: f32, y: f32, ox: f32, oy: f32, box_h: f32) -> (f32, f32) {
-    (x - ox, box_h - (y - oy))
-}
-
 pub(crate) fn read_u16_buf(query: impl Fn(*mut u16, c_ulong) -> c_ulong) -> String {
     let len = query(std::ptr::null_mut(), 0);
     if len <= 2 {
@@ -105,7 +74,7 @@ pub fn extract_page_form_layout(
         unsafe { (lib.fns.FORM_OnAfterLoadPage)(page, form_handle) };
     }
 
-    let (ox, oy, box_h) = page_box_origin_and_height(lib, page, page_size);
+    let frame = crate::signature::page_frame(lib, page, page_size);
     let signatures = crate::signature::list(lib, page, page_size);
     let shapes = crate::shape::list(lib, page, page_size).into_iter().map(|(_, s)| s).collect();
     let mut acro_fields = Vec::new();
@@ -133,15 +102,7 @@ pub fn extract_page_form_layout(
                 unsafe { (lib.fns.FPDFPage_CloseAnnot)(annot) };
                 continue;
             }
-            let rect = pdf_to_top_down(
-                fs_rect.left,
-                fs_rect.bottom,
-                fs_rect.right,
-                fs_rect.top,
-                ox,
-                oy,
-                box_h,
-            );
+            let rect = frame.rect_from_pdf([fs_rect.left, fs_rect.bottom, fs_rect.right, fs_rect.top]);
             let ftype = unsafe { (lib.fns.FPDFAnnot_GetFormFieldType)(form_handle, annot) };
             let flags = unsafe { (lib.fns.FPDFAnnot_GetFormFieldFlags)(form_handle, annot) };
             let read_only = (flags & FPDF_FORMFLAG_READONLY) != 0;
@@ -227,7 +188,7 @@ pub fn extract_page_form_layout(
         }
     }
 
-    let (notes, marks) = read_overlay_annotations(lib, page, ox, oy, box_h);
+    let (notes, marks) = read_overlay_annotations(lib, page, &frame);
 
     // Extract vector line segments, thin bars, and closed boxes (including CTM & Form XObjects).
     let mut segments = Vec::new();
@@ -244,9 +205,7 @@ pub fn extract_page_form_layout(
         lib,
         &top_objs,
         IDENTITY_MATRIX,
-        ox,
-        oy,
-        box_h,
+        &frame,
         page_size,
         0,
         &mut segments,
@@ -257,8 +216,7 @@ pub fn extract_page_form_layout(
     // A page that is mostly image is a scan: its lines and boxes are only in the pixels.
     let page_area = page_size.width_pt * page_size.height_pt;
     let is_image_page = images.area >= page_area * 0.5;
-    let is_upright = unsafe { (lib.fns.FPDFPage_GetRotation)(page) } == 0;
-    let scan = (is_image_page && is_upright)
+    let scan = is_image_page
         .then(|| render_page_content(lib, page, page_size, SCAN_SCALE))
         .flatten()
         .map(|(px, w, h)| analyze_scan(&px, w, h, SCAN_SCALE));
@@ -357,9 +315,7 @@ pub(crate) const MAX_MARK_PT: f32 = 45.0;
 fn read_overlay_annotations(
     lib: &PdfiumLib,
     page: FPDF_PAGE,
-    ox: f32,
-    oy: f32,
-    box_h: f32,
+    frame: &PageFrame,
 ) -> (Vec<TypedNote>, Vec<PageRect>) {
     let (mut notes, mut marks) = (Vec::new(), Vec::new());
     let count = unsafe { (lib.fns.FPDFPage_GetAnnotCount)(page) }.max(0);
@@ -371,7 +327,7 @@ fn read_overlay_annotations(
         let subtype = unsafe { (lib.fns.FPDFAnnot_GetSubtype)(annot) };
         let mut r = FS_RECTF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
         if unsafe { (lib.fns.FPDFAnnot_GetRect)(annot, &mut r) } != 0 {
-            let rect = pdf_to_top_down(r.left, r.bottom, r.right, r.top, ox, oy, box_h);
+            let rect = frame.rect_from_pdf([r.left, r.bottom, r.right, r.top]);
             if subtype == FPDF_ANNOT_FREETEXT {
                 let text = read_u16_buf(|buf, len| unsafe {
                     (lib.fns.FPDFAnnot_GetStringValue)(annot, c"Contents".as_ptr(), buf, len)
@@ -403,9 +359,7 @@ fn collect_page_objects(
     lib: &PdfiumLib,
     objs: &[FPDF_PAGEOBJECT],
     parent_ctm: FS_MATRIX,
-    ox: f32,
-    oy: f32,
-    box_h: f32,
+    frame: &PageFrame,
     page_size: PageSize,
     depth: u8,
     segments: &mut Vec<VectorSegment>,
@@ -436,9 +390,7 @@ fn collect_page_objects(
                 lib,
                 &children,
                 ctm,
-                ox,
-                oy,
-                box_h,
+                frame,
                 page_size,
                 depth + 1,
                 segments,
@@ -555,7 +507,7 @@ fn collect_page_objects(
                 continue;
             }
             let (wx, wy) = transform_pt(ctm, px, py);
-            let (tx, ty) = pdf_pt_to_top_down(wx, wy, ox, oy, box_h);
+            let (tx, ty) = frame.from_pdf(wx, wy);
             let closes = unsafe { (lib.fns.FPDFPathSegment_GetClose)(seg) } != 0;
 
             match stype {

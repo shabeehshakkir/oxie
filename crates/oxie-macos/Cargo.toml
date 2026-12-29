@@ -116,6 +116,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSSwitch",
     "NSPopUpButtonCell",
     "NSBezierPath",
+    "NSGradient",
     "NSHapticFeedback",
     "NSStringDrawing",
     "NSTrackingArea",

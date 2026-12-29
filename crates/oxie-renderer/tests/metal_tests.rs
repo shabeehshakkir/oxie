@@ -153,16 +153,16 @@ fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
 fn highlights_show_in_every_theme_and_text_on_them_can_be_read() {
     let mut renderer = MetalRenderer::with_pool_sizes(4, 2).expect("init metal renderer");
     let colorful = |c: [u8; 3]| c.iter().max().unwrap() - c.iter().min().unwrap();
-    // The highlighters, at half strength on white paper as they are saved.
     let marks = [[250, 204, 26], [51, 199, 97], [36, 133, 255], [245, 87, 143], [235, 56, 56]];
     for theme in [ReadingTheme::Normal, ReadingTheme::SmartDark, ReadingTheme::Sepia, ReadingTheme::HighContrast] {
         let paper = themed(&mut renderer, [255; 3], theme);
         let ink = themed(&mut renderer, [0; 3], theme);
-        for mark in marks {
-            let on_paper = mark.map(|v: u8| 127 + v / 2);
+        // The bright inks, and the colors of older versions at half strength.
+        let inks = marks.map(oxie_core::highlight_ink);
+        for on_paper in marks.map(|m| m.map(|v: u8| 127 + v / 2)).into_iter().chain(inks) {
             let seen = themed(&mut renderer, on_paper, theme);
-            assert!(colorful(seen) >= 60, "{theme:?} {mark:?} is dull: {seen:?}");
-            assert!(contrast(seen, ink) >= 4.5, "{theme:?} {mark:?} hides its text: {seen:?} {ink:?}");
+            assert!(colorful(seen) >= 60, "{theme:?} {on_paper:?} is dull: {seen:?}");
+            assert!(contrast(seen, ink) >= 4.5, "{theme:?} {on_paper:?} hides its text: {seen:?} {ink:?}");
         }
         // Links and red text are not highlights.
         for text in [[0, 0, 238], [6, 69, 173], [200, 30, 30]] {

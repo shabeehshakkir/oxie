@@ -39,7 +39,7 @@ impl PathSeg {
         }
     }
 
-    fn points(&self) -> impl Iterator<Item = (f32, f32)> {
+    pub(crate) fn points(&self) -> impl Iterator<Item = (f32, f32)> {
         let (all, n) = match *self {
             Self::Move(x, y) | Self::Line(x, y) => ([(x, y); 3], 1),
             Self::Curve([a, b, c, d, e, g]) => ([(a, b), (c, d), (e, g)], 3),
@@ -454,6 +454,24 @@ impl PageFrame {
             2 => (self.width - u, v),
             _ => (self.height - v, self.width - u),
         }
+    }
+
+    /// Matrix `[a, b, c, d, e, f]` that takes the page as shown, measured from its lower left
+    /// corner with y pointing up, into the PDF. What is drawn through it stands upright.
+    pub fn upright(&self) -> [f32; 6] {
+        let (a, b) = [(1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)][usize::from(self.quarter_turns % 4)];
+        let (e, f) = self.to_pdf(0.0, self.shown_height());
+        [a, b, -b, a, e, f]
+    }
+
+    /// The edges `(left, bottom, right, top)` of a rectangle, for use with `upright`.
+    pub fn upright_rect(&self, r: PageRect) -> (f32, f32, f32, f32) {
+        let height = self.shown_height();
+        (r.x, height - r.bottom(), r.right(), height - r.y)
+    }
+
+    fn shown_height(&self) -> f32 {
+        if self.quarter_turns.is_multiple_of(2) { self.height } else { self.width }
     }
 
     /// `[left, bottom, right, top]` inside the PDF.

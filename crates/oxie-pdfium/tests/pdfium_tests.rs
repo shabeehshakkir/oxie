@@ -303,6 +303,7 @@ fn pdfium_edit_annotations_text_save_reopen_and_undo() {
         .apply_command(&DocumentCommand::AddMarkup {
             page: PageIndex::new(0),
             kind: MarkupKind::Highlight,
+            style: oxie_core::MarkStyle::Plain,
             rects: vec![PageRect::new(10.0, 30.0, 80.0, 14.0)],
             color: [255, 224, 30, 140],
             note: "Important intro".to_string(),
@@ -314,6 +315,7 @@ fn pdfium_edit_annotations_text_save_reopen_and_undo() {
         .apply_command(&DocumentCommand::AddMarkup {
             page: PageIndex::new(0),
             kind: MarkupKind::Underline,
+            style: oxie_core::MarkStyle::Plain,
             rects: vec![PageRect::new(10.0, 50.0, 60.0, 12.0)],
             color: [0, 97, 255, 220],
             note: String::new(),
@@ -1466,6 +1468,7 @@ fn highlights_are_read_edited_and_removed_in_the_pdf_itself() {
         .apply_command(&DocumentCommand::AddMarkup {
             page,
             kind: MarkupKind::Highlight,
+            style: oxie_core::MarkStyle::Plain,
             rects: text.selection_rects(0, word_end),
             color: [250, 204, 26, 130],
             note: "first".to_string(),
@@ -2417,6 +2420,7 @@ fn scrub_metadata_strips_info_and_annotations() {
         .apply_command(&DocumentCommand::AddMarkup {
             page: PageIndex::new(0),
             kind: MarkupKind::Highlight,
+            style: oxie_core::MarkStyle::Plain,
             rects: vec![PageRect::new(60.0, 80.0, 80.0, 14.0)],
             color: [255, 230, 0, 128],
             note: "Private note".to_string(),
@@ -2729,4 +2733,210 @@ fn text_that_cannot_be_cut_is_covered_and_nothing_moves() {
     assert_eq!(moved_letters(&before, &after, rect), 0);
     assert!(after.full_text.contains("NEW"), "{}", after.full_text);
     let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn styled_marks_are_drawn_read_recolored_and_kept_in_the_file() {
+    use oxie_core::{DocumentCommand, MarkStyle, MarkupKind, SaveMode, highlight_ink};
+
+    let page = PageIndex::new(0);
+    let choices = [
+        (MarkupKind::Highlight, MarkStyle::Plain),
+        (MarkupKind::Highlight, MarkStyle::Rounded),
+        (MarkupKind::Highlight, MarkStyle::Brush),
+        (MarkupKind::Highlight, MarkStyle::Low),
+        (MarkupKind::Underline, MarkStyle::Wavy),
+    ];
+    for (kind, style) in choices {
+        // The word is on white paper instead of red.
+        let mut pdf = build_synthetic_pdf();
+        let red = pdf.windows(8).position(|w| w == b"1 0 0 rg").unwrap();
+        pdf[red..red + 8].copy_from_slice(b"1 1 1 rg");
+        let path = write_temp_pdf(&pdf);
+        let engine = PdfiumEngine::load_default().expect("load pdfium");
+        let mut session = engine.open_file(&path, None).expect("open pdf");
+        let text = session.extract_page_text(page).unwrap();
+        let word_end = text.chars.iter().position(|c| c.ch.is_whitespace()).unwrap_or(text.chars.len());
+        let render = |s: &mut dyn oxie_core::PdfDocumentSession| {
+            let mut px = Vec::new();
+            s.render_overview(page, 800, PageRotation::Deg0, &mut px).unwrap();
+            px
+        };
+        // Pixels are blue, green, red, alpha.
+        let black = |px: &[u8]| px.chunks(4).filter(|p| p[0] < 40 && p[1] < 40 && p[2] < 40).count();
+        let painted = |px: &[u8], [r, g, b]: [u8; 3]| {
+            px.chunks(4).filter(|p| p[2].abs_diff(r) < 6 && p[1].abs_diff(g) < 6 && p[0].abs_diff(b) < 6).count()
+        };
+        let before = render(session.as_mut());
+        let [r, g, b] = highlight_ink([250, 204, 26]);
+        session
+            .apply_command(&DocumentCommand::AddMarkup {
+                page,
+                kind,
+                style,
+                rects: text.selection_rects(0, word_end),
+                color: [r, g, b, 255],
+                note: "why".to_string(),
+            })
+            .unwrap();
+        let after = render(session.as_mut());
+        assert!(painted(&after, [r, g, b]) > 20, "{style:?} is painted in its ink");
+        if kind == MarkupKind::Highlight {
+            assert_eq!(black(&after), black(&before), "{style:?} keeps the text black");
+        }
+        let found = session.extract_page_markups(page).unwrap();
+        assert_eq!(found.len(), 1, "{style:?}");
+        assert_eq!((found[0].kind, found[0].color), (oxie_core::NoteKind::Markup(kind), [r, g, b]), "{style:?}");
+        assert_eq!((found[0].quote.as_str(), found[0].note.as_str()), (text.raw_text(0, word_end).as_str(), "why"));
+
+        let [r, g, b] = highlight_ink([36, 133, 255]);
+        session
+            .apply_command(&DocumentCommand::UpdateMarkup {
+                page,
+                kind: found[0].kind,
+                bounds: found[0].bounds,
+                color: Some([r, g, b, 255]),
+                note: "because".to_string(),
+            })
+            .unwrap();
+        session.save_pdf(&SaveMode::SaveInPlace { path: path.clone() }).unwrap();
+        drop(session);
+
+        let mut session = engine.open_file(&path, None).expect("open again");
+        let px = render(session.as_mut());
+        assert!(painted(&px, [r, g, b]) > 20, "{style:?} is repainted");
+        assert_eq!(painted(&px, highlight_ink([250, 204, 26])), 0, "{style:?} has none of the old color");
+        let found = session.extract_page_markups(page).unwrap();
+        assert_eq!((found[0].color, found[0].note.as_str()), ([r, g, b], "because"), "{style:?}");
+        session
+            .apply_command(&DocumentCommand::RemoveMarkup { page, kind: found[0].kind, bounds: found[0].bounds })
+            .unwrap();
+        assert_eq!(render(session.as_mut()), before, "{style:?} is gone without a trace");
+    }
+}
+
+#[test]
+fn reading_and_editing_land_in_the_right_place_on_turned_pages() {
+    use oxie_core::{CheckStyle, DocumentCommand, MarkStyle, MarkupKind, PagePoint, RedactionRegion, find_text_redaction_rects};
+
+    type Session = Box<dyn oxie_core::PdfDocumentSession>;
+    let page = PageIndex::new(0);
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    /// How many of the pixels in `r` are of a kind, one per point. Pixels are blue, green, red.
+    fn count(s: &Session, r: PageRect, is: impl Fn(&[u8]) -> bool) -> usize {
+        let size = s.page_sizes()[0];
+        let (w, h) = (size.width_pt as usize, size.height_pt as usize);
+        let mut px = vec![0; w * h * 4];
+        let request = TileRenderRequest {
+            page: PageIndex::new(0),
+            scale_px_per_pt: 1.0,
+            rotation: PageRotation::Deg0,
+            tile_origin_px: (0.0, 0.0),
+            pixel_size: PixelSize::new(w as u32, h as u32),
+            page_clip_pt: PageRect::new(0.0, 0.0, size.width_pt, size.height_pt),
+        };
+        s.render_tile(&request, &mut px, &|| false).unwrap();
+        let rows = (r.y.max(0.0) as usize)..(r.bottom().ceil() as usize).min(h);
+        rows.flat_map(|y| (r.x.max(0.0) as usize..(r.right().ceil() as usize).min(w)).map(move |x| (y * w + x) * 4))
+            .filter(|&i| is(&px[i..i + 4]))
+            .count()
+    }
+    let dark = |p: &[u8]| p[0] < 110 && p[1] < 110 && p[2] < 110;
+    let red = |p: &[u8]| p[2] > 200 && p[1] < 150 && p[0] < 150;
+    let find = |s: &Session, word: &str| find_text_redaction_rects(&s.extract_page_text(page).unwrap(), word, true);
+    let whole = PageRect::new(0.0, 0.0, 800.0, 800.0);
+
+    for turn in [0, 90, 180, 270] {
+        // The box the page shows does not start at the corner of the paper either.
+        let stream = "BT /F1 24 Tf 100 600 Td (SECRET) Tj 0 -30 Td (Second line) Tj ET\n";
+        let path = text_page_pdf(stream, &format!("/Rotate {turn} /CropBox [20 40 592 752]"));
+        let mut s: Session = engine.open_file(&path, None).expect("open");
+        let found = find(&s, "SECRET");
+        assert_eq!(found.len(), 1, "{turn}: a word is one strip");
+        let ink: usize = found.iter().map(|r| count(&s, *r, dark)).sum();
+        let ink = ink + find(&s, "Second line").iter().map(|r| count(&s, *r, dark)).sum::<usize>();
+        assert_eq!((ink > 100, ink), (true, count(&s, whole, dark)), "{turn}: text is where it is drawn");
+        let text = s.extract_page_text(page).unwrap();
+        assert_eq!(text.selection_rects(0, text.chars.len()).len(), 2, "{turn}: lines stay apart");
+
+        // New text stands upright where it was put, and can be found there.
+        s.apply_command(&DocumentCommand::AddText {
+            page,
+            point: PagePoint::new(200.0, 300.0),
+            text: "Marked".to_string(),
+            font_size_pt: 20.0,
+            color: [0, 0, 0, 255],
+        })
+        .unwrap();
+        let word = find(&s, "Marked")[0];
+        assert!(word.width > word.height * 2.0 && (word.x - 200.0).abs() < 3.0, "{turn}: {word:?}");
+        assert!((298.0..312.0).contains(&word.y), "{turn}: {word:?}");
+        assert!(count(&s, word, dark) > 50, "{turn}: the word is drawn there");
+
+        let color = [255, 0, 0, 255];
+        let lower = PageRect::new(word.x, word.y + word.height * 0.7, word.width, word.height * 0.5);
+        for (kind, style) in [
+            (MarkupKind::Highlight, MarkStyle::Plain),
+            (MarkupKind::Highlight, MarkStyle::Low),
+            (MarkupKind::Underline, MarkStyle::Plain),
+            (MarkupKind::Underline, MarkStyle::Wavy),
+            (MarkupKind::Strikeout, MarkStyle::Plain),
+        ] {
+            let what = format!("{turn} {kind:?} {style:?}");
+            s.apply_command(&DocumentCommand::AddMarkup {
+                page, kind, style, rects: vec![word], color, note: String::new(),
+            })
+            .unwrap();
+            for again in [false, true] {
+                let mark = s.extract_page_markups(page).unwrap().remove(0);
+                assert!(mark.rects[0].is_close_to(word, 0.1) && mark.quote == "Marked", "{what}: {mark:?}");
+                let (all, low) = (count(&s, whole, red), count(&s, lower, red));
+                assert!(all > 30, "{what}: {all}");
+                match (kind, style) {
+                    (MarkupKind::Underline, _) | (_, MarkStyle::Low) => assert!(low * 10 >= all * 5, "{what}: {low} of {all}"),
+                    (MarkupKind::Strikeout, _) => assert_eq!(low, 0, "{what}"),
+                    _ => assert!(low < all, "{what}"),
+                }
+                let command = if again {
+                    DocumentCommand::RemoveMarkup { page, kind: mark.kind, bounds: mark.bounds }
+                } else {
+                    DocumentCommand::UpdateMarkup { page, kind: mark.kind, bounds: mark.bounds, color: Some(color), note: String::new() }
+                };
+                s.apply_command(&command).unwrap();
+            }
+            assert_eq!(count(&s, whole, red), 0, "{what} is gone");
+        }
+
+        s.apply_command(&DocumentCommand::EditCellText {
+            page,
+            rect: word,
+            new_text: "Changed".to_string(),
+            font_size_pt: 20.0,
+            color: [0, 0, 0, 255],
+            clear_existing: true,
+            clear_rect: None,
+        })
+        .unwrap();
+        assert!(find(&s, "Marked").is_empty(), "{turn}: the old word is gone");
+        let new = find(&s, "Changed")[0];
+        assert!(new.width > new.height && (new.x - word.x).abs() < 4.0 && (new.y - word.y).abs() < 8.0, "{turn}: {new:?}");
+
+        let cell = PageRect::new(60.0, 60.0, 16.0, 16.0);
+        s.apply_command(&DocumentCommand::StampCheckmark { page, rect: cell, style: CheckStyle::Check, color }).unwrap();
+        let tick = count(&s, whole, red);
+        assert!(tick > 5 && count(&s, cell, red) == tick, "{turn}: the tick is in its box");
+        let half = PageRect::new(60.0, 60.0, 5.0, 7.0);
+        assert_eq!(count(&s, half, red), 0, "{turn}: the tick is upright");
+        s.apply_command(&DocumentCommand::ClearCheckmark { page, rect: cell }).unwrap();
+        assert_eq!(count(&s, whole, red), 0, "{turn}: the tick is gone");
+
+        let regions = found.iter().map(|&rect| RedactionRegion { page, rect }).collect();
+        s.apply_command(&DocumentCommand::RedactRegions { regions }).unwrap();
+        assert!(find(&s, "SECRET").is_empty() && !find(&s, "Changed").is_empty(), "{turn}: only the covered text is cut");
+        for r in &found {
+            let inner = PageRect::new(r.x + 2.0, r.y + 2.0, r.width - 4.0, r.height - 4.0);
+            assert!(count(&s, inner, dark) as f32 >= inner.width * inner.height, "{turn}: blacked out");
+        }
+        let _ = fs::remove_file(&path);
+    }
 }

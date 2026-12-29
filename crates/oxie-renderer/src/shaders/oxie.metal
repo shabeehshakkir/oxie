@@ -120,6 +120,13 @@ static inline float3 pure_hue(float3 rgb) {
     return (rgb - low) / max(high - low, 0.001);
 }
 
+// The same for a highlight in the dark, where yellow would look olive: it becomes amber.
+static inline float3 deep_hue(float3 rgb) {
+    float3 hue = pure_hue(rgb);
+    hue.g *= 1.0 - 0.22 * hue.r * (1.0 - hue.b);
+    return hue;
+}
+
 static inline float3 apply_reading_theme(float3 rgb, uint mode) {
     if (mode == 0u) {
         return rgb; // Normal
@@ -140,7 +147,7 @@ static inline float3 apply_reading_theme(float3 rgb, uint mode) {
         float b = inv_y + 1.772 * cb;
         float3 dark = clamp(float3(r, g, b), 0.0, 1.0);
         // A highlight stays a clear color, deep enough for the light text on it.
-        return mix(dark, 0.06 + 0.38 * pure_hue(rgb), highlighter(rgb));
+        return mix(dark, 0.06 + 0.38 * deep_hue(rgb), highlighter(rgb));
     } else if (mode == 2u) {
         // Sepia: warm paper tint with rich dark brown ink.
         float3 paper = float3(0.96, 0.93, 0.86);
@@ -160,7 +167,7 @@ static inline float3 apply_reading_theme(float3 rgb, uint mode) {
         float low = min(rgb.r, min(rgb.g, rgb.b));
         float colored = smoothstep(0.35, 0.65, high - low) * (1.0 - marked);
         plain = mix(plain, 0.45 + 0.55 * pure_hue(rgb), colored);
-        return mix(plain, 0.04 + 0.40 * pure_hue(rgb), marked);
+        return mix(plain, 0.04 + 0.40 * deep_hue(rgb), marked);
     }
 }
 

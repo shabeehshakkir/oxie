@@ -160,6 +160,7 @@ pub enum DocumentCommand {
     AddMarkup {
         page: PageIndex,
         kind: MarkupKind,
+        style: crate::mark::MarkStyle,
         rects: Vec<PageRect>,
         color: [u8; 4],
         note: String,

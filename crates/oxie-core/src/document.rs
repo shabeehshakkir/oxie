@@ -373,12 +373,28 @@ pub fn coalesce_line_rects(rects: &[PageRect]) -> Vec<PageRect> {
     let mut out: Vec<PageRect> = Vec::new();
     for &rect in rects {
         if let Some(last) = out.last_mut() {
+            // Letters lying on their side are wider than they are tall, and follow each other
+            // up or down the page.
+            let lying = rect.width > rect.height * 1.02 && (rect.width - last.width).abs() <= rect.width * 0.05;
+            if lying && (rect.x - last.x).abs() <= rect.width * 0.1 {
+                let gap = (rect.y - last.bottom()).max(last.y - rect.bottom());
+                if gap <= rect.width * 1.2 {
+                    *last = last.union(rect);
+                    continue;
+                }
+            }
+            if lying && last.height > last.width {
+                out.push(rect);
+                continue;
+            }
             let last_mid_y = last.y + last.height * 0.5;
             let rect_mid_y = rect.y + rect.height * 0.5;
             let max_h = last.height.max(rect.height).max(1.0);
             let same_line = (last_mid_y - rect_mid_y).abs() <= max_h * 0.55;
             let horizontal_gap = rect.x - last.right();
-            let close_enough = horizontal_gap <= max_h * 1.2 && rect.x >= last.x - max_h * 0.5;
+            // Text that is upside down, or read from right to left, goes on at the left.
+            let leftward_gap = last.x - rect.right();
+            let close_enough = horizontal_gap <= max_h * 1.2 && leftward_gap <= max_h * 0.6;
             if same_line && close_enough {
                 *last = last.union(rect);
                 continue;

@@ -31,8 +31,8 @@ fn tools_end(group: ToolGroup) -> f64 {
 
 const TOOL_SPECS: [(EditTool, &str, &str); 9] = [
     (EditTool::FormFill, "checklist", "Fill Forms, Tick Boxes & Edit Table Columns"),
-    (EditTool::Highlight, "highlighter", "Highlight Text"),
-    (EditTool::Underline, "underline", "Underline Text"),
+    (EditTool::Highlight, "highlighter", "Highlight Text (click again for styles)"),
+    (EditTool::Underline, "underline", "Underline Text (click again for styles)"),
     (EditTool::Strikeout, "strikethrough", "Strikethrough Text"),
     (EditTool::Text, "character.textbox", "Add Text"),
     (EditTool::Sign, "signature", "Sign"),

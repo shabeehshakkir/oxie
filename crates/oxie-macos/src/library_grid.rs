@@ -17,10 +17,12 @@ use objc2_foundation::{
     NSString, NSURL,
 };
 
+use crate::folder_art;
 use crate::quick_look;
 use crate::glass::sf_symbol_tinted;
 use crate::library::Progress;
 use crate::library_scan::FileState;
+use crate::tags;
 
 pub const COVER_ITEM: NSSize = NSSize::new(150.0, 246.0);
 pub const FOLDER_ITEM: NSSize = NSSize::new(150.0, 144.0);
@@ -34,7 +36,8 @@ pub struct Folder {
     pub name: String,
     /// "12 PDFs"
     pub count: String,
-    pub icon: Retained<NSImage>,
+    /// The first pages that look out of it.
+    pub covers: Vec<Retained<NSImage>>,
 }
 
 pub enum Tile {
@@ -50,6 +53,8 @@ pub struct Card {
     pub pages: u32,
     pub progress: Progress,
     pub favorite: bool,
+    /// The names and colors of its tags.
+    pub tags: Vec<(String, u8)>,
     pub offline: bool,
     pub state: Option<FileState>,
     /// Its place in a series.
@@ -245,14 +250,45 @@ fn draw_selection(behind: NSRect, title: &str, title_area: NSRect, lines: u32) {
 }
 
 /// A name with a second line below it, both centred.
-fn draw_caption(b: NSRect, y: f64, title: &str, detail: &str, selected: bool, lines: u32) {
+fn draw_caption(b: NSRect, y: f64, title: &str, detail: &str, tags: &[(String, u8)], selected: bool, lines: u32) {
     let color = if selected { NSColor::whiteColor() } else { NSColor::labelColor() };
     let centered = |size, weight, color, lines| Style { size, weight, color, align: NSTextAlignment::Center, lines };
     let room = 16.0 * f64::from(lines);
     let area = rect(10.0, y, b.size.width - 20.0, room);
     let used = draw_text(title, area, &centered(12.0, TITLE_WEIGHT, &color, lines)).min(room);
     let area = rect(10.0, y + used + 3.0, b.size.width - 20.0, 15.0);
+    // The dots stand before the text, and both are centred together.
+    let dots = dots_width(tags);
+    let gap = if dots > 0.0 && !detail.is_empty() { 5.0 } else { 0.0 };
+    let text = text_size(detail, area.size, 11.0, 0.0, 1).width;
+    let left = area.origin.x + ((area.size.width - dots - gap - text) / 2.0).max(0.0);
+    draw_dots(tags, left, area.origin.y + 7.0);
+    let area = rect(area.origin.x + dots + gap, area.origin.y, area.size.width - dots - gap, 15.0);
     draw_text(detail, area, &centered(11.0, 0.0, &NSColor::secondaryLabelColor(), 1));
+}
+
+const DOT: f64 = 9.0;
+const DOT_STEP: f64 = 6.0;
+/// More dots than this would only crowd.
+const MOST_DOTS: usize = 4;
+
+fn dots_width(tags: &[(String, u8)]) -> f64 {
+    match tags.len().min(MOST_DOTS) {
+        0 => 0.0,
+        n => DOT + (n - 1) as f64 * DOT_STEP,
+    }
+}
+
+/// Dots in the colors of the tags, overlapping as in the Finder.
+fn draw_dots(tags: &[(String, u8)], x: f64, middle: f64) {
+    for (i, (_, color)) in tags.iter().take(MOST_DOTS).enumerate() {
+        let x = x + i as f64 * DOT_STEP;
+        if i > 0 {
+            let around = rect(x - 1.0, middle - DOT / 2.0 - 1.0, DOT + 2.0, DOT + 2.0);
+            rounded(around, DOT / 2.0 + 1.0, &NSColor::windowBackgroundColor());
+        }
+        rounded(rect(x, middle - DOT / 2.0, DOT, DOT), DOT / 2.0, &tags::color(*color));
+    }
 }
 
 fn draw_folder_tile(folder: &Folder, b: NSRect, selected: bool) {
@@ -263,8 +299,8 @@ fn draw_folder_tile(folder: &Folder, b: NSRect, selected: bool) {
         let title = rect(10.0, top, b.size.width - 20.0, 16.0);
         draw_selection(rect(icon.origin.x - 6.0, 2.0, ICON + 12.0, ICON + 10.0), &folder.name, title, 1);
     }
-    draw_image(&folder.icon, icon);
-    draw_caption(b, top, &folder.name, &folder.count, selected, 1);
+    folder_art::draw(&folder.covers, icon);
+    draw_caption(b, top, &folder.name, &folder.count, &[], selected, 1);
 }
 
 fn draw_tile(card: &Card, b: NSRect, selected: bool) {
@@ -296,7 +332,7 @@ fn draw_tile(card: &Card, b: NSRect, selected: bool) {
         let style = Style { size: 11.0, weight: 0.4, color: &NSColor::whiteColor(), align: NSTextAlignment::Center, lines: 1 };
         draw_text(&number.to_string(), rect(left + 5.0, top_edge + 7.0, 24.0, 14.0), &style);
     }
-    draw_caption(b, top, &card.title, &card.status(), selected, 2);
+    draw_caption(b, top, &card.title, &card.status(), &card.tags, selected, 2);
 }
 
 /// What rows have in common: the selection, or a line below that starts where the text does.
@@ -313,7 +349,7 @@ fn draw_row_back(b: NSRect, text_from: f64, selected: bool) {
 fn draw_folder_row(folder: &Folder, b: NSRect, selected: bool) {
     let (w, h) = (b.size.width, b.size.height);
     draw_row_back(b, 56.0, selected);
-    draw_image(&folder.icon, rect(9.0, (h - 36.0) / 2.0, 36.0, 36.0));
+    folder_art::draw(&folder.covers, rect(8.0, (h - 38.0) / 2.0, 38.0, 38.0));
     let style = |size, weight, color, align| Style { size, weight, color, align, lines: 1 };
     let (primary, secondary) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
     let area = rect(56.0, h / 2.0 - 9.0, w - 220.0, 18.0);
@@ -338,7 +374,11 @@ fn draw_row(card: &Card, b: NSRect, selected: bool) {
     x += 46.0;
     let end = w - 12.0;
     let status = 116.0;
-    let room = end - status - 26.0 - x;
+    let dots = dots_width(&card.tags);
+    let star = if card.favorite { 26.0 } else { 0.0 };
+    draw_dots(&card.tags, end - status - star - dots - 6.0, h / 2.0);
+    let gap = if dots > 0.0 { 12.0 } else { 0.0 };
+    let room = end - status - 26.0 - dots - gap - x;
     let plain = |size, weight, color| Style { size, weight, color, align: NSTextAlignment::Left, lines: 1 };
     draw_text(&card.title, rect(x, 10.0, room, 18.0), &plain(13.0, 0.23, &primary));
     let detail = if card.author.is_empty() { card.place.clone() } else { format!("{}  ·  {}", card.author, card.place) };
@@ -358,13 +398,23 @@ fn draw_row(card: &Card, b: NSRect, selected: bool) {
 impl LibraryCell {
     fn set_tile(&self, tile: Tile) {
         let (title, detail, path) = match &tile {
-            Tile::File(card) => (&card.title, card.status(), &card.path),
+            Tile::File(card) => {
+                let tags = card.tags.iter().map(|t| format!(", tagged {}", t.0)).collect::<String>();
+                (&card.title, card.status() + &tags, &card.path)
+            }
             Tile::Folder(folder) => (&folder.name, format!("Folder, {}", folder.count), &folder.path),
         };
         let label = format!("{title}, {detail}");
         self.setAccessibilityElement(true);
         self.setAccessibilityLabel(Some(&NSString::from_str(&label)));
-        self.setToolTip(Some(&NSString::from_str(&format!("{title}\n{}", path.display()))));
+        let mut tip = format!("{title}\n{}", path.display());
+        if let Tile::File(Card { tags, .. }) = &tile
+            && !tags.is_empty()
+        {
+            let names: Vec<&str> = tags.iter().map(|t| t.0.as_str()).collect();
+            tip.push_str(&format!("\nTags: {}", names.join(", ")));
+        }
+        self.setToolTip(Some(&NSString::from_str(&tip)));
         *self.ivars().tile.borrow_mut() = Some(tile);
         self.setNeedsDisplay(true);
     }
