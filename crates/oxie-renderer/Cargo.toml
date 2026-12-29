@@ -1,0 +1,32 @@
+[package]
+name = "oxie-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxie-core.workspace = true
+thiserror.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString", "NSError", "NSValue", "NSRange"] }
+objc2-metal = { workspace = true, features = [
+    "MTLDevice",
+    "MTLCommandQueue",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPipeline",
+    "MTLLibrary",
+    "MTLTexture",
+    "MTLBuffer",
+    "MTLTypes",
+    "MTLPixelFormat",
+    "MTLResource",
+    "MTLRenderPass",
+    "MTLDrawable",
+    "MTLAllocation",
+    "MTLSampler",
+    "MTLStageInputOutputDescriptor",
+] }
+objc2-quartz-core = { workspace = true, features = ["CAMetalLayer", "CALayer"] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes"] }

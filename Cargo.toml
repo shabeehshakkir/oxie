@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/oxie-core",
+    "crates/oxie-pdfium",
+    "crates/oxie-cache",
+    "crates/oxie-search",
+    "crates/oxie-renderer",
+    "crates/oxie-sign",
+    "crates/oxie-macos",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+oxie-core = { path = "crates/oxie-core" }
+oxie-pdfium = { path = "crates/oxie-pdfium" }
+oxie-cache = { path = "crates/oxie-cache" }
+oxie-search = { path = "crates/oxie-search" }
+oxie-renderer = { path = "crates/oxie-renderer" }
+oxie-sign = { path = "crates/oxie-sign" }
+
+thiserror = "2"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+libloading = "0.8"
+memmap2 = "0.9"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+regex = "1"
+
+objc2 = "0.6.5"
+objc2-foundation = "0.3.2"
+objc2-app-kit = "0.3.2"
+objc2-metal = "0.3.2"
+objc2-quartz-core = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-core-text = "0.3.2"
+objc2-security = "0.3.2"
+lopdf = { version = "0.48", default-features = false }
+dispatch2 = "0.3.1"
+block2 = "0.6.2"

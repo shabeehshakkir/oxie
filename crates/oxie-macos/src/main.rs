@@ -1,0 +1,60 @@
+mod annotations_io;
+mod app_delegate;
+mod crash_log;
+mod glass;
+mod highlight_bar;
+mod hud;
+mod ink;
+mod inspector;
+mod lookup;
+mod menus;
+mod notes;
+mod pdf_view;
+mod placement;
+mod reading_state;
+mod recent;
+mod search_bar;
+mod sidebar;
+mod signature_pad;
+mod signature_row;
+mod signature_store;
+mod signing;
+mod sidebar_footer;
+mod sidebar_rows;
+mod state;
+mod toolbar;
+mod understand_popover;
+mod welcome;
+mod window;
+
+use std::path::PathBuf;
+
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_foundation::MainThreadMarker;
+
+use crate::app_delegate::OxieAppDelegate;
+
+fn main() {
+    crash_log::init_logging();
+
+    let initial_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .filter_map(|arg| {
+            let s = arg.to_string_lossy();
+            if s.starts_with('-') {
+                None
+            } else {
+                Some(PathBuf::from(arg))
+            }
+        })
+        .collect();
+
+    let mtm = MainThreadMarker::new().expect("Oxie must launch on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+
+    let delegate = OxieAppDelegate::new(mtm, initial_paths);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+}

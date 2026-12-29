@@ -1,0 +1,9 @@
+[package]
+name = "oxie-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxie-core.workspace = true
+regex.workspace = true

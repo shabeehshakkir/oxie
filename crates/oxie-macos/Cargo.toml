@@ -1,0 +1,125 @@
+[package]
+name = "oxie-macos"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "oxie"
+path = "src/main.rs"
+
+[dependencies]
+oxie-core.workspace = true
+oxie-pdfium.workspace = true
+oxie-cache.workspace = true
+oxie-search.workspace = true
+oxie-renderer.workspace = true
+oxie-sign.workspace = true
+memmap2.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+libc.workspace = true
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "NSString",
+    "NSURL",
+    "NSArray",
+    "NSNotification",
+    "NSGeometry",
+    "NSError",
+    "NSObject",
+    "NSProcessInfo",
+    "NSValue",
+    "NSData",
+    "NSBundle",
+    "NSDictionary",
+    "NSAttributedString",
+    "NSRange",
+    "NSIndexSet",
+    "NSDate",
+    "NSDateFormatter",
+    "NSFormatter",
+    "NSPathUtilities",
+    "NSRunLoop",
+] }
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSRunningApplication",
+    "NSWindow",
+    "NSWindowTabGroup",
+    "NSView",
+    "NSResponder",
+    "NSEvent",
+    "NSMenu",
+    "NSMenuItem",
+    "NSToolbar",
+    "NSToolbarItem",
+    "NSSplitView",
+    "NSVisualEffectView",
+    "NSScrollView",
+    "NSClipView",
+    "NSOutlineView",
+    "NSTableView",
+    "NSTableColumn",
+    "NSTableCellView",
+    "NSTableRowView",
+    "NSTextField",
+    "NSTextFieldCell",
+    "NSControl",
+    "NSCell",
+    "NSButton",
+    "NSButtonCell",
+    "NSSegmentedControl",
+    "NSSearchField",
+    "NSSearchFieldCell",
+    "NSImage",
+    "NSImageView",
+    "NSBitmapImageRep",
+    "NSColor",
+    "NSFont",
+    "NSCursor",
+    "NSPasteboard",
+    "NSOpenPanel",
+    "NSSavePanel",
+    "NSPanel",
+    "NSAlert",
+    "NSWorkspace",
+    "NSDragging",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSLayoutConstraint",
+    "NSStackView",
+    "NSScreen",
+    "NSUserInterfaceLayout",
+    "NSUserInterfaceValidation",
+    "NSPopUpButton",
+    "NSPopUpButtonCell",
+    "NSBezierPath",
+    "NSHapticFeedback",
+    "NSStringDrawing",
+    "NSTrackingArea",
+    "NSTouch",
+    "NSSecureTextField",
+    "NSImageRep",
+    "block2",
+    "NSBox",
+    "NSSplitViewController",
+    "NSSplitViewItem",
+    "NSViewController",
+    "NSMenuToolbarItem",
+    "NSPopover",
+    "NSPressureConfiguration",
+    "NSHapticFeedback",
+    "NSAttributedString",
+    "NSAppearance",
+    "NSText",
+    "NSTextView",
+] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer"] }
+objc2-metal = { workspace = true, features = ["MTLDevice", "MTLPixelFormat", "MTLTexture"] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFBase", "CFString", "CFArray", "CFDictionary", "CFAttributedString"] }
+objc2-core-graphics = { workspace = true, features = ["CGGeometry", "CGColor", "CGPath", "CGAffineTransform", "CGFont"] }
+objc2-core-text = { workspace = true, features = ["objc2-core-graphics", "CTFont", "CTLine", "CTRun", "CTStringAttributes", "CTFontDescriptor"] }
+dispatch2.workspace = true
+block2.workspace = true

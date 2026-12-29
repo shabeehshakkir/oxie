@@ -1,0 +1,576 @@
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use oxie_core::{
+    DocumentCommand, DocumentId, MutationSummary, PageFormLayout, PageIndex, PageLink, PageMarkup,
+    PageRotation, PageText, PdfDocumentSession, PixelSize, RenderOutcome, SaveMode, SaveOutcome,
+    TileKey, TileRenderRequest,
+};
+use parking_lot::{Condvar, Mutex};
+
+use crate::pool::TileBufferPool;
+
+/// Lower numeric value = higher scheduling priority.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum JobPriority {
+    Mutation = 0,
+    VisibleTile = 1,
+    VisibleOverview = 2,
+    VisibleText = 3,
+    Thumbnail = 4,
+    Prefetch = 5,
+    TextExtract = 6,
+    LinksExtract = 7,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum JobKey {
+    Mutation(u64),
+    Tile(TileKey),
+    Overview(DocumentId, PageIndex),
+    Thumbnail(DocumentId, PageIndex),
+    Text(DocumentId, PageIndex),
+    Links(DocumentId, PageIndex),
+    Markups(DocumentId, PageIndex),
+    FormLayout(DocumentId, PageIndex),
+}
+
+#[derive(Debug, Clone)]
+pub enum SchedulerRequest {
+    RenderTile {
+        key: TileKey,
+        req: TileRenderRequest,
+        epoch: u64,
+        priority: JobPriority,
+    },
+    RenderOverview {
+        doc_id: DocumentId,
+        page: PageIndex,
+        target_width_px: u32,
+        rotation: PageRotation,
+        epoch: u64,
+        priority: JobPriority,
+    },
+    RenderThumbnail {
+        doc_id: DocumentId,
+        page: PageIndex,
+        target_width_px: u32,
+    },
+    ExtractText {
+        doc_id: DocumentId,
+        page: PageIndex,
+        priority: JobPriority,
+    },
+    ExtractLinks {
+        doc_id: DocumentId,
+        page: PageIndex,
+    },
+    ExtractMarkups {
+        doc_id: DocumentId,
+        page: PageIndex,
+    },
+    ExtractFormLayout {
+        doc_id: DocumentId,
+        page: PageIndex,
+        page_text: Option<PageText>,
+    },
+    ApplyCommand(DocumentCommand),
+    Undo,
+    Redo,
+    Save(SaveMode),
+}
+
+impl SchedulerRequest {
+    pub fn job_key(&self) -> JobKey {
+        match *self {
+            Self::RenderTile { key, .. } => JobKey::Tile(key),
+            Self::RenderOverview { doc_id, page, .. } => JobKey::Overview(doc_id, page),
+            Self::RenderThumbnail { doc_id, page, .. } => JobKey::Thumbnail(doc_id, page),
+            Self::ExtractText { doc_id, page, .. } => JobKey::Text(doc_id, page),
+            Self::ExtractLinks { doc_id, page } => JobKey::Links(doc_id, page),
+            Self::ExtractMarkups { doc_id, page } => JobKey::Markups(doc_id, page),
+            Self::ExtractFormLayout { doc_id, page, .. } => JobKey::FormLayout(doc_id, page),
+            Self::ApplyCommand(_) | Self::Undo | Self::Redo | Self::Save(_) => {
+                JobKey::Mutation(0)
+            }
+        }
+    }
+
+    pub fn is_mutation(&self) -> bool {
+        matches!(
+            self,
+            Self::ApplyCommand(_) | Self::Undo | Self::Redo | Self::Save(_)
+        )
+    }
+
+    pub fn priority(&self) -> JobPriority {
+        match *self {
+            Self::RenderTile { priority, .. } => priority,
+            Self::RenderOverview { priority, .. } => priority,
+            Self::RenderThumbnail { .. } => JobPriority::Thumbnail,
+            Self::ExtractText { priority, .. } => priority,
+            Self::ExtractLinks { .. } | Self::ExtractMarkups { .. } => JobPriority::LinksExtract,
+            Self::ExtractFormLayout { .. } => JobPriority::VisibleText,
+            Self::ApplyCommand(_) | Self::Undo | Self::Redo | Self::Save(_) => {
+                JobPriority::Mutation
+            }
+        }
+    }
+
+    pub fn epoch(&self) -> Option<u64> {
+        match *self {
+            Self::RenderTile { epoch, .. } => Some(epoch),
+            Self::RenderOverview { epoch, .. } => Some(epoch),
+            _ => None,
+        }
+    }
+}
+
+pub enum SchedulerEvent {
+    TileReady {
+        key: TileKey,
+        size: PixelSize,
+        bytes: Vec<u8>,
+        epoch: u64,
+    },
+    OverviewReady {
+        doc_id: DocumentId,
+        page: PageIndex,
+        size: PixelSize,
+        bytes: Vec<u8>,
+    },
+    ThumbnailReady {
+        doc_id: DocumentId,
+        page: PageIndex,
+        size: PixelSize,
+        bytes: Vec<u8>,
+    },
+    TextReady {
+        doc_id: DocumentId,
+        page: PageIndex,
+        text: PageText,
+    },
+    LinksReady {
+        doc_id: DocumentId,
+        page: PageIndex,
+        links: Vec<PageLink>,
+    },
+    MarkupsReady {
+        doc_id: DocumentId,
+        page: PageIndex,
+        markups: Vec<PageMarkup>,
+    },
+    FormLayoutReady {
+        doc_id: DocumentId,
+        page: PageIndex,
+        layout: PageFormLayout,
+    },
+    MutationApplied(MutationSummary),
+    SaveCompleted(SaveOutcome),
+    MutationFailed(String),
+    Error {
+        job: JobKey,
+        message: String,
+    },
+}
+
+struct QueuedJob {
+    priority: JobPriority,
+    seq: u64,
+    request: SchedulerRequest,
+}
+
+impl PartialEq for QueuedJob {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+impl Eq for QueuedJob {}
+impl PartialOrd for QueuedJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for QueuedJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse order because BinaryHeap is a max-heap and lower priority number runs first.
+        other
+            .priority
+            .cmp(&self.priority)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct Mailbox {
+    heap: BinaryHeap<QueuedJob>,
+    /// Queued or running jobs, with the epoch of the newest request for each.
+    in_flight: HashMap<JobKey, Option<u64>>,
+    next_seq: u64,
+    shutdown: bool,
+}
+
+impl Mailbox {
+    /// Forget a job, unless a newer request for the same thing is still queued.
+    fn finish(&mut self, key: &JobKey, epoch: Option<u64>) {
+        if self.in_flight.get(key) == Some(&epoch) {
+            self.in_flight.remove(key);
+        }
+    }
+}
+
+struct SharedState {
+    mailbox: Mutex<Mailbox>,
+    cv: Condvar,
+    epoch: Arc<AtomicU64>,
+    cancel_all: AtomicBool,
+}
+
+/// Dedicated single-owner PDFium worker scheduler.
+/// Guarantees PDFium is only accessed from one thread per document session,
+/// prioritizes visible tiles above background indexing, and drops stale epochs immediately.
+pub struct RenderScheduler {
+    shared: Arc<SharedState>,
+    events_rx: Receiver<SchedulerEvent>,
+    pool: Arc<TileBufferPool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl RenderScheduler {
+    pub fn spawn(
+        session: Box<dyn PdfDocumentSession>,
+        epoch: Arc<AtomicU64>,
+        pool: Arc<TileBufferPool>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
+        let (tx, rx) = unbounded();
+        let shared = Arc::new(SharedState {
+            mailbox: Mutex::new(Mailbox {
+                heap: BinaryHeap::new(),
+                in_flight: HashMap::new(),
+                next_seq: 0,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+            epoch,
+            cancel_all: AtomicBool::new(false),
+        });
+
+        let worker_shared = Arc::clone(&shared);
+        let worker_pool = Arc::clone(&pool);
+        let worker = thread::Builder::new()
+            .name("oxie-pdf-worker".to_string())
+            .spawn(move || worker_loop(session, worker_shared, worker_pool, tx, wake))
+            .expect("spawn oxie pdf worker");
+
+        Self {
+            shared,
+            events_rx: rx,
+            pool,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn bump_epoch(&self) -> u64 {
+        self.shared.epoch.fetch_add(1, AtomicOrdering::AcqRel) + 1
+    }
+
+    pub fn submit(&self, request: SchedulerRequest) -> bool {
+        let is_mutation = request.is_mutation();
+        let priority = request.priority();
+        let promote_text = matches!(
+            request,
+            SchedulerRequest::ExtractText {
+                priority: JobPriority::VisibleText,
+                ..
+            }
+        );
+        let mut mailbox = self.shared.mailbox.lock();
+        if mailbox.shutdown {
+            return false;
+        }
+        let seq = mailbox.next_seq;
+        mailbox.next_seq = mailbox.next_seq.wrapping_add(1);
+        let key = if is_mutation {
+            JobKey::Mutation(seq)
+        } else {
+            request.job_key()
+        };
+        if !is_mutation {
+            // A job from an older epoch will be dropped when its turn comes, so it must not
+            // stand in for this request.
+            let epoch = request.epoch();
+            let pending = mailbox.in_flight.insert(key, epoch);
+            if pending == Some(epoch) && !promote_text {
+                return false;
+            }
+        }
+        mailbox.heap.push(QueuedJob {
+            priority,
+            seq,
+            request,
+        });
+        self.shared.cv.notify_one();
+        true
+    }
+
+    pub fn drain_events(&self) -> Vec<SchedulerEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.events_rx.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    pub fn events_receiver(&self) -> &Receiver<SchedulerEvent> {
+        &self.events_rx
+    }
+
+    pub fn recycle_buffer(&self, buf: Vec<u8>) {
+        self.pool.release(buf);
+    }
+
+    pub fn is_in_flight(&self, key: &JobKey) -> bool {
+        self.shared.mailbox.lock().in_flight.contains_key(key)
+    }
+}
+
+impl Drop for RenderScheduler {
+    fn drop(&mut self) {
+        self.shared.cancel_all.store(true, AtomicOrdering::Release);
+        {
+            let mut mailbox = self.shared.mailbox.lock();
+            mailbox.shutdown = true;
+            self.shared.cv.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// How long a document sits still before its worker frees its caches.
+const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(5);
+
+fn worker_loop(
+    mut session: Box<dyn PdfDocumentSession>,
+    shared: Arc<SharedState>,
+    pool: Arc<TileBufferPool>,
+    tx: Sender<SchedulerEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
+) {
+    let mut caches_warm = false;
+    loop {
+        let job = {
+            let mut mailbox = shared.mailbox.lock();
+            loop {
+                if mailbox.shutdown {
+                    return;
+                }
+                if let Some(next) = mailbox.heap.pop() {
+                    break next;
+                }
+                if caches_warm {
+                    // After a pause, let go of what only speeds up drawing, then sleep until
+                    // there is work: an idle document costs no wakeups.
+                    if shared.cv.wait_for(&mut mailbox, IDLE_RELEASE_AFTER).timed_out() {
+                        caches_warm = false;
+                        parking_lot::MutexGuard::unlocked(&mut mailbox, || {
+                            session.release_caches();
+                            pool.clear();
+                        });
+                    }
+                } else {
+                    shared.cv.wait(&mut mailbox);
+                }
+            }
+        };
+
+        caches_warm = true;
+        let is_mutation = job.request.is_mutation();
+        let key = if is_mutation {
+            JobKey::Mutation(job.seq)
+        } else {
+            job.request.job_key()
+        };
+        let cur_epoch = shared.epoch.load(AtomicOrdering::Acquire);
+        let job_epoch = job.request.epoch();
+        let stale = job_epoch.is_some_and(|e| e != cur_epoch);
+
+        if stale || shared.cancel_all.load(AtomicOrdering::Acquire) {
+            if !is_mutation {
+                shared.mailbox.lock().finish(&key, job_epoch);
+            }
+            continue;
+        }
+
+        // One page that trips a bug must not end the thread that draws all the others.
+        let run = AssertUnwindSafe(|| match job.request {
+            SchedulerRequest::RenderTile { key: tile_key, req, epoch, .. } => {
+                let mut buf = pool.acquire(req.pixel_size.byte_len_rgba8());
+                let cancel = || {
+                    shared.cancel_all.load(AtomicOrdering::Acquire)
+                        || shared.epoch.load(AtomicOrdering::Acquire) != epoch
+                };
+                match session.render_tile(&req, &mut buf, &cancel) {
+                    Ok(RenderOutcome::Completed) => Some(SchedulerEvent::TileReady {
+                        key: tile_key,
+                        size: req.pixel_size,
+                        bytes: buf,
+                        epoch,
+                    }),
+                    Ok(RenderOutcome::Cancelled) => {
+                        pool.release(buf);
+                        None
+                    }
+                    Err(e) => {
+                        pool.release(buf);
+                        Some(SchedulerEvent::Error {
+                            job: key,
+                            message: e.to_string(),
+                        })
+                    }
+                }
+            }
+            SchedulerRequest::RenderOverview {
+                doc_id,
+                page,
+                target_width_px,
+                rotation,
+                ..
+            } => {
+                let mut buf = Vec::new();
+                match session.render_overview(page, target_width_px, rotation, &mut buf) {
+                    Ok(size) => Some(SchedulerEvent::OverviewReady {
+                        doc_id,
+                        page,
+                        size,
+                        bytes: buf,
+                    }),
+                    Err(e) => Some(SchedulerEvent::Error {
+                        job: key,
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            SchedulerRequest::RenderThumbnail {
+                doc_id,
+                page,
+                target_width_px,
+            } => {
+                let mut buf = Vec::new();
+                match session.render_overview(page, target_width_px, PageRotation::Deg0, &mut buf) {
+                    Ok(size) => Some(SchedulerEvent::ThumbnailReady {
+                        doc_id,
+                        page,
+                        size,
+                        bytes: buf,
+                    }),
+                    Err(e) => Some(SchedulerEvent::Error {
+                        job: key,
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            SchedulerRequest::ExtractText { doc_id, page, .. } => {
+                match session.extract_page_text(page) {
+                    Ok(text) => Some(SchedulerEvent::TextReady { doc_id, page, text }),
+                    Err(e) => Some(SchedulerEvent::Error {
+                        job: key,
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            SchedulerRequest::ExtractLinks { doc_id, page } => {
+                match session.extract_page_links(page) {
+                    Ok(links) => Some(SchedulerEvent::LinksReady {
+                        doc_id,
+                        page,
+                        links,
+                    }),
+                    Err(e) => Some(SchedulerEvent::Error {
+                        job: key,
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            SchedulerRequest::ExtractMarkups { doc_id, page } => {
+                match session.extract_page_markups(page) {
+                    Ok(markups) => Some(SchedulerEvent::MarkupsReady {
+                        doc_id,
+                        page,
+                        markups,
+                    }),
+                    Err(e) => Some(SchedulerEvent::Error {
+                        job: key,
+                        message: e.to_string(),
+                    }),
+                }
+            }
+            SchedulerRequest::ExtractFormLayout {
+                doc_id,
+                page,
+                page_text,
+            } => match session.extract_page_form_layout(page, page_text.as_ref()) {
+                Ok(layout) => Some(SchedulerEvent::FormLayoutReady {
+                    doc_id,
+                    page,
+                    layout,
+                }),
+                Err(e) => Some(SchedulerEvent::Error {
+                    job: key,
+                    message: e.to_string(),
+                }),
+            },
+            SchedulerRequest::ApplyCommand(cmd) => match session.apply_command(&cmd) {
+                Ok(summary) => Some(SchedulerEvent::MutationApplied(summary)),
+                Err(e) => Some(SchedulerEvent::MutationFailed(e.to_string())),
+            },
+            SchedulerRequest::Undo => match session.undo() {
+                Ok(Some(summary)) => Some(SchedulerEvent::MutationApplied(summary)),
+                Ok(None) => None,
+                Err(e) => Some(SchedulerEvent::MutationFailed(e.to_string())),
+            },
+            SchedulerRequest::Redo => match session.redo() {
+                Ok(Some(summary)) => Some(SchedulerEvent::MutationApplied(summary)),
+                Ok(None) => None,
+                Err(e) => Some(SchedulerEvent::MutationFailed(e.to_string())),
+            },
+            SchedulerRequest::Save(mode) => match session.save_pdf(&mode) {
+                Ok(outcome) => Some(SchedulerEvent::SaveCompleted(outcome)),
+                Err(e) => Some(SchedulerEvent::MutationFailed(e.to_string())),
+            },
+        });
+        let event = catch_unwind(run).unwrap_or_else(|_| {
+            let message = "Something went wrong inside Oxie.".to_string();
+            Some(if is_mutation {
+                SchedulerEvent::MutationFailed(message)
+            } else {
+                SchedulerEvent::Error { job: key, message }
+            })
+        });
+
+        if !is_mutation {
+            shared.mailbox.lock().finish(&key, job_epoch);
+        }
+
+        if let Some(ev) = event {
+            if tx.send(ev).is_err() {
+                return;
+            }
+            if let Some(cb) = &wake {
+                cb();
+            }
+        }
+    }
+}

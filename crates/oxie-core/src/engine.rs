@@ -1,0 +1,336 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use thiserror::Error;
+
+use crate::annotations::{NoteKind, PageMarkup};
+use crate::document::{
+    DocumentMetadata, OutlineItem, PageIndex, PageLink, PageRotation, PageSize, PageText,
+};
+use crate::form::{CheckStyle, PageFormLayout};
+use crate::geometry::{PagePoint, PageRect, PixelSize};
+use crate::signature::SignatureArt;
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("file not found: {0}")]
+    NotFound(String),
+    #[error("invalid or corrupted PDF document: {0}")]
+    InvalidDocument(String),
+    #[error("password required or incorrect")]
+    PasswordRequired,
+    #[error("unsupported security scheme")]
+    UnsupportedSecurity,
+    #[error("page index out of range: {0}")]
+    PageOutOfRange(u32),
+    #[error("PDF engine library error: {0}")]
+    Library(String),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("render failed: {0}")]
+    Render(String),
+    #[error("edit failed: {0}")]
+    Edit(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenderOutcome {
+    Completed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TileRenderRequest {
+    pub page: PageIndex,
+    /// Scale factor in device pixels per PDF point (zoom * backing_scale).
+    pub scale_px_per_pt: f32,
+    /// Page-space clip rectangle (top-down, 72 DPI) corresponding to this tile.
+    pub page_clip_pt: PageRect,
+    /// Target bitmap dimensions in pixels.
+    pub pixel_size: PixelSize,
+    /// Top-left pixel offset of this tile in the full scaled rotated page image.
+    pub tile_origin_px: (f32, f32),
+    /// Clockwise view rotation in 90-degree increments.
+    pub rotation: PageRotation,
+}
+
+/// Text markup annotation subtype written directly into the PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkupKind {
+    Highlight,
+    Underline,
+    Strikeout,
+}
+
+impl MarkupKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Highlight => "Highlight",
+            Self::Underline => "Underline",
+            Self::Strikeout => "Strikeout",
+        }
+    }
+}
+
+/// Scope of cache/UI invalidation after a document mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InvalidationScope {
+    SinglePage(PageIndex),
+    AllPages,
+}
+
+/// Summary returned to the UI after an edit, undo, or redo completes on the worker thread.
+#[derive(Debug, Clone)]
+pub struct MutationSummary {
+    pub label: String,
+    pub page_sizes: Vec<PageSize>,
+    pub invalidated: InvalidationScope,
+    pub dirty: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub undo_label: Option<String>,
+    pub redo_label: Option<String>,
+}
+
+/// Target mode for saving or exporting pages from the active PDF session.
+#[derive(Debug, Clone)]
+pub enum SaveMode {
+    SaveInPlace {
+        path: PathBuf,
+    },
+    SaveAs {
+        path: PathBuf,
+    },
+    ExtractPages {
+        pages: Vec<PageIndex>,
+        dest_path: PathBuf,
+    },
+}
+
+/// Result returned after a save or page-extract operation completes.
+#[derive(Debug, Clone)]
+pub struct SaveOutcome {
+    pub path: PathBuf,
+    pub cleared_dirty: bool,
+    pub message: String,
+}
+
+/// Reversible document edit commands executed by the single-owner worker thread.
+#[derive(Debug, Clone)]
+pub enum DocumentCommand {
+    AddMarkup {
+        page: PageIndex,
+        kind: MarkupKind,
+        rects: Vec<PageRect>,
+        color: [u8; 4],
+        note: String,
+    },
+    AddStickyNote {
+        page: PageIndex,
+        point: PagePoint,
+        color: [u8; 4],
+        note: String,
+    },
+    AddInk {
+        page: PageIndex,
+        strokes: Vec<Vec<PagePoint>>,
+        color: [u8; 4],
+        stroke_width_pt: f32,
+    },
+    AddRect {
+        page: PageIndex,
+        rect: PageRect,
+        stroke_color: [u8; 4],
+        fill_color: Option<[u8; 4]>,
+        stroke_width_pt: f32,
+    },
+    AddText {
+        page: PageIndex,
+        point: PagePoint,
+        text: String,
+        font_size_pt: f32,
+        color: [u8; 4],
+    },
+    UpdateMarkup {
+        page: PageIndex,
+        kind: NoteKind,
+        bounds: PageRect,
+        color: Option<[u8; 4]>,
+        note: String,
+    },
+    RemoveMarkup {
+        page: PageIndex,
+        kind: NoteKind,
+        bounds: PageRect,
+    },
+    PlaceSignature {
+        page: PageIndex,
+        /// Its box when straight.
+        rect: PageRect,
+        /// Clockwise about the middle of `rect`.
+        degrees: f32,
+        color: [u8; 3],
+        art: Arc<SignatureArt>,
+        /// Puts back one just picked up with `LiftSignature`: undone together with it.
+        lifted: bool,
+    },
+    /// Take a signature off the page to move or resize it.
+    LiftSignature {
+        page: PageIndex,
+        rect: PageRect,
+    },
+    RemoveAnnotationAt {
+        page: PageIndex,
+        point: PagePoint,
+    },
+    RotatePage {
+        page: PageIndex,
+        quarter_turns_cw: i8,
+    },
+    InsertBlankPage {
+        at_index: u32,
+        size: PageSize,
+    },
+    DeletePage {
+        page: PageIndex,
+    },
+    MovePage {
+        from: PageIndex,
+        to: PageIndex,
+    },
+    InsertPdfPages {
+        source_path: PathBuf,
+        at_index: u32,
+    },
+    ToggleFormCheckbox {
+        page: PageIndex,
+        annot_index: u32,
+    },
+    SetFormTextValue {
+        page: PageIndex,
+        annot_index: u32,
+        value: String,
+    },
+    SelectFormOption {
+        page: PageIndex,
+        annot_index: u32,
+        option_index: i32,
+    },
+    StampCheckmark {
+        page: PageIndex,
+        rect: PageRect,
+        style: CheckStyle,
+        color: [u8; 4],
+    },
+    ClearCheckmark {
+        page: PageIndex,
+        rect: PageRect,
+    },
+    EditCellText {
+        page: PageIndex,
+        rect: PageRect,
+        new_text: String,
+        font_size_pt: f32,
+        color: [u8; 4],
+        clear_existing: bool,
+        /// Where the replaced text sits, when that is not `rect`.
+        clear_rect: Option<PageRect>,
+    },
+    EditCombText {
+        page: PageIndex,
+        cell_rects: Vec<PageRect>,
+        new_text: String,
+        font_size_pt: f32,
+        color: [u8; 4],
+        clear_existing: bool,
+    },
+}
+
+/// Abstract PDF engine factory.
+pub trait PdfEngine: Send + Sync {
+    fn open_file(
+        &self,
+        path: &Path,
+        password: Option<&str>,
+    ) -> Result<Box<dyn PdfDocumentSession>, EngineError>;
+}
+
+/// Single open document session. Implementations are not required to be `Sync`
+/// so non-thread-safe engines (like PDFium) stay owned by one dedicated worker thread.
+pub trait PdfDocumentSession: Send {
+    fn metadata(&self) -> &DocumentMetadata;
+    fn page_count(&self) -> u32;
+    fn page_sizes(&self) -> &[PageSize];
+    fn outline(&self) -> &[OutlineItem];
+
+    /// Render a single tile into a caller-provided BGRA8 buffer of length
+    /// `req.pixel_size.width * req.pixel_size.height * 4`.
+    fn render_tile(
+        &self,
+        req: &TileRenderRequest,
+        buf: &mut [u8],
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<RenderOutcome, EngineError>;
+
+    /// Render a low-resolution full-page overview (BGRA8) scaled to `target_width_px`.
+    fn render_overview(
+        &self,
+        page: PageIndex,
+        target_width_px: u32,
+        rotation: PageRotation,
+        buf: &mut Vec<u8>,
+    ) -> Result<PixelSize, EngineError>;
+
+    /// Extract text and top-down character bounding boxes for a page.
+    fn extract_page_text(&self, page: PageIndex) -> Result<PageText, EngineError>;
+
+    /// Extract internal and external link annotations on a page.
+    fn extract_page_links(&self, page: PageIndex) -> Result<Vec<PageLink>, EngineError>;
+
+    /// Read the highlights, underlines, strikeouts and comments on a page.
+    fn extract_page_markups(&self, _page: PageIndex) -> Result<Vec<PageMarkup>, EngineError> {
+        Ok(Vec::new())
+    }
+
+    /// Analyze interactive AcroForm widgets plus flat tables, checkboxes, and blank lines.
+    fn extract_page_form_layout(
+        &self,
+        page: PageIndex,
+        _page_text: Option<&PageText>,
+    ) -> Result<PageFormLayout, EngineError> {
+        Ok(PageFormLayout::empty(page))
+    }
+
+    /// Free whatever is only kept to make drawing faster.
+    fn release_caches(&self) {}
+
+    /// Apply a document edit command, recording a bounded undo snapshot beforehand.
+    fn apply_command(&mut self, _cmd: &DocumentCommand) -> Result<MutationSummary, EngineError> {
+        Err(EngineError::Edit("editing is not supported by this engine".to_string()))
+    }
+
+    /// Undo the most recent mutation, if available.
+    fn undo(&mut self) -> Result<Option<MutationSummary>, EngineError> {
+        Ok(None)
+    }
+
+    /// Redo the most recently undone mutation, if available.
+    fn redo(&mut self) -> Result<Option<MutationSummary>, EngineError> {
+        Ok(None)
+    }
+
+    /// Save the document or extract a subset of pages atomically.
+    fn save_pdf(&mut self, _mode: &SaveMode) -> Result<SaveOutcome, EngineError> {
+        Err(EngineError::Edit("saving is not supported by this engine".to_string()))
+    }
+
+    fn is_dirty(&self) -> bool {
+        false
+    }
+}
+
+/// Optional standalone mutation interface kept for callers that only hold a mutator trait object.
+pub trait DocumentMutator {
+    fn apply(&mut self, cmd: &DocumentCommand) -> Result<(), EngineError>;
+    fn save_to(&self, path: &Path) -> Result<(), EngineError>;
+}

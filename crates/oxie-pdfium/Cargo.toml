@@ -1,0 +1,11 @@
+[package]
+name = "oxie-pdfium"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+oxie-core.workspace = true
+libloading.workspace = true
+memmap2.workspace = true
+parking_lot.workspace = true
