@@ -35,6 +35,8 @@ use crate::state::{
     AfterSave, DocumentTabState, EditTool, ToolGroup, FormFillMode, SharedGraphicsHandle, TabStateRc,
     edit_color_for_index,
 };
+use crate::shape_bar::{Pick, ShapeBar};
+use crate::shape_tool::Change;
 use crate::signing::{SigningHandler, short_status};
 use crate::toolbar::OxieToolbarDelegate;
 use crate::understand_popover::{PopoverCallbacks, UnderstandPopover, UnderstandTarget};
@@ -60,6 +62,7 @@ pub struct OxieWindowController {
     pub open_file: Rc<dyn Fn(PathBuf)>,
     form_sub_bar: FormSubBar,
     text_sub_bar: TextSubBar,
+    shape_bar: ShapeBar,
     hud: FloatingHud,
     inspector: InspectorPanel,
     understand: UnderstandPopover,
@@ -407,6 +410,19 @@ impl OxieWindowController {
         );
         main_container.addSubview(&text_sub_bar.view);
 
+        let wh_shape = weak_holder.clone();
+        let shape_bar = ShapeBar::new(
+            mtm,
+            Box::new(move |pick| {
+                if let Some(rc) = wh_shape.borrow().upgrade()
+                    && let Ok(mut c) = rc.try_borrow_mut()
+                {
+                    c.pick_shape(pick);
+                }
+            }),
+        );
+        main_container.addSubview(&shape_bar.view);
+
         // Floating interactive Liquid Glass bottom page & zoom HUD pill.
         let wh_p = weak_holder.clone();
         let wh_n = weak_holder.clone();
@@ -567,6 +583,7 @@ impl OxieWindowController {
             open_file: callbacks.on_open_url.clone(),
             form_sub_bar,
             text_sub_bar,
+            shape_bar,
             hud,
             inspector,
             understand,
@@ -788,6 +805,9 @@ impl OxieWindowController {
             .set_visible(self.open_tools.is_some() && edit_tool == EditTool::FormFill);
         self.text_sub_bar
             .set_visible(self.open_tools.is_some() && edit_tool == EditTool::Text);
+        self.shape_bar
+            .set_visible(self.open_tools.is_some() && edit_tool == EditTool::Shape);
+        self.shape_bar.sync(self.state.borrow().shape_style);
         let size = self.pdf_view.inline_text_size();
         self.text_sub_bar
             .sync(size.unwrap_or_else(|| self.state.borrow().text_size_pt));
@@ -835,6 +855,8 @@ impl OxieWindowController {
         self.form_sub_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.text_sub_bar
+            .reposition(sz.width, sz.height, top_margin, self.find_visible);
+        self.shape_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.search_bar.reposition(sz.width, sz.height, top_margin);
         self.sidebar.sync_top_inset(top_chrome);
@@ -1304,7 +1326,7 @@ impl OxieWindowController {
             let mut st = self.state.borrow_mut();
             st.highlight_mode = false;
             st.edit_tool = EditTool::Browse;
-            st.clear_edit_drafts();
+            st.needs_redraw = true;
             st.close_highlight_bar_requested = false;
             st.hover_page_pt = None;
             st.needs_redraw = true;
@@ -1312,8 +1334,51 @@ impl OxieWindowController {
         self.highlight_bar.set_visible(false);
         self.form_sub_bar.set_visible(false);
         self.text_sub_bar.set_visible(false);
+        self.shape_bar.set_visible(false);
         self.pdf_view.render_now();
         self.refresh_status();
+    }
+
+    fn pick_shape(&mut self, pick: Pick) {
+        if matches!(pick, Pick::Kind(_)) {
+            // The next one is another shape. The selected one stays what it is.
+            self.pdf_view.settle_shape();
+        }
+        let change = {
+            let mut st = self.state.borrow_mut();
+            let style = &mut st.shape_style;
+            match pick {
+                Pick::Kind(kind) => {
+                    style.kind = kind;
+                    None
+                }
+                Pick::Width(width) => {
+                    style.width = width;
+                    Some(Change::Width(width))
+                }
+                Pick::Dashed => {
+                    style.dashed = !style.dashed;
+                    Some(Change::Dashed(style.dashed))
+                }
+                Pick::Fill(fill) => {
+                    style.fill = fill;
+                    Some(Change::Fill(fill))
+                }
+            }
+        };
+        if let Some(change) = change {
+            self.pdf_view.restyle_shape(&change);
+        }
+        self.pdf_view.render_now();
+        self.refresh_status();
+    }
+
+    /// Put everything still being typed or placed into the document. Gives whether any of
+    /// its changes are not saved.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.pdf_view.commit_inline_editor(true);
+        self.pdf_view.settle_placement();
+        self.state.borrow().has_changes()
     }
 
     pub fn select_form_mode(&mut self, mode: FormFillMode) {
@@ -1336,7 +1401,7 @@ impl OxieWindowController {
             st.highlight_mode = tool.is_markup_selection();
             st.hand_tool = false;
             st.hover_page_pt = None;
-            st.clear_edit_drafts();
+            st.needs_redraw = true;
             st.needs_redraw = true;
             if tool == EditTool::FormFill {
                 let vis = st.layout.visible_pages(st.viewport.visible_doc_rect());

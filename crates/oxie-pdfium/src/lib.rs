@@ -5,6 +5,7 @@ mod form;
 mod markup;
 mod raster;
 mod render;
+mod shape;
 mod signature;
 mod text;
 

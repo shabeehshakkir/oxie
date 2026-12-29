@@ -29,6 +29,8 @@ use oxie_core::{
 };
 
 use crate::placement::{Placement, PlacementView, Purpose, kept_on_page};
+use crate::pen_tool::PenTool;
+use crate::shape_tool::{Change, ShapeTool, ShapeView};
 use crate::signature_store;
 use crate::notes::NoteItem;
 use crate::state::{DocumentTabState, EditTool, FormFillMode, TabStateRc, TextSelection};
@@ -189,6 +191,8 @@ pub struct OxiePdfViewIvars {
     pending_understand: Cell<Option<(PageIndex, ViewportPoint, bool, LookupMode)>>,
     last_safe_top: Cell<f64>,
     placement: RefCell<Option<Placement>>,
+    shapes: ShapeTool,
+    pen: PenTool,
     on_sign: Box<dyn Fn(objc2::runtime::Sel)>,
 }
 
@@ -458,17 +462,21 @@ define_class!(
                 (ruler, hand, edit_tool, form_mode, over_link, over_text, hover_changed, over_cb, over_cell, stamp_moved)
             };
 
-            if hand {
+            let over_shape = edit_tool == EditTool::Shape && {
+                let st = rc.borrow();
+                st.screen_to_page_point(loc).is_some_and(|(page, at)| self.ivars().shapes.would_move(&st, page, at))
+            };
+            if hand || over_shape {
                 NSCursor::openHandCursor().set();
             } else if over_cb
                 || (edit_tool == EditTool::FormFill && form_mode.check_style().is_some())
                 || edit_tool == EditTool::Eraser
-                || over_link
+                || (over_link && edit_tool != EditTool::Shape)
             {
                 NSCursor::pointingHandCursor().set();
             } else if over_cell || edit_tool == EditTool::Text || edit_tool.is_markup_selection() {
                 NSCursor::IBeamCursor().set();
-            } else if matches!(edit_tool, EditTool::Ink | EditTool::Rect | EditTool::Sign) {
+            } else if matches!(edit_tool, EditTool::Ink | EditTool::Shape | EditTool::Sign) {
                 NSCursor::crosshairCursor().set();
             } else if edit_tool == EditTool::FormFill || over_text {
                 NSCursor::IBeamCursor().set();
@@ -619,25 +627,19 @@ define_class!(
             }
             if active_tool == EditTool::Ink {
                 if let Some((page, ppt)) = clicked_page_pt {
-                    let mut st = rc.borrow_mut();
-                    st.active_ink_stroke = Some((page, vec![ppt]));
-                    st.needs_redraw = true;
-                    drop(st);
-                    self.render_now();
+                    self.ivars().pen.press(&rc.borrow(), self, page, ppt);
                 }
                 return;
             }
-            if active_tool == EditTool::Rect {
-                if let Some((page, ppt)) = clicked_page_pt {
-                    let filled = event
-                        .modifierFlags()
-                        .contains(objc2_app_kit::NSEventModifierFlags::Shift);
-                    let mut st = rc.borrow_mut();
-                    st.active_rect_draft = Some((page, ppt, ppt, filled));
-                    st.needs_redraw = true;
-                    drop(st);
-                    self.render_now();
+            if active_tool == EditTool::Shape {
+                if let Some((page, at)) = clicked_page_pt {
+                    let ghost = self.ivars().shapes.press(&mut rc.borrow_mut(), page, at);
+                    self.keep_until_drawn(ghost);
+                } else {
+                    self.settle_shape();
                 }
+                self.render_now();
+                self.notify_change();
                 return;
             }
             if active_tool == EditTool::Text {
@@ -789,49 +791,23 @@ define_class!(
                 return;
             }
 
-            // Live freehand ink draft.
-            let is_ink = rc.borrow().active_ink_stroke.is_some();
-            if is_ink {
-                let mut st = rc.borrow_mut();
-                if let Some((page, _)) = st.active_ink_stroke.as_ref().map(|(p, v)| (*p, v.len())) {
-                    let hit = st.screen_to_page_point(loc).and_then(|(hp, ppt)| {
-                        if hp == page { Some(ppt) } else { None }
-                    });
-                    if let Some(ppt) = hit
-                        && let Some((_, ref mut pts)) = st.active_ink_stroke
-                    {
-                        let far_enough = pts
-                            .last()
-                            .is_none_or(|last| (ppt.x - last.x).hypot(ppt.y - last.y) >= 1.5);
-                        if far_enough {
-                            pts.push(ppt);
-                            st.needs_redraw = true;
-                        }
-                    }
+            if self.ivars().pen.is_drawing() {
+                let st = rc.borrow();
+                if let Some((page, to)) = st.screen_to_page_point(loc) {
+                    self.ivars().pen.drag(&st, page, to);
                 }
-                drop(st);
-                self.render_now();
                 return;
             }
 
-            // Live rectangle / redaction box draft.
-            let is_rect = rc.borrow().active_rect_draft.is_some();
-            if is_rect {
-                let filled = event
-                    .modifierFlags()
-                    .contains(objc2_app_kit::NSEventModifierFlags::Shift);
-                let mut st = rc.borrow_mut();
-                if let Some((page, a, _, _)) = st.active_rect_draft {
-                    let hit = st.screen_to_page_point(loc).and_then(|(hp, ppt)| {
-                        if hp == page { Some(ppt) } else { None }
-                    });
-                    if let Some(ppt) = hit {
-                        st.active_rect_draft = Some((page, a, ppt, filled));
-                        st.needs_redraw = true;
+            if self.ivars().shapes.is_dragging() {
+                let even = event.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift);
+                {
+                    let st = rc.borrow();
+                    if let Some((page, to)) = st.screen_to_page_point(loc) {
+                        self.ivars().shapes.drag(&st, page, to, even);
                     }
                 }
-                drop(st);
-                self.render_now();
+                self.track_shape();
                 return;
             }
 
@@ -884,40 +860,16 @@ define_class!(
                 return;
             }
             if let Some(rc) = self.ivars().state.borrow().clone() {
-                let ink = rc.borrow_mut().active_ink_stroke.take();
-                if let Some((page, pts)) = ink {
-                    if pts.len() >= 2 {
-                        let color = rc.borrow().active_edit_color;
-                        let opaque = [color[0], color[1], color[2], 255];
-                        rc.borrow_mut().submit_command(DocumentCommand::AddInk {
-                            page,
-                            strokes: vec![pts],
-                            color: opaque,
-                            stroke_width_pt: 2.2,
-                        });
-                    }
+                if self.ivars().pen.is_drawing() {
+                    let ghost = self.ivars().pen.release(&mut rc.borrow_mut());
+                    self.ivars().ghosts.borrow_mut().extend(ghost);
                     self.render_now();
                     return;
                 }
-                let rect_draft = rc.borrow_mut().active_rect_draft.take();
-                if let Some((page, a, b, filled)) = rect_draft {
-                    let rx = a.x.min(b.x);
-                    let ry = a.y.min(b.y);
-                    let rw = (b.x - a.x).abs();
-                    let rh = (b.y - a.y).abs();
-                    if rw >= 3.0 && rh >= 3.0 {
-                        let color = rc.borrow().active_edit_color;
-                        let stroke = [color[0], color[1], color[2], 255];
-                        let fill = if filled { Some(stroke) } else { None };
-                        rc.borrow_mut().submit_command(DocumentCommand::AddRect {
-                            page,
-                            rect: PageRect::new(rx, ry, rw, rh),
-                            stroke_color: stroke,
-                            fill_color: fill,
-                            stroke_width_pt: 2.0,
-                        });
-                    }
-                    self.render_now();
+                if self.ivars().shapes.is_dragging() {
+                    self.ivars().shapes.release();
+                    self.track_shape();
+                    self.notify_change();
                     return;
                 }
             }
@@ -959,6 +911,9 @@ define_class!(
             let shift = event
                 .modifierFlags()
                 .contains(objc2_app_kit::NSEventModifierFlags::Shift);
+            if self.ivars().shapes.has_selection() && self.shape_key(code, shift) {
+                return;
+            }
             let mut handled = true;
             {
                 let mut st = rc.borrow_mut();
@@ -1009,7 +964,8 @@ define_class!(
                         st.highlight_mode = false;
                         st.edit_tool = EditTool::Browse;
                         st.hover_page_pt = None;
-                        st.clear_edit_drafts();
+                        self.ivars().pen.cancel();
+                        st.needs_redraw = true;
                         st.close_highlight_bar_requested = true;
                         st.needs_redraw = true;
                     }
@@ -1248,6 +1204,8 @@ impl OxiePdfView {
             pending_understand: Cell::new(None),
             last_safe_top: Cell::new(-1.0),
             placement: RefCell::new(None),
+            shapes: ShapeTool::default(),
+            pen: PenTool::default(),
             on_sign: cb.on_sign,
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -2327,6 +2285,8 @@ impl OxiePdfView {
         drop(g);
         self.track_inline_editor();
         self.track_placement();
+        self.track_shape();
+        self.ivars().pen.track(&rc.borrow());
         let has_ghosts = !self.ivars().ghosts.borrow().is_empty();
         if has_ghosts && rc.borrow().is_page_view_current() {
             self.clear_ghosts();
@@ -2518,6 +2478,8 @@ impl OxiePdfView {
         let Some(rc) = self.ivars().state.borrow().clone() else {
             return;
         };
+        let [r, g, b, _] = rc.borrow().active_edit_color;
+        self.restyle_shape(&Change::Color([r, g, b]));
         let [r, g, b, _] = rc.borrow().form_ink_color();
         if let Some(p) = self.ivars().placement.borrow_mut().as_mut()
             && let Purpose::Mark { color, .. } = &mut p.purpose
@@ -2539,6 +2501,8 @@ impl OxiePdfView {
 
     /// Put down what is being placed: ink goes onto the page, an unfinished certificate signature goes.
     pub fn settle_placement(&self) {
+        self.ivars().pen.cancel();
+        self.settle_shape();
         self.settle_mark();
         drop(self.take_placement());
     }
@@ -2610,6 +2574,61 @@ impl OxiePdfView {
         }
         self.render_now();
         self.notify_change();
+    }
+
+    fn track_shape(&self) {
+        if let Some(rc) = self.ivars().state.borrow().as_ref() {
+            self.ivars().shapes.track(&rc.borrow(), self, MainThreadMarker::from(self));
+        }
+    }
+
+    /// Change the look of the selected shape, if there is one.
+    pub fn restyle_shape(&self, change: &Change) {
+        self.ivars().shapes.restyle(change);
+        self.track_shape();
+    }
+
+    /// Put the selected shape on the page.
+    pub fn settle_shape(&self) {
+        let Some(rc) = self.ivars().state.borrow().clone() else {
+            return;
+        };
+        let ghost = self.ivars().shapes.settle(&mut rc.borrow_mut());
+        self.keep_until_drawn(ghost);
+    }
+
+    fn keep_until_drawn(&self, view: Option<Retained<ShapeView>>) {
+        self.ivars().ghosts.borrow_mut().extend(view.map(Retained::into_super));
+    }
+
+    /// Keys for the selected shape. Gives whether this was one.
+    fn shape_key(&self, code: u16, far: bool) -> bool {
+        let shapes = &self.ivars().shapes;
+        let step = if far { 10.0 } else { 1.0 };
+        let by = match code {
+            36 | 53 | 76 => {
+                self.settle_shape();
+                self.render_now();
+                self.notify_change();
+                return true;
+            }
+            51 | 117 => {
+                shapes.delete();
+                self.render_now();
+                self.notify_change();
+                return true;
+            }
+            123 => (-step, 0.0),
+            124 => (step, 0.0),
+            125 => (0.0, step),
+            126 => (0.0, -step),
+            _ => return false,
+        };
+        if let Some(rc) = self.ivars().state.borrow().as_ref() {
+            shapes.nudge(&rc.borrow(), by.0, by.1);
+        }
+        self.track_shape();
+        true
     }
 
     /// Keep the signature being placed on its spot while the page scrolls and zooms.

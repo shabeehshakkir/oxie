@@ -458,6 +458,10 @@ pub struct PdfiumFns {
     pub FPDFPageObj_SetStrokeColor:
         unsafe extern "C" fn(FPDF_PAGEOBJECT, c_uint, c_uint, c_uint, c_uint) -> FPDF_BOOL,
     pub FPDFPageObj_SetStrokeWidth: unsafe extern "C" fn(FPDF_PAGEOBJECT, c_float) -> FPDF_BOOL,
+    pub FPDFPageObj_SetLineCap: unsafe extern "C" fn(FPDF_PAGEOBJECT, c_int) -> FPDF_BOOL,
+    pub FPDFPageObj_SetLineJoin: unsafe extern "C" fn(FPDF_PAGEOBJECT, c_int) -> FPDF_BOOL,
+    pub FPDFPageObj_SetDashArray:
+        unsafe extern "C" fn(FPDF_PAGEOBJECT, *const c_float, usize, c_float) -> FPDF_BOOL,
     pub FPDFPageObj_TransformF:
         unsafe extern "C" fn(FPDF_PAGEOBJECT, *const FS_MATRIX) -> FPDF_BOOL,
     pub FPDFPageObj_Destroy: unsafe extern "C" fn(FPDF_PAGEOBJECT),
@@ -701,6 +705,9 @@ impl PdfiumLib {
             FPDFPageObj_SetFillColor: sym!(FPDFPageObj_SetFillColor),
             FPDFPageObj_SetStrokeColor: sym!(FPDFPageObj_SetStrokeColor),
             FPDFPageObj_SetStrokeWidth: sym!(FPDFPageObj_SetStrokeWidth),
+            FPDFPageObj_SetLineCap: sym!(FPDFPageObj_SetLineCap),
+            FPDFPageObj_SetLineJoin: sym!(FPDFPageObj_SetLineJoin),
+            FPDFPageObj_SetDashArray: sym!(FPDFPageObj_SetDashArray),
             FPDFPageObj_TransformF: sym!(FPDFPageObj_TransformF),
             FPDFPageObj_Destroy: sym!(FPDFPageObj_Destroy),
             FPDFPath_SetDrawMode: sym!(FPDFPath_SetDrawMode),

@@ -10,6 +10,7 @@ use crate::document::{
 use crate::form::{CheckStyle, PageFormLayout};
 use crate::geometry::{PagePoint, PageRect, PixelSize};
 use crate::signature::SignatureArt;
+use crate::shape::Shape;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -137,12 +138,16 @@ pub enum DocumentCommand {
         color: [u8; 4],
         stroke_width_pt: f32,
     },
-    AddRect {
+    PutShape {
         page: PageIndex,
-        rect: PageRect,
-        stroke_color: [u8; 4],
-        fill_color: Option<[u8; 4]>,
-        stroke_width_pt: f32,
+        shape: Shape,
+        /// Puts back one just picked up with `LiftShape`: undone together with it.
+        lifted: bool,
+    },
+    /// Take a shape off the page to change it, or for good.
+    LiftShape {
+        page: PageIndex,
+        bounds: PageRect,
     },
     AddText {
         page: PageIndex,

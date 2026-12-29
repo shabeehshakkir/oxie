@@ -107,6 +107,7 @@ pub fn extract_page_form_layout(
 
     let (ox, oy, box_h) = page_box_origin_and_height(lib, page, page_size);
     let signatures = crate::signature::list(lib, page, page_size);
+    let shapes = crate::shape::list(lib, page, page_size).into_iter().map(|(_, s)| s).collect();
     let mut acro_fields = Vec::new();
 
     if !form_handle.is_null() {
@@ -281,6 +282,7 @@ pub fn extract_page_form_layout(
     layout.scan_px_per_pt = (is_image_page && images.pixels > 0.0)
         .then(|| (images.pixels / images.area).sqrt());
     layout.signatures = signatures;
+    layout.shapes = shapes;
     layout.attach_annotations(notes, &marks);
     Ok(layout)
 }
@@ -372,6 +374,7 @@ fn read_overlay_annotations(
                 }
             } else if matches!(subtype, FPDF_ANNOT_STAMP | FPDF_ANNOT_INK)
                 && rect.width.max(rect.height) <= MAX_MARK_PT
+                && !crate::signature::is_drawing(lib, annot)
             {
                 marks.push(rect);
             }

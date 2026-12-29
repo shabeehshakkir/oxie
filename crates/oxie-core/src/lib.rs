@@ -5,7 +5,9 @@ pub mod fill_text;
 pub mod form;
 pub mod geometry;
 pub mod layout;
+pub mod shape;
 pub mod signature;
+pub mod stroke;
 pub mod text_structure;
 pub mod tiling;
 pub mod viewport;
@@ -35,9 +37,11 @@ pub use geometry::{
     ViewportRect, page_to_pdf_point, page_to_pdf_rect, pdf_to_page_point, pdf_to_page_rect,
 };
 pub use layout::{LayoutConfig, LayoutEngine, PageLayout};
+pub use shape::{Shape, ShapeFill, ShapeKind, ShapeStyle, evened};
 pub use signature::{
     InkLayer, PageFrame, PathSeg, PlacedSignature, SignatureArt, signature_spot, turned, turned_bounds,
 };
+pub use stroke::{smooth_stroke, stroke_curve};
 pub use text_structure::{
     BlockKind, PageStructure, TextBlock, TextLine, expand_ligature, format_clean_range,
     normalize_quote,

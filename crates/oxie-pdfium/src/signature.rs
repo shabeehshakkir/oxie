@@ -1,7 +1,7 @@
 //! Signatures placed on a page. Each is a stamp annotation that also carries its own outline,
 //! so it can be picked up again after the file has been closed.
 
-use std::ffi::CString;
+use std::ffi::CStr;
 
 use oxie_core::{EngineError, PageFrame, PageRect, PageSize, PathSeg, PlacedSignature, SignatureArt, turned, turned_bounds};
 
@@ -9,11 +9,11 @@ use crate::bindings::{
     FPDF_ANNOT_STAMP, FPDF_ANNOTATION, FPDF_FILLMODE_WINDING, FPDF_PAGE, FS_RECTF, PdfiumLib, encode_utf16le_nul,
 };
 
-const ART_KEY: &str = "OxieSignature";
+const ART_KEY: &CStr = c"OxieSignature";
 /// Printed along with the page.
-const FLAG_PRINT: i32 = 4;
+pub(crate) const FLAG_PRINT: i32 = 4;
 
-fn page_frame(lib: &PdfiumLib, page: FPDF_PAGE, size: PageSize) -> PageFrame {
+pub(crate) fn page_frame(lib: &PdfiumLib, page: FPDF_PAGE, size: PageSize) -> PageFrame {
     let quarter_turns = unsafe { (lib.fns.FPDFPage_GetRotation)(page) }.rem_euclid(4) as u8;
     let mut b = FS_RECTF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
     let ok = unsafe { (lib.fns.FPDF_GetPageBoundingBox)(page, &mut b) } != 0;
@@ -69,9 +69,8 @@ pub fn place(
             (f.FPDFPath_SetDrawMode)(path, FPDF_FILLMODE_WINDING, 0);
             ok = (f.FPDFAnnot_AppendObject)(annot, path) != 0;
             if ok {
-                let key = CString::new(ART_KEY).expect("valid key");
                 let value = encode_utf16le_nul(&PlacedSignature::encode(color, degrees, art));
-                (f.FPDFAnnot_SetStringValue)(annot, key.as_ptr(), value.as_ptr());
+                (f.FPDFAnnot_SetStringValue)(annot, ART_KEY.as_ptr(), value.as_ptr());
             } else {
                 (f.FPDFPageObj_Destroy)(path);
             }
@@ -86,25 +85,35 @@ pub fn place(
     Ok(())
 }
 
-fn read(lib: &PdfiumLib, annot: FPDF_ANNOTATION, frame: &PageFrame) -> Option<PlacedSignature> {
+/// Text that Oxie keeps with one of its own stamps.
+pub(crate) fn stored_text(lib: &PdfiumLib, annot: FPDF_ANNOTATION, key: &CStr) -> Option<String> {
     let f = &lib.fns;
     if unsafe { (f.FPDFAnnot_GetSubtype)(annot) } != FPDF_ANNOT_STAMP {
         return None;
     }
-    let key = CString::new(ART_KEY).expect("valid key");
     let bytes = unsafe { (f.FPDFAnnot_GetStringValue)(annot, key.as_ptr(), std::ptr::null_mut(), 0) } as usize;
     if bytes <= 2 {
         return None;
     }
     let mut buf = vec![0_u16; bytes.div_ceil(2)];
     unsafe { (f.FPDFAnnot_GetStringValue)(annot, key.as_ptr(), buf.as_mut_ptr(), (buf.len() * 2) as _) };
-    let text = String::from_utf16_lossy(&buf);
+    Some(String::from_utf16_lossy(&buf).trim_end_matches('\0').to_string())
+}
+
+/// Whether this is a signature or shape of Oxie's. A small one is still not a tick.
+pub(crate) fn is_drawing(lib: &PdfiumLib, annot: FPDF_ANNOTATION) -> bool {
+    [ART_KEY, crate::shape::SHAPE_KEY].iter().any(|key| stored_text(lib, annot, key).is_some())
+}
+
+fn read(lib: &PdfiumLib, annot: FPDF_ANNOTATION, frame: &PageFrame) -> Option<PlacedSignature> {
+    let f = &lib.fns;
+    let text = stored_text(lib, annot, ART_KEY)?;
     let mut r = FS_RECTF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
     if unsafe { (f.FPDFAnnot_GetRect)(annot, &mut r) } == 0 {
         return None;
     }
     let rect = frame.rect_from_pdf([r.left, r.bottom, r.right, r.top]);
-    PlacedSignature::decode(rect, text.trim_end_matches('\0'))
+    PlacedSignature::decode(rect, &text)
 }
 
 fn on_page(lib: &PdfiumLib, page: FPDF_PAGE, size: PageSize) -> Vec<(i32, PlacedSignature)> {

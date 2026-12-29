@@ -361,7 +361,10 @@ impl PdfDocumentSession for PdfiumDocumentSession {
     }
 
     fn apply_command(&mut self, cmd: &DocumentCommand) -> Result<MutationSummary, EngineError> {
-        let undone_with_previous = matches!(cmd, DocumentCommand::PlaceSignature { lifted: true, .. });
+        let undone_with_previous = matches!(
+            cmd,
+            DocumentCommand::PlaceSignature { lifted: true, .. } | DocumentCommand::PutShape { lifted: true, .. }
+        );
         let pre_snapshot = if !undone_with_previous && self.backing.as_slice().len() <= MAX_SINGLE_SNAPSHOT_BYTES {
             let _guard = self.lib.api_lock.lock();
             edit::save_doc_to_bytes(&self.lib, self.doc).ok()

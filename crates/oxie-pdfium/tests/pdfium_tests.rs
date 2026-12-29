@@ -334,12 +334,15 @@ fn pdfium_edit_annotations_text_save_reopen_and_undo() {
         .expect("add ink");
 
     session
-        .apply_command(&DocumentCommand::AddRect {
+        .apply_command(&DocumentCommand::PutShape {
             page: PageIndex::new(0),
-            rect: PageRect::new(120.0, 120.0, 40.0, 30.0),
-            stroke_color: [0, 0, 0, 255],
-            fill_color: Some([0, 0, 0, 255]),
-            stroke_width_pt: 1.0,
+            shape: oxie_core::Shape {
+                style: oxie_core::ShapeStyle { fill: oxie_core::ShapeFill::Solid, ..Default::default() },
+                from: PagePoint::new(120.0, 120.0),
+                to: PagePoint::new(160.0, 150.0),
+                color: [0, 0, 0],
+            },
+            lifted: false,
         })
         .expect("add filled rect");
 
@@ -1558,4 +1561,123 @@ fn a_signature_can_be_moved_undone_and_found_again_after_saving() {
         assert!((again[0].rect.x - second.x).abs() < 0.5 && (again[0].rect.y - second.y).abs() < 0.5);
         let _ = fs::remove_file(&path);
     }
+}
+
+#[test]
+fn shapes_are_drawn_changed_and_found_again_after_saving() {
+    use oxie_core::{DocumentCommand, PagePoint, SaveMode, Shape, ShapeFill, ShapeKind, ShapeStyle};
+    let engine = PdfiumEngine::load_default().unwrap();
+    let path = write_temp_pdf(&build_synthetic_pdf());
+    let page = PageIndex::new(1);
+    let mut session = engine.open_file(&path, None).unwrap();
+    let shapes = |s: &dyn oxie_core::PdfDocumentSession| s.extract_page_form_layout(page, None).unwrap().shapes;
+    // Red pixels, and pale ones left by a see-through fill.
+    let ink = |s: &dyn oxie_core::PdfDocumentSession, r: PageRect| {
+        let mut px = Vec::new();
+        s.render_overview(page, 200, PageRotation::Deg0, &mut px).unwrap();
+        let (mut full, mut pale) = (0, 0);
+        for y in r.y as usize..r.bottom() as usize {
+            for x in r.x as usize..r.right() as usize {
+                let p = &px[(y * 200 + x) * 4..][..3];
+                let (low, high) = (p[0].min(p[2]), p[0].max(p[2]));
+                full += usize::from(low < 60 && high > 200);
+                pale += usize::from((150..230).contains(&low) && high > 240);
+            }
+        }
+        (full, pale)
+    };
+    for turned in [false, true] {
+        if turned {
+            session.apply_command(&DocumentCommand::RotatePage { page, quarter_turns_cw: 1 }).unwrap();
+        }
+        for kind in ShapeKind::ALL {
+            let mut shape = Shape {
+                style: ShapeStyle { kind, width: 3.0, dashed: false, fill: ShapeFill::None },
+                from: PagePoint::new(30.0, 110.0),
+                to: PagePoint::new(130.0, 170.0),
+                color: [255, 0, 0],
+            };
+            let put = |shape, lifted| DocumentCommand::PutShape { page, shape, lifted };
+            session.apply_command(&put(shape, false)).unwrap();
+            let solid = ink(&*session, shape.bounds());
+            assert!(solid.0 > 100, "{kind:?} {solid:?} turned: {turned}");
+            let back = shapes(&*session);
+            assert_eq!(back.len(), 1);
+            assert!(back[0].bounds().is_close_to(shape.bounds(), 0.1) && back[0].style == shape.style);
+
+            session.apply_command(&DocumentCommand::LiftShape { page, bounds: shape.bounds() }).unwrap();
+            assert_eq!(ink(&*session, shape.bounds()).0, 0);
+            shape.style.dashed = true;
+            shape.style.fill = ShapeFill::Light;
+            session.apply_command(&put(shape, true)).unwrap();
+            let dashed = ink(&*session, shape.bounds());
+            assert!(dashed.0 < solid.0 * 9 / 10 && dashed.0 > solid.0 / 4, "{kind:?} dashes {solid:?} {dashed:?}");
+            assert_eq!(dashed.1 > 500, !kind.is_line(), "{kind:?} fill {dashed:?}");
+
+            // One undo brings back the solid line.
+            session.undo().unwrap();
+            assert!(!shapes(&*session)[0].style.dashed);
+            session.undo().unwrap();
+            assert!(shapes(&*session).is_empty());
+        }
+    }
+
+    let small = Shape {
+        style: ShapeStyle { kind: ShapeKind::Oval, ..ShapeStyle::default() },
+        from: PagePoint::new(50.0, 50.0),
+        to: PagePoint::new(80.0, 75.0),
+        color: [0, 90, 200],
+    };
+    session.apply_command(&DocumentCommand::PutShape { page, shape: small, lifted: false }).unwrap();
+    session.save_pdf(&SaveMode::SaveInPlace { path: path.clone() }).unwrap();
+    drop(session);
+    let mut session = engine.open_file(&path, None).unwrap();
+    assert_eq!(shapes(&*session).len(), 1);
+    // The eraser takes it by its line, not by its empty middle.
+    let erase = |x, y| DocumentCommand::RemoveAnnotationAt { page, point: PagePoint::new(x, y) };
+    let _ = session.apply_command(&erase(65.0, 62.0));
+    assert_eq!(shapes(&*session).len(), 1);
+    session.apply_command(&erase(50.0, 62.5)).unwrap();
+    assert!(shapes(&*session).is_empty());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn a_pen_stroke_is_curved_and_lands_where_it_was_drawn() {
+    use oxie_core::{DocumentCommand, PagePoint, SaveMode};
+    let engine = PdfiumEngine::load_default().unwrap();
+    let path = write_temp_pdf(&build_synthetic_pdf());
+    let page = PageIndex::new(1);
+    let mut session = engine.open_file(&path, None).unwrap();
+    let is_red = |s: &dyn oxie_core::PdfDocumentSession, x: usize, y: usize| {
+        let mut px = Vec::new();
+        s.render_overview(page, 200, PageRotation::Deg0, &mut px).unwrap();
+        let p = &px[(y * 200 + x) * 4..][..3];
+        p[0].min(p[2]) < 90 && p[0].max(p[2]) > 200
+    };
+    for turned in [false, true] {
+        if turned {
+            session.apply_command(&DocumentCommand::RotatePage { page, quarter_turns_cw: 1 }).unwrap();
+        }
+        // Half a circle around (80, 130), in only four pieces.
+        let stroke = (0..=4)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::PI / 4.0;
+                PagePoint::new(80.0 - a.cos() * 40.0, 130.0 - a.sin() * 40.0)
+            })
+            .collect();
+        let ink = DocumentCommand::AddInk { page, strokes: vec![stroke], color: [255, 0, 0, 255], stroke_width_pt: 3.0 };
+        session.apply_command(&ink).unwrap();
+        // Between two points, a straight piece would run three points further in.
+        assert!(is_red(&*session, 64, 93) && !is_red(&*session, 65, 96), "turned: {turned}");
+        if !turned {
+            session.undo().unwrap();
+            assert!(!is_red(&*session, 64, 93));
+        }
+    }
+    session.save_pdf(&SaveMode::SaveInPlace { path: path.clone() }).unwrap();
+    drop(session);
+    let session = engine.open_file(&path, None).unwrap();
+    assert!(is_red(&*session, 64, 93));
+    let _ = fs::remove_file(&path);
 }

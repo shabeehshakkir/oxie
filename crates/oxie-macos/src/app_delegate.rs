@@ -667,7 +667,7 @@ define_class!(
                 .cloned();
             match ctrl {
                 None => true,
-                Some(ctrl) if !ctrl.borrow().state.borrow().is_dirty => true,
+                Some(ctrl) if !ctrl.borrow().has_unsaved_changes() => true,
                 Some(ctrl) => {
                     let mtm = MainThreadMarker::from(self);
                     let alert = NSAlert::new(mtm);
@@ -763,7 +763,7 @@ impl OxieAppDelegate {
             .windows
             .borrow()
             .iter()
-            .filter(|c| c.borrow().state.borrow().is_dirty)
+            .filter(|c| c.borrow().has_unsaved_changes())
             .cloned()
             .collect();
         if unsaved.is_empty() {

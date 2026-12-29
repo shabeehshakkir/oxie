@@ -17,7 +17,7 @@ use oxie_core::{
     AnnotationStore, DocumentCommand, DocumentId, DocumentMetadata, EngineError, HighlightColor,
     InvalidationScope, LayoutConfig, LayoutEngine, LayoutMode, LinkTarget, OutlineItem,
     PageFormLayout, PageIndex, PageLink, PagePoint, PageRect, PageRotation, PageSize, PdfEngine,
-    PixelSize, ReadingTheme, SaveMode, TileKey, TileRenderRequest, ViewportPoint, ViewportState,
+    PixelSize, ReadingTheme, SaveMode, ShapeStyle, TileKey, TileRenderRequest, ViewportPoint, ViewportState,
     paper_size_name, plan_tiles, rotate_page_rect, unrotate_page_point,
 };
 use oxie_pdfium::PdfiumEngine;
@@ -55,7 +55,7 @@ impl ToolGroup {
                 EditTool::Underline,
                 EditTool::Strikeout,
                 EditTool::Ink,
-                EditTool::Rect,
+                EditTool::Shape,
                 EditTool::Eraser,
             ],
             Self::Edit => &[EditTool::FormFill, EditTool::Text, EditTool::Sign, EditTool::Eraser],
@@ -75,7 +75,7 @@ pub enum EditTool {
     Strikeout,
     Text,
     Ink,
-    Rect,
+    Shape,
     Eraser,
 }
 
@@ -90,7 +90,7 @@ impl EditTool {
             Self::Strikeout => "Strikeout",
             Self::Text => "Add Text",
             Self::Ink => "Draw Ink",
-            Self::Rect => "Box (Shift = Redact)",
+            Self::Shape => "Shapes",
             Self::Eraser => "Eraser",
         }
     }
@@ -289,8 +289,7 @@ pub struct DocumentTabState {
     pub active_highlight_color: HighlightColor,
     pub active_edit_color: [u8; 4],
     pub edit_tool: EditTool,
-    pub active_ink_stroke: Option<(PageIndex, Vec<PagePoint>)>,
-    pub active_rect_draft: Option<(PageIndex, PagePoint, PagePoint, bool)>,
+    pub shape_style: ShapeStyle,
     pub highlight_mode: bool,
     pub close_highlight_bar_requested: bool,
     pub is_dirty: bool,
@@ -445,8 +444,7 @@ impl DocumentTabState {
             active_highlight_color: HighlightColor::Yellow,
             active_edit_color: EDIT_SWATCHES[0].rgba,
             edit_tool: EditTool::Browse,
-            active_ink_stroke: None,
-            active_rect_draft: None,
+            shape_style: ShapeStyle::default(),
             highlight_mode: false,
             close_highlight_bar_requested: false,
             is_dirty: false,
@@ -620,12 +618,6 @@ impl DocumentTabState {
 
     pub fn submit_save(&mut self, mode: SaveMode) {
         self.scheduler.submit(SchedulerRequest::Save(mode));
-    }
-
-    pub fn clear_edit_drafts(&mut self) {
-        self.active_ink_stroke = None;
-        self.active_rect_draft = None;
-        self.needs_redraw = true;
     }
 
     pub fn set_highlight_color_synced(&mut self, color: HighlightColor) {
@@ -1666,73 +1658,6 @@ impl DocumentTabState {
                 for r in text.selection_rects(lo, hi) {
                     let rr = rotate_page_rect(r, orig, self.rotation);
                     push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, color, 1.5);
-                }
-            }
-        }
-
-        // Live ink stroke preview while drawing.
-        if let Some((page, ref pts)) = self.active_ink_stroke
-            && let Some(page_layout) = self.layout.page(page)
-            && let Some(orig) = self.page_sizes.get(page.as_usize()).copied()
-        {
-            let col = [
-                self.active_edit_color[0] as f32 / 255.0,
-                self.active_edit_color[1] as f32 / 255.0,
-                self.active_edit_color[2] as f32 / 255.0,
-                0.92,
-            ];
-            for &p in pts {
-                let r = rotate_page_rect(PageRect::new(p.x - 1.4, p.y - 1.4, 2.8, 2.8), orig, self.rotation);
-                push_page_overlay(&mut scene.overlays, vp, page_layout.rect, r, col, 1.4);
-            }
-            for win in pts.windows(2) {
-                let (a, b) = (win[0], win[1]);
-                let steps = ((b.x - a.x).hypot(b.y - a.y) / 2.0).ceil().max(1.0) as usize;
-                for s in 1..steps {
-                    let t = s as f32 / steps as f32;
-                    let mx = a.x + (b.x - a.x) * t;
-                    let my = a.y + (b.y - a.y) * t;
-                    let r = rotate_page_rect(PageRect::new(mx - 1.4, my - 1.4, 2.8, 2.8), orig, self.rotation);
-                    push_page_overlay(&mut scene.overlays, vp, page_layout.rect, r, col, 1.4);
-                }
-            }
-        }
-
-        // Live rectangle / redaction box preview while dragging.
-        if let Some((page, a, b, filled)) = self.active_rect_draft
-            && let Some(page_layout) = self.layout.page(page)
-            && let Some(orig) = self.page_sizes.get(page.as_usize()).copied()
-        {
-            let rx = a.x.min(b.x);
-            let ry = a.y.min(b.y);
-            let rw = (b.x - a.x).abs();
-            let rh = (b.y - a.y).abs();
-            let rect = PageRect::new(rx, ry, rw, rh);
-            if filled {
-                let col = [
-                    self.active_edit_color[0] as f32 / 255.0,
-                    self.active_edit_color[1] as f32 / 255.0,
-                    self.active_edit_color[2] as f32 / 255.0,
-                    0.85,
-                ];
-                let rr = rotate_page_rect(rect, orig, self.rotation);
-                push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, col, 0.0);
-            } else {
-                let col = [
-                    self.active_edit_color[0] as f32 / 255.0,
-                    self.active_edit_color[1] as f32 / 255.0,
-                    self.active_edit_color[2] as f32 / 255.0,
-                    0.95,
-                ];
-                let t = 2.0_f32;
-                for edge in [
-                    PageRect::new(rx, ry, rw, t),
-                    PageRect::new(rx, ry + rh - t, rw, t),
-                    PageRect::new(rx, ry, t, rh),
-                    PageRect::new(rx + rw - t, ry, t, rh),
-                ] {
-                    let rr = rotate_page_rect(edge, orig, self.rotation);
-                    push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, col, 0.0);
                 }
             }
         }

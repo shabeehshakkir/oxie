@@ -14,14 +14,16 @@ use oxie_core::{
 
 use crate::bindings::{
     FPDF_ANNOT_FLAG_PRINT, FPDF_ANNOT_FREETEXT, FPDF_ANNOT_STAMP, FPDF_ANNOT_HIGHLIGHT, FPDF_ANNOT_INK, FPDF_ANNOT_LINK, FPDF_ANNOT_WIDGET,
-    FPDF_ANNOT_SQUARE, FPDF_ANNOT_STRIKEOUT, FPDF_ANNOT_TEXT, FPDF_ANNOT_UNDERLINE, FPDF_DOCUMENT,
+    FPDF_ANNOT_STRIKEOUT, FPDF_ANNOT_TEXT, FPDF_ANNOT_UNDERLINE, FPDF_DOCUMENT,
     FPDF_FILEWRITE, FPDF_FILLMODE_NONE, FPDF_FILLMODE_WINDING, FPDF_FORMHANDLE,
     FPDF_NO_INCREMENTAL, FPDF_PAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJ_TEXT, FPDF_PAGEOBJECT,
     FPDFANNOT_COLORTYPE_Color, FS_MATRIX,
     FS_POINTF, FS_QUADPOINTSF, FS_RECTF, FS_SIZEF, PdfiumLib, encode_utf16le_nul,
 };
 use crate::markup::{find_markup, recolor};
-use crate::signature;
+use crate::{shape, signature};
+
+const LINECAP_ROUND: i32 = 1;
 
 /// Returns `(origin_x, origin_y, box_height)` in PDF user space for mapping top-down
 /// page-space coordinates back to PDF user space (handles non-zero `/CropBox`).
@@ -242,7 +244,8 @@ pub fn apply_command_to_doc(
             if valid_strokes.is_empty() {
                 return Err(EngineError::Edit("ink stroke needs at least two points".to_string()));
             }
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let (page, size, ..) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let frame = signature::page_frame(lib, page, size);
             let annot = unsafe { (lib.fns.FPDFPage_CreateAnnot)(page, FPDF_ANNOT_INK) };
             if annot.is_null() {
                 unsafe { (lib.fns.FPDF_ClosePage)(page) };
@@ -255,10 +258,10 @@ pub fn apply_command_to_doc(
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
 
-            for stroke in valid_strokes {
+            for stroke in &valid_strokes {
                 let mut pts = Vec::with_capacity(stroke.len());
-                for &p in stroke {
-                    let (px, py) = page_point_to_pdf(p, ox, oy, box_h);
+                for &p in *stroke {
+                    let (px, py) = frame.to_pdf(p.x, p.y);
                     min_x = min_x.min(px);
                     min_y = min_y.min(py);
                     max_x = max_x.max(px);
@@ -288,91 +291,46 @@ pub fn apply_command_to_doc(
                 (lib.fns.FPDFAnnot_SetBorder)(annot, 0.0, 0.0, stroke_width_pt.max(1.0));
                 (lib.fns.FPDFAnnot_SetRect)(annot, &rect);
                 (lib.fns.FPDFAnnot_SetFlags)(annot, FPDF_ANNOT_FLAG_PRINT);
+                // Its own appearance, last as the calls above would reset it. Without one,
+                // the points are joined by straight lines.
+                for stroke in valid_strokes {
+                    let curve = oxie_core::stroke_curve(stroke).into_iter().map(|s| s.map(|x, y| frame.to_pdf(x, y)));
+                    let Some(line) = shape::path(lib, curve) else {
+                        continue;
+                    };
+                    let [r, g, b, a] = color.map(u32::from);
+                    (lib.fns.FPDFPageObj_SetStrokeColor)(line, r, g, b, a);
+                    (lib.fns.FPDFPageObj_SetStrokeWidth)(line, stroke_width_pt.max(1.0));
+                    (lib.fns.FPDFPageObj_SetLineCap)(line, LINECAP_ROUND);
+                    (lib.fns.FPDFPageObj_SetLineJoin)(line, shape::JOIN_ROUND);
+                    (lib.fns.FPDFPath_SetDrawMode)(line, FPDF_FILLMODE_NONE, 1);
+                    if (lib.fns.FPDFAnnot_AppendObject)(annot, line) == 0 {
+                        (lib.fns.FPDFPageObj_Destroy)(line);
+                    }
+                }
                 (lib.fns.FPDFPage_CloseAnnot)(annot);
                 (lib.fns.FPDF_ClosePage)(page);
             }
             Ok(("Draw Ink".to_string(), InvalidationScope::SinglePage(*page_idx)))
         }
 
-        DocumentCommand::AddRect {
-            page: page_idx,
-            rect,
-            stroke_color,
-            fill_color,
-            stroke_width_pt,
-        } => {
-            if rect.width < 2.0 || rect.height < 2.0 {
-                return Err(EngineError::Edit("rectangle is too small".to_string()));
-            }
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let (l, b, r, t) = page_rect_to_pdf(*rect, ox, oy, box_h);
+        DocumentCommand::PutShape { page: page_idx, shape, lifted } => {
+            let (page, size, ..) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let placed = shape::place(lib, page, size, shape);
+            unsafe { (lib.fns.FPDF_ClosePage)(page) };
+            placed?;
+            let label = if *lifted { "Change Shape" } else { "Add Shape" };
+            Ok((label.to_string(), InvalidationScope::SinglePage(*page_idx)))
+        }
 
-            if let Some(fill) = fill_color {
-                let obj = unsafe { (lib.fns.FPDFPageObj_CreateNewRect)(l, b, r - l, t - b) };
-                if obj.is_null() {
-                    unsafe { (lib.fns.FPDF_ClosePage)(page) };
-                    return Err(EngineError::Edit("failed to create rectangle".to_string()));
-                }
-                let do_stroke = if stroke_color[3] > 0 && *stroke_width_pt > 0.0 {
-                    1
-                } else {
-                    0
-                };
-                unsafe {
-                    (lib.fns.FPDFPageObj_SetFillColor)(
-                        obj,
-                        fill[0].into(),
-                        fill[1].into(),
-                        fill[2].into(),
-                        fill[3].into(),
-                    );
-                    (lib.fns.FPDFPageObj_SetStrokeColor)(
-                        obj,
-                        stroke_color[0].into(),
-                        stroke_color[1].into(),
-                        stroke_color[2].into(),
-                        stroke_color[3].into(),
-                    );
-                    (lib.fns.FPDFPageObj_SetStrokeWidth)(obj, (*stroke_width_pt).max(0.5));
-                    (lib.fns.FPDFPath_SetDrawMode)(obj, FPDF_FILLMODE_WINDING, do_stroke);
-                    if (lib.fns.FPDFPage_InsertObject)(page, obj) == 0 {
-                        (lib.fns.FPDFPageObj_Destroy)(obj);
-                        (lib.fns.FPDF_ClosePage)(page);
-                        return Err(EngineError::Edit("failed to insert rectangle".to_string()));
-                    }
-                    (lib.fns.FPDFPage_GenerateContent)(page);
-                    (lib.fns.FPDF_ClosePage)(page);
-                }
-                Ok(("Add Redaction Box".to_string(), InvalidationScope::SinglePage(*page_idx)))
-            } else {
-                let annot = unsafe { (lib.fns.FPDFPage_CreateAnnot)(page, FPDF_ANNOT_SQUARE) };
-                if annot.is_null() {
-                    unsafe { (lib.fns.FPDF_ClosePage)(page) };
-                    return Err(EngineError::Edit("failed to create box annotation".to_string()));
-                }
-                let fs_rect = FS_RECTF {
-                    left: l,
-                    bottom: b,
-                    right: r,
-                    top: t,
-                };
-                unsafe {
-                    (lib.fns.FPDFAnnot_SetColor)(
-                        annot,
-                        FPDFANNOT_COLORTYPE_Color,
-                        stroke_color[0].into(),
-                        stroke_color[1].into(),
-                        stroke_color[2].into(),
-                        stroke_color[3].into(),
-                    );
-                    (lib.fns.FPDFAnnot_SetBorder)(annot, 0.0, 0.0, (*stroke_width_pt).max(1.0));
-                    (lib.fns.FPDFAnnot_SetRect)(annot, &fs_rect);
-                    (lib.fns.FPDFAnnot_SetFlags)(annot, FPDF_ANNOT_FLAG_PRINT);
-                    (lib.fns.FPDFPage_CloseAnnot)(annot);
-                    (lib.fns.FPDF_ClosePage)(page);
-                }
-                Ok(("Add Box".to_string(), InvalidationScope::SinglePage(*page_idx)))
+        DocumentCommand::LiftShape { page: page_idx, bounds } => {
+            let (page, size, ..) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let removed = shape::remove(lib, page, size, *bounds);
+            unsafe { (lib.fns.FPDF_ClosePage)(page) };
+            if !removed {
+                return Err(EngineError::Edit("That shape is no longer on the page.".to_string()));
             }
+            Ok(("Change Shape".to_string(), InvalidationScope::SinglePage(*page_idx)))
         }
 
         DocumentCommand::AddText {
@@ -515,8 +473,9 @@ pub fn apply_command_to_doc(
             page: page_idx,
             point,
         } => {
-            let (page, _sz, ox, oy, box_h) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
-            let (px, py) = page_point_to_pdf(*point, ox, oy, box_h);
+            let (page, size, ..) = load_page_for_edit(lib, doc, *page_idx, page_sizes)?;
+            let frame = signature::page_frame(lib, page, size);
+            let (px, py) = frame.to_pdf(point.x, point.y);
             let count = unsafe { (lib.fns.FPDFPage_GetAnnotCount)(page) };
             let mut removed = false;
             for i in (0..count).rev() {
@@ -537,8 +496,10 @@ pub fn apply_command_to_doc(
                     bottom: 0.0,
                 };
                 let ok = unsafe { (lib.fns.FPDFAnnot_GetRect)(annot, &mut r) };
+                // The empty middle of a shape belongs to what is beneath it.
+                let missed = shape::read(lib, annot, &frame).is_some_and(|s| !s.is_hit(*point));
                 unsafe { (lib.fns.FPDFPage_CloseAnnot)(annot) };
-                if ok == 0 {
+                if ok == 0 || missed {
                     continue;
                 }
                 let l = r.left.min(r.right) - 6.0;
@@ -1352,6 +1313,7 @@ fn remove_annots(
         let mut r = FS_RECTF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
         let matches = subtypes.contains(&unsafe { (lib.fns.FPDFAnnot_GetSubtype)(annot) })
             && unsafe { (lib.fns.FPDFAnnot_GetRect)(annot, &mut r) } != 0
+            && !signature::is_drawing(lib, annot)
             && hit(&r);
         unsafe { (lib.fns.FPDFPage_CloseAnnot)(annot) };
         if matches {

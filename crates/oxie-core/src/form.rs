@@ -3,6 +3,7 @@
 //! Works uniformly for both real interactive AcroForm widgets and flat
 //! (non-interactive) PDF tables, checklists, and blank form lines.
 
+use crate::shape::Shape;
 use crate::signature::PlacedSignature;
 use crate::document::{PageIndex, PageSize, PageText};
 use crate::geometry::{PagePoint, PageRect};
@@ -176,6 +177,7 @@ pub struct PageFormLayout {
     pub scan_px_per_pt: Option<f32>,
     /// Signatures placed with Oxie, which can be picked up and moved.
     pub signatures: Vec<PlacedSignature>,
+    pub shapes: Vec<Shape>,
 }
 
 impl PageFormLayout {
@@ -188,6 +190,7 @@ impl PageFormLayout {
             loose_notes: Vec::new(),
             scan_px_per_pt: None,
             signatures: Vec::new(),
+            shapes: Vec::new(),
         }
     }
 
@@ -860,6 +863,7 @@ pub fn analyze_page_form(
         loose_notes: Vec::new(),
         scan_px_per_pt: None,
         signatures: Vec::new(),
+            shapes: Vec::new(),
     }
 }
 

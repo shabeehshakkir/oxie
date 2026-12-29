@@ -37,7 +37,7 @@ const TOOL_SPECS: [(EditTool, &str, &str); 9] = [
     (EditTool::Text, "character.textbox", "Add Text"),
     (EditTool::Sign, "signature", "Sign"),
     (EditTool::Ink, "scribble.variable", "Draw Freehand Ink"),
-    (EditTool::Rect, "rectangle", "Draw Box (Hold Shift to Fill/Redact)"),
+    (EditTool::Shape, "square.on.circle", "Shapes, Lines & Arrows"),
     (EditTool::Eraser, "eraser", "Erase Annotation"),
 ];
 
@@ -395,7 +395,7 @@ impl HighlightBar {
 
 pub const FORM_SUB_WIDTH: f64 = 386.0;
 pub const FORM_SUB_HEIGHT: f64 = 34.0;
-const FORM_SUB_GAP: f64 = 6.0;
+pub const FORM_SUB_GAP: f64 = 6.0;
 
 const FORM_MODE_SPECS: [(FormFillMode, &str, &str); 5] = [
     (FormFillMode::Auto, "Auto", "Smart Form Fill: tick boxes, edit cells, toggle marks (1)"),
