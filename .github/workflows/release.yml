@@ -1,0 +1,77 @@
+# Checks every change. When the version in Cargo.toml has not been released yet, also builds the
+# app for Apple silicon and Intel Macs and publishes it as a GitHub release.
+name: Check and release
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+env:
+  CARGO_TERM_COLOR: always
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
+
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      - run: ./scripts/fetch-pdfium.sh
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: See whether this version is new
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="$(./scripts/version.sh)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "v$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  release:
+    needs: check
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request' && needs.check.outputs.new == 'true'
+    runs-on: macos-26
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin,x86_64-apple-darwin
+          rustup default stable
+      - run: ./scripts/bundle-macos.sh --universal
+      - run: ./scripts/make-dmg.sh
+      - name: Publish
+        run: |
+          cat > notes.md <<'EOF'
+          Runs on macOS 13 or later, on Apple silicon and Intel Macs.
+
+          Open the disk image and drag Oxie to Applications. This build is not notarized by Apple, so macOS stops it the first time: open System Settings › Privacy & Security, scroll down and choose Open Anyway.
+
+          EOF
+          gh release create "v$VERSION" "dist/Oxie-$VERSION.dmg" "dist/Oxie-$VERSION.dmg.sha256" \
+            --target "$GITHUB_SHA" --title "Oxie $VERSION" --notes-file notes.md --generate-notes

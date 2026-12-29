@@ -8,22 +8,39 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAccessibility, NSBezierPath, NSCollectionView, NSCollectionViewItem, NSColor,
-    NSCompositingOperation, NSDragOperation, NSDraggingInfo, NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSCompositingOperation, NSDragOperation, NSDraggingInfo, NSEvent, NSEventType, NSFont, NSGraphicsContext, NSFontAttributeName, NSForegroundColorAttributeName,
     NSImage, NSLineBreakMode, NSMenu, NSMutableParagraphStyle, NSParagraphStyleAttributeName,
     NSAttributedStringNSExtendedStringDrawing as _, NSStringDrawingOptions, NSTextAlignment, NSView,
 };
 use objc2_foundation::{
     NSAttributedString, NSDictionary, NSIndexPath, NSObjectProtocol, NSPoint, NSRect, NSSet, NSSize,
-    NSString,
+    NSString, NSURL,
 };
 
+use crate::quick_look;
 use crate::glass::sf_symbol_tinted;
 use crate::library::Progress;
 use crate::library_scan::FileState;
 
-pub const COVER_ITEM: NSSize = NSSize::new(152.0, 240.0);
-pub const ROW_HEIGHT: f64 = 58.0;
+pub const COVER_ITEM: NSSize = NSSize::new(150.0, 246.0);
+pub const FOLDER_ITEM: NSSize = NSSize::new(150.0, 144.0);
+pub const ROW_HEIGHT: f64 = 56.0;
+const TITLE_WEIGHT: f64 = 0.23;
 const COVER_AREA: NSSize = NSSize::new(128.0, 168.0);
+
+/// A folder inside the one that is shown.
+pub struct Folder {
+    pub path: PathBuf,
+    pub name: String,
+    /// "12 PDFs"
+    pub count: String,
+    pub icon: Retained<NSImage>,
+}
+
+pub enum Tile {
+    Folder(Folder),
+    File(Card),
+}
 
 pub struct Card {
     pub path: PathBuf,
@@ -74,8 +91,22 @@ struct Style<'a> {
     lines: u32,
 }
 
+const DRAWING: NSStringDrawingOptions = NSStringDrawingOptions::UsesLineFragmentOrigin
+    .union(NSStringDrawingOptions::TruncatesLastVisibleLine);
+
+fn text_size(text: &str, room: NSSize, size: f64, weight: f64, lines: u32) -> NSSize {
+    let style = Style { size, weight, color: &NSColor::labelColor(), align: NSTextAlignment::Center, lines };
+    styled(text, &style).boundingRectWithSize_options_context(room, DRAWING, None).size
+}
+
 /// Returns the height the text took.
 fn draw_text(text: &str, area: NSRect, style: &Style) -> f64 {
+    let string = styled(text, style);
+    string.drawWithRect_options_context(area, DRAWING, None);
+    string.boundingRectWithSize_options_context(area.size, DRAWING, None).size.height.ceil()
+}
+
+fn styled(text: &str, style: &Style) -> Retained<NSAttributedString> {
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setAlignment(style.align);
     // Several lines wrap, and the last one is cut short by the drawing option below.
@@ -90,11 +121,7 @@ fn draw_text(text: &str, area: NSRect, style: &Style) -> f64 {
     };
     let values: [&AnyObject; 3] = [&font, style.color, &paragraph];
     let attributes = NSDictionary::from_slices(&keys, &values);
-    let string = unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(text), &attributes) };
-    let options =
-        NSStringDrawingOptions::UsesLineFragmentOrigin | NSStringDrawingOptions::TruncatesLastVisibleLine;
-    string.drawWithRect_options_context(area, options, None);
-    string.boundingRectWithSize_options_context(area.size, options, None).size.height.ceil()
+    unsafe { NSAttributedString::new_with_attributes(&NSString::from_str(text), &attributes) }
 }
 
 fn rounded(area: NSRect, radius: f64, color: &NSColor) {
@@ -122,17 +149,20 @@ fn draw_image(image: &NSImage, area: NSRect) {
     }
 }
 
-/// Fits the cover in `room`, standing on its lower edge. Returns where it went.
-fn draw_cover(card: &Card, room: NSRect) -> NSRect {
+/// Fits the cover in `room`, standing on its lower edge.
+fn cover_place(card: &Card, room: NSRect) -> NSRect {
     let size = card.cover.as_ref().map_or(NSSize::new(210.0, 297.0), |c| c.size());
     let scale = (room.size.width / size.width.max(1.0)).min(room.size.height / size.height.max(1.0));
     let (w, h) = ((size.width * scale).round(), (size.height * scale).round());
-    let area = rect(
-        (room.origin.x + (room.size.width - w) / 2.0).round(),
-        room.origin.y + room.size.height - h,
-        w,
-        h,
-    );
+    rect((room.origin.x + (room.size.width - w) / 2.0).round(), room.origin.y + room.size.height - h, w, h)
+}
+
+/// Returns where the cover went.
+fn draw_cover(card: &Card, room: NSRect, radius: f64) -> NSRect {
+    let area = cover_place(card, room);
+    let (w, h) = (area.size.width, area.size.height);
+    NSGraphicsContext::saveGraphicsState_class();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(area, radius, radius).addClip();
     if let Some(cover) = &card.cover {
         draw_image(cover, area);
     } else {
@@ -147,8 +177,10 @@ fn draw_cover(card: &Card, room: NSRect) -> NSRect {
         let middle = NSPoint::new(area.origin.x + w / 2.0, area.origin.y + h / 2.0);
         draw_symbol(symbol, middle, (h * 0.2).min(26.0), &NSColor::secondaryLabelColor());
     }
+    NSGraphicsContext::restoreGraphicsState_class();
     NSColor::grayColor().colorWithAlphaComponent(0.45).setStroke();
-    let edge = NSBezierPath::bezierPathWithRect(rect(area.origin.x + 0.25, area.origin.y + 0.25, w - 0.5, h - 0.5));
+    let edge = rect(area.origin.x + 0.25, area.origin.y + 0.25, w - 0.5, h - 0.5);
+    let edge = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(edge, radius, radius);
     edge.setLineWidth(0.5);
     edge.stroke();
     area
@@ -163,7 +195,7 @@ fn draw_bar(area: NSRect, fraction: f64) {
 
 #[derive(Default)]
 pub struct CellIvars {
-    card: RefCell<Option<Card>>,
+    tile: RefCell<Option<Tile>>,
     selected: Cell<bool>,
 }
 
@@ -190,59 +222,109 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: NSRect) {
-            if let Some(card) = self.ivars().card.borrow().as_ref() {
-                let b = self.bounds();
-                // Rows are wide and low, covers are narrow and tall.
-                if b.size.width > b.size.height * 2.0 {
-                    draw_row(card, b, self.ivars().selected.get());
-                } else {
-                    draw_tile(card, b, self.ivars().selected.get());
-                }
+            let (b, selected) = (self.bounds(), self.ivars().selected.get());
+            let row = b.size.height == ROW_HEIGHT;
+            match self.ivars().tile.borrow().as_ref() {
+                Some(Tile::File(card)) if row => draw_row(card, b, selected),
+                Some(Tile::File(card)) => draw_tile(card, b, selected),
+                Some(Tile::Folder(folder)) if row => draw_folder_row(folder, b, selected),
+                Some(Tile::Folder(folder)) => draw_folder_tile(folder, b, selected),
+                None => {}
             }
         }
     }
 );
 
-fn draw_tile(card: &Card, b: NSRect, selected: bool) {
+/// The way the Finder shows a selected icon: grey behind it, and the name on the accent colour.
+fn draw_selection(behind: NSRect, title: &str, title_area: NSRect, lines: u32) {
+    rounded(behind, 8.0, &NSColor::labelColor().colorWithAlphaComponent(0.12));
+    let size = text_size(title, title_area.size, 12.0, TITLE_WEIGHT, lines);
+    let (w, h) = (size.width.min(title_area.size.width) + 12.0, size.height.min(title_area.size.height) + 4.0);
+    let x = title_area.origin.x + (title_area.size.width - w) / 2.0;
+    rounded(rect(x, title_area.origin.y - 2.0, w, h), 5.0, &NSColor::controlAccentColor());
+}
+
+/// A name with a second line below it, both centred.
+fn draw_caption(b: NSRect, y: f64, title: &str, detail: &str, selected: bool, lines: u32) {
+    let color = if selected { NSColor::whiteColor() } else { NSColor::labelColor() };
+    let centered = |size, weight, color, lines| Style { size, weight, color, align: NSTextAlignment::Center, lines };
+    let room = 16.0 * f64::from(lines);
+    let area = rect(10.0, y, b.size.width - 20.0, room);
+    let used = draw_text(title, area, &centered(12.0, TITLE_WEIGHT, &color, lines)).min(room);
+    let area = rect(10.0, y + used + 3.0, b.size.width - 20.0, 15.0);
+    draw_text(detail, area, &centered(11.0, 0.0, &NSColor::secondaryLabelColor(), 1));
+}
+
+fn draw_folder_tile(folder: &Folder, b: NSRect, selected: bool) {
+    const ICON: f64 = 88.0;
+    let icon = rect((b.size.width - ICON) / 2.0, 8.0, ICON, ICON);
+    let top = ICON + 18.0;
     if selected {
-        rounded(b, 10.0, &NSColor::controlAccentColor().colorWithAlphaComponent(0.25));
+        let title = rect(10.0, top, b.size.width - 20.0, 16.0);
+        draw_selection(rect(icon.origin.x - 6.0, 2.0, ICON + 12.0, ICON + 10.0), &folder.name, title, 1);
     }
+    draw_image(&folder.icon, icon);
+    draw_caption(b, top, &folder.name, &folder.count, selected, 1);
+}
+
+fn draw_tile(card: &Card, b: NSRect, selected: bool) {
     let room = rect((b.size.width - COVER_AREA.width) / 2.0, 8.0, COVER_AREA.width, COVER_AREA.height);
-    let cover = draw_cover(card, room);
-    let (left, top) = (cover.origin.x, cover.origin.y);
-    let (right, bottom) = (left + cover.size.width, top + cover.size.height);
-    if let Some(fraction) = card.fraction() {
-        let bar = rect(left + 6.0, bottom - 10.0, cover.size.width - 12.0, 4.0);
-        rounded(rect(left, bottom - 16.0, cover.size.width, 16.0), 0.0, &NSColor::blackColor().colorWithAlphaComponent(0.45));
-        draw_bar(bar, fraction);
+    let top = 190.0;
+    if selected {
+        let cover = cover_place(card, room);
+        let behind = rect(
+            cover.origin.x - 6.0,
+            cover.origin.y - 6.0,
+            cover.size.width + 12.0,
+            cover.size.height + 12.0,
+        );
+        draw_selection(behind, &card.title, rect(10.0, top, b.size.width - 20.0, 32.0), 2);
     }
-    let badge = |x: f64, y: f64, symbol: &str, color: &NSColor| {
-        rounded(rect(x - 10.0, y - 10.0, 20.0, 20.0), 10.0, color);
-        draw_symbol(symbol, NSPoint::new(x, y), 10.0, &NSColor::whiteColor());
-    };
-    if card.progress == Progress::Finished {
-        badge(right - 13.0, bottom - 13.0, "checkmark", &NSColor::systemGreenColor());
+    let cover = draw_cover(card, room, 4.0);
+    let (left, top_edge) = (cover.origin.x, cover.origin.y);
+    let right = left + cover.size.width;
+    if let Some(fraction) = card.fraction() {
+        draw_bar(rect(left, top_edge + cover.size.height + 5.0, cover.size.width, 3.0), fraction);
     }
     if card.favorite {
-        badge(right - 13.0, top + 13.0, "star.fill", &NSColor::systemOrangeColor());
+        let at = NSPoint::new(right - 13.0, top_edge + 13.0);
+        rounded(rect(at.x - 9.0, at.y - 9.0, 18.0, 18.0), 9.0, &NSColor::systemOrangeColor());
+        draw_symbol("star.fill", at, 9.0, &NSColor::whiteColor());
     }
     if let Some(number) = card.number {
-        rounded(rect(left + 4.0, top + 4.0, 24.0, 18.0), 9.0, &NSColor::blackColor().colorWithAlphaComponent(0.65));
+        rounded(rect(left + 5.0, top_edge + 5.0, 24.0, 18.0), 9.0, &NSColor::blackColor().colorWithAlphaComponent(0.65));
         let style = Style { size: 11.0, weight: 0.4, color: &NSColor::whiteColor(), align: NSTextAlignment::Center, lines: 1 };
-        draw_text(&number.to_string(), rect(left + 4.0, top + 6.0, 24.0, 14.0), &style);
+        draw_text(&number.to_string(), rect(left + 5.0, top_edge + 7.0, 24.0, 14.0), &style);
     }
-    let text = |s: &str, y: f64, h: f64, size: f64, weight: f64, color: &NSColor, lines: u32| {
-        let style = Style { size, weight, color, align: NSTextAlignment::Center, lines };
-        draw_text(s, rect(6.0, y, b.size.width - 12.0, h), &style)
-    };
-    let used = text(&card.title, 182.0, 32.0, 12.0, 0.23, &NSColor::labelColor(), 2);
-    text(&card.status(), 184.0 + used.min(32.0), 15.0, 11.0, 0.0, &NSColor::secondaryLabelColor(), 1);
+    draw_caption(b, top, &card.title, &card.status(), selected, 2);
+}
+
+/// What rows have in common: the selection, or a line below that starts where the text does.
+fn draw_row_back(b: NSRect, text_from: f64, selected: bool) {
+    if selected {
+        rounded(b, 8.0, &NSColor::controlAccentColor().colorWithAlphaComponent(0.25));
+    } else {
+        NSColor::separatorColor().setFill();
+        let line = rect(text_from, b.size.height - 0.5, b.size.width - text_from - 8.0, 0.5);
+        NSBezierPath::fillRect(line);
+    }
+}
+
+fn draw_folder_row(folder: &Folder, b: NSRect, selected: bool) {
+    let (w, h) = (b.size.width, b.size.height);
+    draw_row_back(b, 56.0, selected);
+    draw_image(&folder.icon, rect(9.0, (h - 36.0) / 2.0, 36.0, 36.0));
+    let style = |size, weight, color, align| Style { size, weight, color, align, lines: 1 };
+    let (primary, secondary) = (NSColor::labelColor(), NSColor::secondaryLabelColor());
+    let area = rect(56.0, h / 2.0 - 9.0, w - 220.0, 18.0);
+    draw_text(&folder.name, area, &style(13.0, TITLE_WEIGHT, &primary, NSTextAlignment::Left));
+    let area = rect(w - 150.0, h / 2.0 - 8.0, 116.0, 15.0);
+    draw_text(&folder.count, area, &style(11.0, 0.0, &secondary, NSTextAlignment::Right));
+    draw_symbol("chevron.right", NSPoint::new(w - 18.0, h / 2.0), 10.0, &NSColor::tertiaryLabelColor());
 }
 
 fn draw_row(card: &Card, b: NSRect, selected: bool) {
-    if selected {
-        rounded(b, 8.0, &NSColor::controlAccentColor().colorWithAlphaComponent(0.25));
-    }
+    draw_row_back(b, if card.number.is_some() { 86.0 } else { 56.0 }, selected);
     let (w, h) = (b.size.width, b.size.height);
     let mut x = 10.0;
     let secondary = NSColor::secondaryLabelColor();
@@ -252,15 +334,15 @@ fn draw_row(card: &Card, b: NSRect, selected: bool) {
         draw_text(&number.to_string(), rect(x - 4.0, h / 2.0 - 8.0, 24.0, 16.0), &style);
         x += 30.0;
     }
-    draw_cover(card, rect(x, 7.0, 34.0, h - 14.0));
+    draw_cover(card, rect(x, 7.0, 34.0, h - 14.0), 2.0);
     x += 46.0;
     let end = w - 12.0;
     let status = 116.0;
     let room = end - status - 26.0 - x;
     let plain = |size, weight, color| Style { size, weight, color, align: NSTextAlignment::Left, lines: 1 };
-    draw_text(&card.title, rect(x, 11.0, room, 18.0), &plain(13.0, 0.23, &primary));
+    draw_text(&card.title, rect(x, 10.0, room, 18.0), &plain(13.0, 0.23, &primary));
     let detail = if card.author.is_empty() { card.place.clone() } else { format!("{}  ·  {}", card.author, card.place) };
-    draw_text(&detail, rect(x, 31.0, room, 15.0), &plain(11.0, 0.0, &secondary));
+    draw_text(&detail, rect(x, 30.0, room, 15.0), &plain(11.0, 0.0, &secondary));
     if card.favorite {
         draw_symbol("star.fill", NSPoint::new(end - status - 13.0, h / 2.0), 11.0, &NSColor::systemOrangeColor());
     }
@@ -274,12 +356,16 @@ fn draw_row(card: &Card, b: NSRect, selected: bool) {
 }
 
 impl LibraryCell {
-    fn set_card(&self, card: Card) {
-        let label = format!("{}, {}", card.title, card.status());
+    fn set_tile(&self, tile: Tile) {
+        let (title, detail, path) = match &tile {
+            Tile::File(card) => (&card.title, card.status(), &card.path),
+            Tile::Folder(folder) => (&folder.name, format!("Folder, {}", folder.count), &folder.path),
+        };
+        let label = format!("{title}, {detail}");
         self.setAccessibilityElement(true);
         self.setAccessibilityLabel(Some(&NSString::from_str(&label)));
-        self.setToolTip(Some(&NSString::from_str(&format!("{}\n{}", card.title, card.path.display()))));
-        *self.ivars().card.borrow_mut() = Some(card);
+        self.setToolTip(Some(&NSString::from_str(&format!("{title}\n{}", path.display()))));
+        *self.ivars().tile.borrow_mut() = Some(tile);
         self.setNeedsDisplay(true);
     }
 }
@@ -317,10 +403,10 @@ impl LibraryItem {
         self.view().downcast().ok()
     }
 
-    pub fn show(&self, card: Card) {
+    pub fn show(&self, tile: Tile) {
         if let Some(cell) = self.cell() {
             cell.ivars().selected.set(self.isSelected());
-            cell.set_card(card);
+            cell.set_tile(tile);
         }
     }
 }
@@ -331,6 +417,7 @@ pub enum GridKey {
 }
 
 type OnKey = Box<dyn Fn(GridKey)>;
+type Previews = Box<dyn Fn() -> Vec<PathBuf>>;
 type MakeMenu = Box<dyn Fn() -> Option<Retained<NSMenu>>>;
 
 /// Files are over empty space, or dropped there if the flag is set. Says whether it takes them.
@@ -349,6 +436,8 @@ pub struct GridIvars {
     pub on_key: RefCell<Option<OnKey>>,
     pub menu: RefCell<Option<MakeMenu>>,
     pub on_space: RefCell<Option<OnSpace>>,
+    /// The files that Quick Look shows.
+    pub previews: RefCell<Option<Previews>>,
     in_space: Cell<bool>,
 }
 
@@ -376,13 +465,53 @@ define_class!(
             const RETURN: u16 = 36;
             const ENTER: u16 = 76;
             const DELETE: u16 = 51;
+            const SPACE: u16 = 49;
             match event.keyCode() {
+                SPACE => quick_look::toggle(),
                 RETURN | ENTER => self.send_key(GridKey::Open),
                 DELETE => self.send_key(GridKey::Remove),
                 _ => {
                     let _: () = unsafe { msg_send![super(self), keyDown: event] };
+                    quick_look::reload();
                 }
             }
+        }
+
+        #[unsafe(method(acceptsPreviewPanelControl:))]
+        fn accepts_preview(&self, _panel: Option<&AnyObject>) -> bool {
+            true
+        }
+
+        #[unsafe(method(beginPreviewPanelControl:))]
+        fn begin_preview(&self, panel: &AnyObject) {
+            quick_look::connect(panel, Some(self));
+        }
+
+        #[unsafe(method(endPreviewPanelControl:))]
+        fn end_preview(&self, panel: &AnyObject) {
+            quick_look::connect(panel, None);
+        }
+
+        #[unsafe(method(numberOfPreviewItemsInPreviewPanel:))]
+        fn preview_count(&self, _panel: &AnyObject) -> isize {
+            self.previews().len() as isize
+        }
+
+        #[unsafe(method_id(previewPanel:previewItemAtIndex:))]
+        fn preview_item(&self, _panel: &AnyObject, at: isize) -> Option<Retained<NSURL>> {
+            let files = self.previews();
+            let path = files.get(at as usize).map(|f| f.to_string_lossy().into_owned());
+            path.map(|p| NSURL::fileURLWithPath(&NSString::from_str(&p)))
+        }
+
+        // The arrow keys go on to the next file while the preview is open.
+        #[unsafe(method(previewPanel:handleEvent:))]
+        fn preview_event(&self, _panel: &AnyObject, event: &NSEvent) -> bool {
+            let key = event.r#type() == NSEventType::KeyDown;
+            if key {
+                self.keyDown(event);
+            }
+            key
         }
 
         // A collection view only takes drops next to its items.
@@ -462,6 +591,10 @@ impl LibraryGrid {
 
     fn index_at(&self, event: &NSEvent) -> Option<Retained<NSIndexPath>> {
         self.indexPathForItemAtPoint(self.convertPoint_fromView(event.locationInWindow(), None))
+    }
+
+    fn previews(&self) -> Vec<PathBuf> {
+        self.ivars().previews.borrow().as_ref().map_or_else(Vec::new, |f| f())
     }
 
     fn send_key(&self, key: GridKey) {

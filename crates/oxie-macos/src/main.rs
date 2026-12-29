@@ -22,6 +22,7 @@ mod redact_panel;
 mod pdf_view;
 mod placement;
 mod reading_state;
+mod quick_look;
 mod recent;
 mod search_bar;
 mod sidebar;

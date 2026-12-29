@@ -22,7 +22,11 @@ use objc2_app_kit::{
     NSTableCellView, NSTableColumn, NSTableViewStyle, NSTextAlignment, NSTextField,
     NSTextFieldDelegate, NSView, NSViewController, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask,
-    NSWindowTabbingMode, NSWindowTitleVisibility, NSWorkspace,
+    NSWindowTabbingMode, NSWindowToolbarStyle, NSWorkspace,
+    NSMenuToolbarItem, NSPathControl, NSPathControlItem, NSPathStyle, NSSearchToolbarItem, NSToolbar,
+    NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSToolbarItemIdentifier, NSToolbarSidebarTrackingSeparatorItemIdentifier, NSToolbarSpaceItemIdentifier,
+    NSToolbarToggleSidebarItemIdentifier,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSEdgeInsets, NSIndexPath, NSIndexSet, NSNotification, NSObject, NSObjectProtocol,
@@ -35,7 +39,9 @@ use crate::glass::sf_symbol_sized;
 use crate::library::{
     self, GroupKind, Progress, ReadingLog, file_name, natural_order, progress, stem, up_next,
 };
-use crate::library_grid::{COVER_ITEM, Card, EmptyArea, GridKey, LibraryGrid, LibraryItem, OnSpace, ROW_HEIGHT};
+use crate::library_grid::{
+    COVER_ITEM, Card, EmptyArea, FOLDER_ITEM, Folder, GridKey, LibraryGrid, LibraryItem, OnSpace, ROW_HEIGHT, Tile,
+};
 use crate::library_list::{Place, ResultsList, Row};
 use crate::library_scan::{self, FileState, Found, Update};
 use crate::library_text::{self, FileHits, Note};
@@ -44,11 +50,24 @@ use crate::welcome::dragged_files;
 const WIDTH: f64 = 1080.0;
 const HEIGHT: f64 = 700.0;
 const SIDE: f64 = 240.0;
-const HEADER: f64 = 52.0;
-const STRIP: f64 = 48.0;
+const SCOPE_BAR: f64 = 40.0;
+const CONTINUE_CARD: f64 = 60.0;
+const PATH_BAR: f64 = 28.0;
 const MARGIN: f64 = 20.0;
+/// The two sections of the grid.
+const FOLDERS: isize = 0;
+const FILES: isize = 1;
 const ITEM_ID: &str = "pdf";
 const NOTES: &str = "Highlights & Notes";
+
+const ID_BACK: &str = "library.back";
+const ID_FORWARD: &str = "library.forward";
+const ID_LAYOUT: &str = "library.layout";
+const ID_SORT: &str = "library.sort";
+const ID_NOTES_IN: &str = "library.notesIn";
+const ID_EXPORT: &str = "library.export";
+const ID_ADD: &str = "library.add";
+const ID_SEARCH: &str = "library.search";
 /// Opening more than this many at once is worth a question.
 const MANY: usize = 12;
 
@@ -121,6 +140,11 @@ struct Data {
     search: String,
     /// What the grid shows, in order.
     shown: Vec<PathBuf>,
+    /// The folders shown before them, with the number of PDFs in each.
+    folders: Vec<(PathBuf, usize)>,
+    /// Where the back and forward buttons lead.
+    back: Vec<Source>,
+    forward: Vec<Source>,
     scanning: bool,
     /// PDFs whose words, and whose scanned pages, are still to be read.
     unread: (usize, usize),
@@ -143,20 +167,23 @@ struct Views {
     outline: Retained<NSOutlineView>,
     grid: Retained<LibraryGrid>,
     scroll: Retained<NSScrollView>,
-    heading: Retained<NSTextField>,
-    count: Retained<NSTextField>,
+    main: Retained<NSVisualEffectView>,
     search: Retained<NSSearchField>,
     layout: Retained<NSSegmentedControl>,
-    sort: Retained<NSPopUpButton>,
+    sort: Retained<NSMenu>,
+    /// Holds the search scope, or what to read next.
     strip: Retained<NSView>,
+    strip_back: Retained<objc2_app_kit::NSBox>,
+    strip_cover: Retained<NSImageView>,
+    strip_kicker: Retained<NSTextField>,
     strip_text: Retained<NSTextField>,
+    path: Retained<NSPathControl>,
     resume: Retained<NSButton>,
     open_all: Retained<NSButton>,
     list: ResultsList,
     /// Look for names, or inside the PDFs.
     scope: Retained<NSSegmentedControl>,
     notes_in: Retained<NSPopUpButton>,
-    export: Retained<NSPopUpButton>,
     empty: Retained<EmptyArea>,
     empty_title: Retained<NSTextField>,
     empty_text: Retained<NSTextField>,
@@ -172,6 +199,7 @@ pub struct LibraryIvars {
     open_notes: OpenNotes,
     data: RefCell<Data>,
     views: std::cell::OnceCell<Views>,
+    toolbar_items: RefCell<HashMap<&'static str, Retained<NSToolbarItem>>>,
     /// The sidebar is being rebuilt, so its selection is not the user's doing.
     rebuilding: Cell<bool>,
 }
@@ -229,6 +257,28 @@ define_class!(
         fn became_key(&self, _n: &NSNotification) {
             // Files may have been added or read in the meantime.
             self.refresh();
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn resized(&self, _n: &NSNotification) {
+            self.lay_out();
+        }
+    }
+
+    unsafe impl NSToolbarDelegate for LibraryController {
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn toolbar_item(&self, _t: &NSToolbar, id: &NSToolbarItemIdentifier, _new: bool) -> Option<Retained<NSToolbarItem>> {
+            self.ivars().toolbar_items.borrow().get(id.to_string().as_str()).cloned()
+        }
+
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_items(&self, _t: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
+            toolbar_ids()
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_items(&self, _t: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
+            toolbar_ids()
         }
     }
 
@@ -322,16 +372,29 @@ define_class!(
     }
 
     unsafe impl NSCollectionViewDataSource for LibraryController {
+        // Folders come first, in a section of their own.
+        #[unsafe(method(numberOfSectionsInCollectionView:))]
+        fn section_count(&self, _cv: &NSCollectionView) -> isize {
+            2
+        }
+
         #[unsafe(method(collectionView:numberOfItemsInSection:))]
-        fn item_count(&self, _cv: &NSCollectionView, _section: isize) -> isize {
-            self.ivars().data.borrow().shown.len() as isize
+        fn item_count(&self, _cv: &NSCollectionView, section: isize) -> isize {
+            let d = self.ivars().data.borrow();
+            (if section == FOLDERS { d.folders.len() } else { d.shown.len() }) as isize
         }
 
         #[unsafe(method_id(collectionView:itemForRepresentedObjectAtIndexPath:))]
         fn item(&self, cv: &NSCollectionView, at: &NSIndexPath) -> Retained<NSCollectionViewItem> {
             let item = cv.makeItemWithIdentifier_forIndexPath(&NSString::from_str(ITEM_ID), at);
-            if let (Some(item), Some(card)) = (item.downcast_ref::<LibraryItem>(), self.card(at.item() as usize)) {
-                item.show(card);
+            let index = at.item() as usize;
+            let tile = if at.section() == FOLDERS {
+                self.folder_tile(index).map(Tile::Folder)
+            } else {
+                self.card(index).map(Tile::File)
+            };
+            if let (Some(item), Some(tile)) = (item.downcast_ref::<LibraryItem>(), tile) {
+                item.show(tile);
             }
             item
         }
@@ -340,12 +403,7 @@ define_class!(
     unsafe impl NSCollectionViewDelegate for LibraryController {
         #[unsafe(method_id(collectionView:pasteboardWriterForItemAtIndexPath:))]
         fn dragged(&self, _cv: &NSCollectionView, at: &NSIndexPath) -> Option<Retained<ProtocolObject<dyn NSPasteboardWriting>>> {
-            self.ivars()
-                .data
-                .borrow()
-                .shown
-                .get(at.item() as usize)
-                .map(|p| ProtocolObject::from_retained(file_url(p)))
+            self.file_at(at).map(|p| ProtocolObject::from_retained(file_url(&p)))
         }
 
         #[unsafe(method(collectionView:acceptDrop:indexPath:dropOperation:))]
@@ -356,17 +414,35 @@ define_class!(
             at: &NSIndexPath,
             _operation: NSCollectionViewDropOperation,
         ) -> bool {
-            self.drop_on_grid(dragged_files(info), at.item() as usize)
+            self.drop_on_grid(dragged_files(info), if at.section() == FILES { at.item() as usize } else { 0 })
         }
     }
 
     unsafe impl NSCollectionViewDelegateFlowLayout for LibraryController {
         #[unsafe(method(collectionView:layout:sizeForItemAtIndexPath:))]
-        fn item_size(&self, cv: &NSCollectionView, _l: &NSCollectionViewLayout, _at: &NSIndexPath) -> NSSize {
+        fn item_size(&self, cv: &NSCollectionView, _l: &NSCollectionViewLayout, at: &NSIndexPath) -> NSSize {
             if shows_rows() {
                 NSSize::new((cv.bounds().size.width - MARGIN * 2.0).max(200.0), ROW_HEIGHT)
+            } else if at.section() == FOLDERS {
+                FOLDER_ITEM
             } else {
                 COVER_ITEM
+            }
+        }
+
+        #[unsafe(method(collectionView:layout:insetForSectionAtIndex:))]
+        fn section_inset(&self, _cv: &NSCollectionView, _l: &NSCollectionViewLayout, section: isize) -> NSEdgeInsets {
+            let d = self.ivars().data.borrow();
+            let (empty, bottom) = if section == FOLDERS {
+                (d.folders.is_empty(), if d.shown.is_empty() { MARGIN } else { 0.0 })
+            } else {
+                (d.shown.is_empty(), MARGIN)
+            };
+            let top = if section == FILES && shows_rows() && !d.folders.is_empty() { 0.0 } else { 10.0 };
+            if empty {
+                NSEdgeInsets { top: 0.0, left: MARGIN, bottom: 0.0, right: MARGIN }
+            } else {
+                NSEdgeInsets { top, left: MARGIN, bottom, right: MARGIN }
             }
         }
     }
@@ -499,10 +575,33 @@ define_class!(
         }
 
         #[unsafe(method(librarySort:))]
-        fn change_sort(&self, _s: Option<&AnyObject>) {
+        fn change_sort(&self, item: &NSMenuItem) {
             NSUserDefaults::standardUserDefaults()
-                .setInteger_forKey(self.views().sort.indexOfSelectedItem(), &NSString::from_str("LibrarySort"));
+                .setInteger_forKey(item.tag(), &NSString::from_str("LibrarySort"));
             self.update_grid();
+        }
+
+        #[unsafe(method(libraryBack:))]
+        fn go_back(&self, _s: Option<&AnyObject>) {
+            self.step(false);
+        }
+
+        #[unsafe(method(libraryForward:))]
+        fn go_forward(&self, _s: Option<&AnyObject>) {
+            self.step(true);
+        }
+
+        #[unsafe(method(libraryPath:))]
+        fn path_clicked(&self, _s: Option<&AnyObject>) {
+            let v = self.views();
+            let Source::Folder(folder) = self.ivars().data.borrow().source.clone() else { return };
+            let Some(clicked) = v.path.clickedPathItem() else { return };
+            let items = v.path.pathItems();
+            if let Some(at) = items.iter().position(|i| i == clicked)
+                && let Some(up) = folder.ancestors().nth(items.len() - 1 - at)
+            {
+                self.visit(Source::Folder(up.to_path_buf()));
+            }
         }
 
         #[unsafe(method(libraryResume:))]
@@ -520,12 +619,13 @@ define_class!(
 
         #[unsafe(method(gridOpen:))]
         fn open_selected(&self, _s: Option<&AnyObject>) {
-            self.open_files(self.selection());
+            self.open_picked();
         }
 
         #[unsafe(method(gridShowInFinder:))]
         fn show_selected(&self, _s: Option<&AnyObject>) {
-            show_in_finder(&self.selection());
+            let folder = self.picked_folder();
+            show_in_finder(&folder.map_or_else(|| self.selection(), |f| vec![f]));
         }
 
         #[unsafe(method(gridFavorite:))]
@@ -641,6 +741,29 @@ define_class!(
         }
     }
 );
+
+fn folder_icon(path: &Path, size: f64) -> Retained<NSImage> {
+    let icon = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(&path.to_string_lossy()));
+    icon.setSize(NSSize::new(size, size));
+    icon
+}
+
+fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
+    let system = unsafe {
+        [
+            NSToolbarToggleSidebarItemIdentifier,
+            NSToolbarSidebarTrackingSeparatorItemIdentifier,
+            NSToolbarFlexibleSpaceItemIdentifier,
+            NSToolbarSpaceItemIdentifier,
+        ]
+    };
+    let [toggle, separator, flexible, space] = system.map(|id| id.to_string());
+    let ids = [
+        &toggle, &separator, ID_BACK, ID_FORWARD, &flexible, ID_LAYOUT, ID_SORT, ID_NOTES_IN, ID_EXPORT, ID_ADD,
+        &space, ID_SEARCH,
+    ];
+    NSArray::from_retained_slice(&ids.map(NSString::from_str))
+}
 
 fn is_pdf(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
@@ -769,6 +892,9 @@ impl LibraryController {
                 source: Source::All,
                 search: String::new(),
                 shown: Vec::new(),
+                folders: Vec::new(),
+                back: Vec::new(),
+                forward: Vec::new(),
                 scanning: false,
                 unread: (0, 0),
                 hits: Vec::new(),
@@ -782,6 +908,7 @@ impl LibraryController {
                 unfolded: HashSet::new(),
             }),
             views: std::cell::OnceCell::new(),
+            toolbar_items: RefCell::default(),
             rebuilding: Cell::new(false),
         });
         let c: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -998,12 +1125,62 @@ impl LibraryController {
 
     fn go_to(&self, source: Source) {
         if self.ivars().data.borrow().source != source {
-            self.ivars().data.borrow_mut().source = source;
-            self.update_grid();
-            self.views().grid.scrollPoint(NSPoint::ZERO);
-            self.look_inside();
-            self.gather_notes();
+            {
+                let mut d = self.ivars().data.borrow_mut();
+                let left = std::mem::replace(&mut d.source, source);
+                d.back.push(left);
+                d.forward.clear();
+            }
+            self.arrive();
         }
+    }
+
+    /// Go somewhere other than by clicking it in the sidebar, which then has to follow.
+    fn visit(&self, source: Source) {
+        self.go_to(source);
+        self.show_in_sidebar();
+    }
+
+    fn step(&self, forward: bool) {
+        let moved = {
+            let mut d = self.ivars().data.borrow_mut();
+            let next = if forward { d.forward.pop() } else { d.back.pop() };
+            next.map(|next| {
+                let left = std::mem::replace(&mut d.source, next);
+                if forward { d.back.push(left) } else { d.forward.push(left) }
+            })
+        };
+        if moved.is_some() {
+            self.arrive();
+            self.show_in_sidebar();
+        }
+    }
+
+    /// Unfold the folders above the one that is shown, so that it can be selected.
+    fn show_in_sidebar(&self) {
+        {
+            let mut d = self.ivars().data.borrow_mut();
+            if let Source::Folder(folder) = d.source.clone() {
+                for up in folder.ancestors().skip(1) {
+                    let up = Source::Folder(up.to_path_buf());
+                    d.folded.remove(&up);
+                    d.unfolded.insert(up);
+                }
+            }
+        }
+        self.update_sidebar();
+    }
+
+    fn arrive(&self) {
+        self.update_grid();
+        let v = self.views();
+        unsafe { v.grid.deselectAll(None) };
+        // To the very top, below the toolbar.
+        let clip = v.scroll.contentView();
+        clip.scrollToPoint(NSPoint::new(0.0, -clip.contentInsets().top));
+        v.scroll.reflectScrolledClipView(&clip);
+        self.look_inside();
+        self.gather_notes();
     }
 
     fn title(&self, path: &Path) -> String {
@@ -1069,6 +1246,7 @@ impl LibraryController {
     fn update_grid(&self) {
         let v = self.views();
         let picked = self.selection();
+        let picked_folder = self.picked_folder();
         let source = self.ivars().data.borrow().source.clone();
         let in_series = matches!(self.open_group(), Some((_, GroupKind::Series)));
         let keeps_order = in_series || source == Source::Reading;
@@ -1096,9 +1274,32 @@ impl LibraryController {
                 }),
             }
         }
+        // A folder shows what is directly in it, unless something is searched for.
+        let mut folders = Vec::new();
+        if let (Source::Folder(folder), true) = (&source, words.is_empty()) {
+            let mut inside: BTreeMap<PathBuf, usize> = BTreeMap::new();
+            files.retain(|p| {
+                let mut rest = p.strip_prefix(folder).unwrap_or(p).components();
+                let first = rest.next();
+                let deeper = rest.next().is_some();
+                if let (Some(first), true) = (first, deeper) {
+                    *inside.entry(folder.join(first)).or_default() += 1;
+                }
+                !deeper
+            });
+            folders.extend(inside);
+            folders.sort_by_cached_key(|f| NaturalKey(file_name(&f.0)));
+        }
         let shown = files.len();
-        let same = self.ivars().data.borrow().shown == files;
-        self.ivars().data.borrow_mut().shown = files;
+        let tiles = shown + folders.len();
+        let folder_count = folders.len();
+        let same = {
+            let mut d = self.ivars().data.borrow_mut();
+            let same = d.shown == files && d.folders == folders;
+            d.shown = files;
+            d.folders = folders;
+            same
+        };
 
         let name = match &source {
             Source::All | Source::Heading(_) => "All PDFs".to_string(),
@@ -1108,35 +1309,56 @@ impl LibraryController {
             Source::Folder(f) => file_name(f),
             Source::Group(id) => library::read(|l| l.group(*id).map(|g| g.name.clone())).unwrap_or_default(),
         };
-        v.heading.setStringValue(&NSString::from_str(&name));
+        v.window.setTitle(&NSString::from_str(&name));
         let unread = {
             let d = self.ivars().data.borrow();
             if d.scanning { d.files.values().filter(|f| f.details.is_none() && !f.offline).count() } else { 0 }
         };
-        let plural = if shown == 1 { "" } else { "s" };
-        let mut count = if words.is_empty() { format!("{shown} PDF{plural}") } else { format!("{shown} of {whole} PDFs") };
+        let mut count = if !words.is_empty() {
+            format!("{shown} of {whole} PDFs")
+        } else if folder_count == 0 {
+            counted(shown, "PDF")
+        } else if shown == 0 {
+            counted(folder_count, "folder")
+        } else {
+            format!("{}, {}", counted(folder_count, "folder"), counted(shown, "PDF"))
+        };
         if unread > 0 && self.mode() == Mode::Files {
             count.push_str(&format!("  ·  Reading {unread} more"));
         }
-        v.count.setStringValue(&NSString::from_str(&count));
+        v.window.setSubtitle(&NSString::from_str(&count));
         v.layout.setSelectedSegment(isize::from(shows_rows()));
 
         let mode = self.mode();
-        v.layout.setHidden(mode != Mode::Files);
-        v.sort.setHidden(mode != Mode::Files || keeps_order);
-        v.notes_in.setHidden(mode != Mode::Notes);
+        self.show_item(ID_LAYOUT, mode == Mode::Files);
+        self.show_item(ID_SORT, mode == Mode::Files && !keeps_order);
+        self.show_item(ID_NOTES_IN, mode == Mode::Notes);
+        self.show_item(ID_EXPORT, mode == Mode::Notes);
         let hint = if mode == Mode::Notes { "Search Notes" } else { "Search Library" };
         v.search.setPlaceholderString(Some(&NSString::from_str(hint)));
-        v.export.setHidden(mode != Mode::Notes);
+        for (i, (sort, _)) in SORTS.iter().enumerate() {
+            if let Some(item) = v.sort.itemWithTag(i as isize) {
+                item.setState(isize::from(*sort == chosen_sort()));
+            }
+        }
+        {
+            let d = self.ivars().data.borrow();
+            self.enable_item(ID_BACK, !d.back.is_empty());
+            self.enable_item(ID_FORWARD, !d.forward.is_empty());
+        }
+        self.update_path(&source);
         v.scroll.setHidden(mode != Mode::Files);
         v.list.scroll.setHidden(mode == Mode::Files);
         self.update_strip(&source, shown);
         match mode {
-            Mode::Files => self.update_empty(&source, shown, whole),
+            Mode::Files => self.update_empty(&source, tiles, whole),
             Mode::Found => self.show_hits(false),
             Mode::Notes => self.show_notes(false),
         }
 
+        if let Some(flow) = v.grid.collectionViewLayout().and_then(|l| l.downcast::<NSCollectionViewFlowLayout>().ok()) {
+            flow.setMinimumLineSpacing(if shows_rows() { 0.0 } else { 14.0 });
+        }
         // Items keep their place on screen while covers arrive.
         if same {
             let visible = v.grid.indexPathsForVisibleItems();
@@ -1148,13 +1370,15 @@ impl LibraryController {
             v.grid.reloadData();
         }
         let d = self.ivars().data.borrow();
-        let again: Vec<_> = d
+        let mut again: Vec<_> = d
             .shown
             .iter()
             .enumerate()
             .filter(|(_, p)| picked.contains(p))
-            .map(|(i, _)| NSIndexPath::indexPathForItem_inSection(i as isize, 0))
+            .map(|(i, _)| NSIndexPath::indexPathForItem_inSection(i as isize, FILES))
             .collect();
+        let folder = picked_folder.and_then(|f| d.folders.iter().position(|(p, _)| *p == f));
+        again.extend(folder.map(|i| NSIndexPath::indexPathForItem_inSection(i as isize, FOLDERS)));
         drop(d);
         v.grid.setSelectionIndexPaths(&NSSet::from_retained_slice(&again));
     }
@@ -1176,39 +1400,133 @@ impl LibraryController {
         let mode = self.mode();
         let searching = *source != Source::Notes && !self.ivars().data.borrow().search.trim().is_empty();
         let next = if searching || mode != Mode::Files { None } else { self.up_next() };
-        let grouped =
-            mode == Mode::Files && matches!(source, Source::Folder(_) | Source::Group(_)) && shown > 1;
-        let visible = searching || next.is_some() || grouped;
+        let grouped = matches!(source, Source::Folder(_) | Source::Group(_)) && shown > 1;
         v.scope.setHidden(!searching);
         v.scope.setSelectedSegment(isize::from(mode == Mode::Files));
-        v.strip_text.setHidden(searching);
-        v.strip.setHidden(!visible);
-        v.resume.setHidden(next.is_none());
-        v.open_all.setHidden(!grouped);
-        let (text, button) = match &next {
-            Some((path, Progress::Reading(page))) => {
-                (format!("{}  ·  Page {page} of {}", self.title(path), self.pages(path)), "Continue")
-            }
-            Some((path, _)) => (format!("Up next: {}", self.title(path)), "Start"),
-            None => ("Open these PDFs together, each in its own tab.".to_string(), "Continue"),
-        };
-        v.strip_text.setStringValue(&NSString::from_str(&text));
-        v.resume.setTitle(&NSString::from_str(button));
+        v.strip.setHidden(!searching && next.is_none());
+        let card: [&NSView; 5] = [&v.strip_back, &v.strip_cover, &v.strip_kicker, &v.strip_text, &v.resume];
+        card.iter().for_each(|view| view.setHidden(searching));
+        v.open_all.setHidden(searching || !grouped);
+        if let Some((path, state)) = &next {
+            let (kicker, button) = match state {
+                Progress::Reading(page) => (format!("Continue Reading  ·  Page {page} of {}", self.pages(path)), "Continue"),
+                _ => ("Up Next".to_string(), "Start"),
+            };
+            v.strip_kicker.setStringValue(&NSString::from_str(&kicker));
+            v.strip_text.setStringValue(&NSString::from_str(&self.title(path)));
+            v.strip_cover.setImage(self.cover(path).as_deref());
+            v.resume.setTitle(&NSString::from_str(button));
+        }
+        self.lay_out();
+    }
+
+    /// Everything sits below the toolbar, except that lists scroll under it if nothing is in between.
+    fn lay_out(&self) {
+        let Some(v) = self.ivars().views.get() else { return };
+        let area = v.main.bounds().size;
+        let top = area.height - v.main.safeAreaInsets().top;
+        let bottom = if v.path.isHidden() { 0.0 } else { PATH_BAR };
+        let height = if v.scope.isHidden() { CONTINUE_CARD } else { SCOPE_BAR };
+        let width = area.width - MARGIN * 2.0;
+        v.strip.setFrame(rect(MARGIN, top - height - 10.0, width, height));
         // The buttons sit at the right end, whichever of them there are.
-        let width = v.strip.frame().size.width;
-        let mut right = width - 10.0;
+        let mut right = width - 12.0;
         for (button, w) in [(&v.resume, 92.0), (&v.open_all, 92.0)] {
             if !button.isHidden() {
-                button.setFrame(rect(right - w, 6.0, w, 28.0));
+                button.setFrame(rect(right - w, (height - 28.0) / 2.0, w, 28.0));
                 right -= w + 8.0;
             }
         }
-        v.strip_text.setFrame(rect(14.0, 11.0, (right - 14.0).max(40.0), 18.0));
+        let room = (right - 60.0).max(40.0);
+        v.strip_kicker.setFrame(rect(52.0, 32.0, room, 15.0));
+        v.strip_text.setFrame(rect(52.0, 12.0, room, 18.0));
+        let list_top = if v.strip.isHidden() { area.height } else { top - height - 14.0 };
+        let list = rect(0.0, bottom, area.width, (list_top - bottom).max(0.0));
+        v.scroll.setFrame(list);
+        v.list.scroll.setFrame(list);
+        v.path.setFrame(rect(MARGIN - 4.0, 0.0, width + 8.0, PATH_BAR));
+    }
 
-        let area = unsafe { v.scroll.superview() }.map_or(NSSize::ZERO, |s| s.bounds().size);
-        let top = HEADER + if visible { STRIP } else { 0.0 };
-        v.scroll.setFrame(rect(0.0, 0.0, area.width, area.height - top));
-        v.list.scroll.setFrame(v.scroll.frame());
+    /// Show the way to the open folder, as the Finder does at the bottom of its windows.
+    fn update_path(&self, source: &Source) {
+        let v = self.views();
+        let roots = library::read(|l| l.folders.clone());
+        let place = match source {
+            Source::Folder(f) => roots.iter().filter(|r| f.starts_with(r)).max_by_key(|r| r.as_os_str().len()).map(|r| (f, r)),
+            _ => None,
+        };
+        v.path.setHidden(place.is_none() || self.mode() != Mode::Files);
+        let Some((folder, root)) = place else { return };
+        let mut way: Vec<&Path> = folder.ancestors().take_while(|f| f.starts_with(root)).collect();
+        way.reverse();
+        let items = way.iter().map(|f| {
+            let item = NSPathControlItem::new();
+            item.setTitle(&NSString::from_str(&file_name(f)));
+            item.setImage(Some(&folder_icon(f, 16.0)));
+            item
+        });
+        v.path.setPathItems(&NSArray::from_retained_slice(&items.collect::<Vec<_>>()));
+    }
+
+    fn enable_item(&self, id: &str, on: bool) {
+        if let Some(item) = self.ivars().toolbar_items.borrow().get(id) {
+            item.setEnabled(on);
+        }
+    }
+
+    /// Before macOS 15 toolbar items cannot be hidden, only switched off.
+    fn show_item(&self, id: &str, on: bool) {
+        self.enable_item(id, on);
+        if let Some(item) = self.ivars().toolbar_items.borrow().get(id)
+            && item.respondsToSelector(sel!(setHidden:))
+            && item.isHidden() == on
+        {
+            item.setHidden(!on);
+        }
+    }
+
+    fn folder_tile(&self, at: usize) -> Option<Folder> {
+        let (path, count) = self.ivars().data.borrow().folders.get(at)?.clone();
+        let icon = folder_icon(&path, 88.0);
+        Some(Folder { name: file_name(&path), count: counted(count, "PDF"), icon, path })
+    }
+
+    fn file_at(&self, at: &NSIndexPath) -> Option<PathBuf> {
+        let d = self.ivars().data.borrow();
+        (at.section() == FILES).then(|| d.shown.get(at.item() as usize).cloned())?
+    }
+
+    fn picked_folder(&self) -> Option<PathBuf> {
+        if self.mode() != Mode::Files {
+            return None;
+        }
+        let picked = self.views().grid.selectionIndexPaths();
+        let at = picked.iter().find(|i| i.section() == FOLDERS)?;
+        self.ivars().data.borrow().folders.get(at.item() as usize).map(|f| f.0.clone())
+    }
+
+    fn open_picked(&self) {
+        let files = self.selection();
+        match self.picked_folder() {
+            Some(folder) if files.is_empty() => self.visit(Source::Folder(folder)),
+            _ => self.open_files(files),
+        }
+    }
+
+    fn cover(&self, path: &Path) -> Option<Retained<NSImage>> {
+        let mut d = self.ivars().data.borrow_mut();
+        let readable = d.files.get(path)?.details.as_ref().is_some_and(|i| i.state == FileState::Readable);
+        if !readable {
+            return None;
+        }
+        if d.covers.len() > 600 {
+            d.covers.clear();
+        }
+        let load = || {
+            let file = library_scan::cover_path(path)?;
+            NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&file.to_string_lossy()))
+        };
+        d.covers.entry(path.to_path_buf()).or_insert_with(load).clone()
     }
 
     fn update_empty(&self, source: &Source, shown: usize, whole: usize) {
@@ -1359,7 +1677,7 @@ impl LibraryController {
         if let Some(still) = &still {
             count.push_str(&format!("  ·  {still}"));
         }
-        v.count.setStringValue(&NSString::from_str(&count));
+        v.window.setSubtitle(&NSString::from_str(&count));
         if !rows.is_empty() || waiting {
             v.empty.setHidden(true);
         } else if still.is_some() {
@@ -1470,12 +1788,16 @@ impl LibraryController {
 
         let notes = self.shown_notes();
         let total = notes.iter().map(|n| n.1.len()).sum();
-        let mut count = format!("{} in {}", counted(total, "note"), counted(notes.len(), "PDF"));
+        let mut count = if total == 0 {
+            "No notes".to_string()
+        } else {
+            format!("{} in {}", counted(total, "note"), counted(notes.len(), "PDF"))
+        };
         if unread > 0 {
             count.push_str(&format!("  ·  Reading {unread} more"));
         }
-        v.count.setStringValue(&NSString::from_str(&count));
-        v.export.setEnabled(total > 0);
+        v.window.setSubtitle(&NSString::from_str(&count));
+        self.enable_item(ID_EXPORT, total > 0);
         if total > 0 {
             v.empty.setHidden(true);
         } else if searching {
@@ -1568,24 +1890,12 @@ impl LibraryController {
         let (title, author, reading) = (self.title(&path), self.author(&path), self.progress(&path));
         let favorite = library::read(|l| l.favorites.contains(&path));
         let place = path.parent().map(file_name).unwrap_or_default();
-        let mut d = self.ivars().data.borrow_mut();
+        let cover = self.cover(&path);
+        let d = self.ivars().data.borrow();
         let file = d.files.get(&path)?;
         let (offline, state) = (file.offline, file.details.as_ref().map(|i| i.state));
         let pages = file.details.as_ref().map_or(0, |i| i.pages);
-        if d.covers.len() > 600 {
-            d.covers.clear();
-        }
-        let cover = match state {
-            Some(FileState::Readable) => d
-                .covers
-                .entry(path.clone())
-                .or_insert_with(|| {
-                    let file = library_scan::cover_path(&path)?;
-                    NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&file.to_string_lossy()))
-                })
-                .clone(),
-            _ => None,
-        };
+        drop(d);
         Some(Card { path, title, author, place, pages, progress: reading, favorite, offline, state, number, cover })
     }
 
@@ -1594,7 +1904,9 @@ impl LibraryController {
         if self.mode() != Mode::Files {
             return Vec::new();
         }
-        let mut at: Vec<usize> = v.grid.selectionIndexPaths().iter().map(|i| i.item() as usize).collect();
+        let picked = v.grid.selectionIndexPaths();
+        let mut at: Vec<usize> =
+            picked.iter().filter(|i| i.section() == FILES).map(|i| i.item() as usize).collect();
         at.sort_unstable();
         let d = self.ivars().data.borrow();
         at.into_iter().filter_map(|i| d.shown.get(i).cloned()).collect()
@@ -1696,11 +2008,14 @@ impl LibraryController {
 
     fn selection_menu(&self) -> Option<Retained<NSMenu>> {
         let picked = self.selection();
-        if picked.is_empty() {
-            return None;
-        }
         let mtm = self.mtm();
         let menu = NSMenu::new(mtm);
+        if picked.is_empty() {
+            self.picked_folder()?;
+            self.add_item(&menu, "Open", sel!(gridOpen:));
+            self.add_item(&menu, "Show in Finder", sel!(gridShowInFinder:));
+            return Some(menu);
+        }
         let title = if picked.len() > 1 { format!("Open {} PDFs", picked.len()) } else { "Open".into() };
         self.add_item(&menu, &title, sel!(gridOpen:));
         self.add_item(&menu, "Show in Finder", sel!(gridShowInFinder:));
@@ -1788,14 +2103,13 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
         )
     };
     window.setTitle(&NSString::from_str("Library"));
-    window.setTitlebarAppearsTransparent(true);
-    window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+    window.setToolbarStyle(NSWindowToolbarStyle::Unified);
     window.setTabbingMode(NSWindowTabbingMode::Disallowed);
     unsafe { window.setReleasedWhenClosed(false) };
 
     // Sidebar.
     let side = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, SIDE, HEIGHT));
-    let side_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, SIDE, HEIGHT - 44.0));
+    let side_scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, SIDE, HEIGHT));
     side_scroll.setAutoresizingMask(both);
     side_scroll.setHasVerticalScroller(true);
     side_scroll.setAutohidesScrollers(true);
@@ -1827,42 +2141,42 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     let main = NSVisualEffectView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, w, HEIGHT));
     main.setMaterial(NSVisualEffectMaterial::ContentBackground);
     main.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
-    let top = Mask::ViewMinYMargin;
-    let right = Mask::ViewMinXMargin | top;
-    let heading = label(mtm, 15.0, 0.4, &NSColor::labelColor(), rect(MARGIN, HEIGHT - 28.0, w - 540.0, 20.0));
-    let count = label(mtm, 11.0, 0.0, &NSColor::secondaryLabelColor(), rect(MARGIN, HEIGHT - 45.0, w - 540.0, 15.0));
-    for l in [&heading, &count] {
-        l.setAutoresizingMask(Mask::ViewWidthSizable | top);
-        main.addSubview(l);
-    }
-
-    let y = HEIGHT - 40.0;
-    let add = NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), rect(w - MARGIN - 48.0, y, 48.0, 28.0), true);
-    add.setBezelStyle(NSBezelStyle::Push);
-    add.addItemWithTitle(&NSString::from_str(""));
-    if let Some(first) = add.itemAtIndex(0) {
-        first.setImage(sf_symbol_sized("plus", "Add", 13.0, 0.3).as_deref());
-    }
-    if let Some(menu) = add.menu() {
-        c.add_item(&menu, "Add Folder…", sel!(libraryAddFolder:));
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        c.add_item(&menu, "New Collection…", sel!(libraryNewCollection:));
-        c.add_item(&menu, "New Series…", sel!(libraryNewSeries:));
-    }
-    add.setToolTip(Some(&NSString::from_str("Add a folder, collection or series")));
-    add.setAccessibilityLabel(Some(&NSString::from_str("Add")));
-
-    let sort = NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), rect(w - MARGIN - 186.0, y, 130.0, 28.0), false);
-    for (_, name) in SORTS {
-        sort.addItemWithTitle(&NSString::from_str(name));
-    }
-    sort.selectItemAtIndex(SORTS.iter().position(|s| s.0 == chosen_sort()).unwrap_or(0) as isize);
-    sort.setToolTip(Some(&NSString::from_str("Sort by")));
-    sort.setAccessibilityLabel(Some(&NSString::from_str("Sort by")));
-    unsafe {
-        sort.setTarget(Some(c));
-        sort.setAction(Some(sel!(librarySort:)));
-    }
+    // Toolbar.
+    let item = |id: &'static str, symbol: &str, name: &str, action: Sel| {
+        let item = NSToolbarItem::initWithItemIdentifier(mtm.alloc(), &NSString::from_str(id));
+        item.setLabel(&NSString::from_str(name));
+        item.setToolTip(Some(&NSString::from_str(name)));
+        item.setImage(sf_symbol_sized(symbol, name, 14.0, 0.0).as_deref());
+        item.setBordered(true);
+        item.setAutovalidates(false);
+        unsafe {
+            item.setTarget(Some(c));
+            item.setAction(Some(action));
+        }
+        (id, item)
+    };
+    let menu_item = |id: &'static str, symbol: &str, name: &str, menu: &NSMenu| {
+        let item = NSMenuToolbarItem::initWithItemIdentifier(mtm.alloc(), &NSString::from_str(id));
+        item.setLabel(&NSString::from_str(name));
+        item.setToolTip(Some(&NSString::from_str(name)));
+        item.setImage(sf_symbol_sized(symbol, name, 14.0, 0.0).as_deref());
+        item.setShowsIndicator(false);
+        item.setAutovalidates(false);
+        item.setMenu(menu);
+        (id, Retained::into_super(item))
+    };
+    let view_item = |id: &'static str, name: &str, view: &NSView| {
+        let item = NSToolbarItem::initWithItemIdentifier(mtm.alloc(), &NSString::from_str(id));
+        item.setLabel(&NSString::from_str(name));
+        item.setToolTip(Some(&NSString::from_str(name)));
+        item.setView(Some(view));
+        (id, item)
+    };
+    let mut items = vec![
+        item(ID_BACK, "chevron.left", "Back", sel!(libraryBack:)),
+        item(ID_FORWARD, "chevron.right", "Forward", sel!(libraryForward:)),
+    ];
+    items.iter().for_each(|(_, i)| i.setNavigational(true));
 
     let images: Vec<Retained<NSImage>> = [("square.grid.2x2", "Covers"), ("list.bullet", "List")]
         .iter()
@@ -1877,53 +2191,61 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
             mtm,
         )
     };
-    layout.setFrame(rect(w - MARGIN - 270.0, y, 76.0, 28.0));
-    let search = NSSearchField::initWithFrame(mtm.alloc(), rect(w - MARGIN - 480.0, y, 200.0, 28.0));
-    search.setPlaceholderString(Some(&NSString::from_str("Search Library")));
-    unsafe {
-        search.setDelegate(Some(ProtocolObject::from_ref(&**c)));
-        search.setTarget(Some(c));
-        search.setAction(Some(sel!(librarySearch:)));
+    items.push(view_item(ID_LAYOUT, "View", &layout));
+
+    let sort = NSMenu::new(mtm);
+    for (i, (_, name)) in SORTS.iter().enumerate() {
+        c.add_item(&sort, name, sel!(librarySort:)).setTag(i as isize);
     }
-    let notes_in = NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), sort.frame(), false);
-    notes_in.setToolTip(Some(&NSString::from_str("Show notes from")));
+    items.push(menu_item(ID_SORT, "arrow.up.arrow.down", "Sort By", &sort));
+
+    let notes_in = NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), rect(0.0, 0.0, 150.0, 28.0), false);
     notes_in.setAccessibilityLabel(Some(&NSString::from_str("Show notes from")));
     unsafe {
         notes_in.setTarget(Some(c));
         notes_in.setAction(Some(sel!(libraryNotesIn:)));
     }
-    let export = NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), rect(w - MARGIN - 242.0, y, 48.0, 28.0), true);
-    export.setBezelStyle(NSBezelStyle::Push);
-    export.addItemWithTitle(&NSString::from_str(""));
-    if let Some(first) = export.itemAtIndex(0) {
-        first.setImage(sf_symbol_sized("square.and.arrow.up", "Export", 13.0, 0.0).as_deref());
+    notes_in.widthAnchor().constraintEqualToConstant(150.0).setActive(true);
+    items.push(view_item(ID_NOTES_IN, "Show Notes From", &notes_in));
+
+    let export = NSMenu::new(mtm);
+    c.add_item(&export, "Export as Word Document…", sel!(libraryExportWord:));
+    c.add_item(&export, "Export as Markdown…", sel!(libraryExportMarkdown:));
+    items.push(menu_item(ID_EXPORT, "square.and.arrow.up", "Export Notes", &export));
+
+    let add = NSMenu::new(mtm);
+    c.add_item(&add, "Add Folder…", sel!(libraryAddFolder:));
+    add.addItem(&NSMenuItem::separatorItem(mtm));
+    c.add_item(&add, "New Collection…", sel!(libraryNewCollection:));
+    c.add_item(&add, "New Series…", sel!(libraryNewSeries:));
+    items.push(menu_item(ID_ADD, "plus", "Add", &add));
+
+    let search_item = NSSearchToolbarItem::initWithItemIdentifier(mtm.alloc(), &NSString::from_str(ID_SEARCH));
+    search_item.setPreferredWidthForSearchField(220.0);
+    let search = search_item.searchField();
+    unsafe {
+        search.setDelegate(Some(ProtocolObject::from_ref(&**c)));
+        search.setTarget(Some(c));
+        search.setAction(Some(sel!(librarySearch:)));
     }
-    if let Some(menu) = export.menu() {
-        menu.setAutoenablesItems(false);
-        c.add_item(&menu, "Export as Word Document…", sel!(libraryExportWord:));
-        c.add_item(&menu, "Export as Markdown…", sel!(libraryExportMarkdown:));
-    }
-    export.setToolTip(Some(&NSString::from_str("Export the notes shown")));
-    export.setAccessibilityLabel(Some(&NSString::from_str("Export")));
-    let controls: [&NSView; 6] = [&add, &sort, &notes_in, &layout, &export, &search];
-    for view in controls {
-        view.setAutoresizingMask(right);
-        main.addSubview(view);
-    }
+    items.push((ID_SEARCH, Retained::into_super(search_item)));
+    *c.ivars().toolbar_items.borrow_mut() = items.into_iter().collect();
 
     // What to read next.
-    let strip = NSView::initWithFrame(mtm.alloc(), rect(MARGIN, HEIGHT - HEADER - 42.0, w - MARGIN * 2.0, 40.0));
-    strip.setAutoresizingMask(Mask::ViewWidthSizable | top);
+    let strip = NSView::initWithFrame(mtm.alloc(), rect(MARGIN, HEIGHT - 120.0, w - MARGIN * 2.0, CONTINUE_CARD));
     let back = objc2_app_kit::NSBox::initWithFrame(mtm.alloc(), strip.bounds());
     back.setBoxType(objc2_app_kit::NSBoxType::Custom);
     back.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
     back.setBorderWidth(0.0);
-    back.setCornerRadius(10.0);
-    back.setFillColor(&NSColor::quaternaryLabelColor().colorWithAlphaComponent(0.1));
+    back.setCornerRadius(12.0);
+    back.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.06));
     back.setAutoresizingMask(both);
     strip.addSubview(&back);
-    let strip_text = label(mtm, 13.0, 0.1, &NSColor::labelColor(), rect(14.0, 11.0, 300.0, 18.0));
-    strip_text.setAutoresizingMask(Mask::ViewWidthSizable);
+    let strip_cover = NSImageView::initWithFrame(mtm.alloc(), rect(10.0, 8.0, 32.0, 44.0));
+    strip.addSubview(&strip_cover);
+    let strip_kicker = label(mtm, 11.0, 0.0, &NSColor::secondaryLabelColor(), NSRect::ZERO);
+    let strip_text = label(mtm, 13.0, 0.3, &NSColor::labelColor(), NSRect::ZERO);
+    strip.addSubview(&strip_kicker);
     strip.addSubview(&strip_text);
     let button = |title: &str, action: Sel| {
         let b = unsafe {
@@ -1937,7 +2259,6 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     let open_all = button("Open All", sel!(libraryOpenAll:));
     open_all.setToolTip(Some(&NSString::from_str("Open every PDF shown, each in its own tab")));
     for b in [&resume, &open_all] {
-        b.setAutoresizingMask(Mask::ViewMinXMargin);
         strip.addSubview(b);
     }
     let scope = unsafe {
@@ -1949,21 +2270,19 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
             mtm,
         )
     };
-    scope.setFrame(rect(10.0, 6.0, 240.0, 28.0));
+    scope.setFrame(rect(0.0, 6.0, 240.0, 28.0));
     strip.addSubview(&scope);
     main.addSubview(&strip);
 
     // The PDFs.
-    let scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, w, HEIGHT - HEADER));
+    let scroll = NSScrollView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, w, HEIGHT));
     scroll.setAutoresizingMask(both);
     scroll.setHasVerticalScroller(true);
     scroll.setAutohidesScrollers(true);
     scroll.setDrawsBackground(false);
     let flow = NSCollectionViewFlowLayout::new(mtm);
     flow.setItemSize(COVER_ITEM);
-    flow.setMinimumInteritemSpacing(4.0);
-    flow.setMinimumLineSpacing(6.0);
-    flow.setSectionInset(NSEdgeInsets { top: 8.0, left: MARGIN, bottom: MARGIN, right: MARGIN });
+    flow.setMinimumInteritemSpacing(8.0);
     let grid = LibraryGrid::new(mtm, scroll.bounds());
     grid.setCollectionViewLayout(Some(&flow));
     grid.setBackgroundColors(Some(&NSArray::from_retained_slice(&[NSColor::clearColor()])));
@@ -1983,13 +2302,15 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     *grid.ivars().on_key.borrow_mut() = Some(Box::new(move |key| {
         if let Some(c) = weak.load() {
             match key {
-                GridKey::Open => c.open_files(c.selection()),
+                GridKey::Open => c.open_picked(),
                 GridKey::Remove => {
                     unsafe { msg_send![&*c, gridRemove: None::<&AnyObject>] }
                 }
             }
         }
     }));
+    let weak = objc2::rc::Weak::from_retained(c);
+    *grid.ivars().previews.borrow_mut() = Some(Box::new(move || weak.load().map_or_else(Vec::new, |c| c.selection())));
     let weak = objc2::rc::Weak::from_retained(c);
     *grid.ivars().menu.borrow_mut() = Some(Box::new(move || weak.load()?.selection_menu()));
     let on_space = || -> OnSpace {
@@ -2040,6 +2361,18 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     empty_area.addSubview(&empty);
     main.addSubview(&empty_area);
 
+    let path = NSPathControl::initWithFrame(mtm.alloc(), rect(0.0, 0.0, w, PATH_BAR));
+    path.setPathStyle(NSPathStyle::Standard);
+    path.setEditable(false);
+    path.setFocusRingType(objc2_app_kit::NSFocusRingType::None);
+    path.setHidden(true);
+    path.setAccessibilityLabel(Some(&NSString::from_str("Path")));
+    unsafe {
+        path.setTarget(Some(c));
+        path.setAction(Some(sel!(libraryPath:)));
+    }
+    main.addSubview(&path);
+
     let split = NSSplitViewController::new(mtm);
     let side_vc = NSViewController::new(mtm);
     side_vc.setView(&side);
@@ -2054,6 +2387,11 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     main_item.setMinimumThickness(620.0);
     split.addSplitViewItem(&main_item);
     window.setContentViewController(Some(&split));
+    let toolbar = NSToolbar::initWithIdentifier(mtm.alloc(), &NSString::from_str("OxieLibraryToolbar"));
+    toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
+    toolbar.setAllowsUserCustomization(false);
+    toolbar.setDelegate(Some(ProtocolObject::from_ref(&**c)));
+    window.setToolbar(Some(&toolbar));
     window.setContentSize(NSSize::new(WIDTH, HEIGHT));
     window.center();
     window.setFrameAutosaveName(&NSString::from_str("OxieLibrary"));
@@ -2065,19 +2403,21 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
         outline,
         grid,
         scroll,
-        heading,
-        count,
+        main,
         search,
         layout,
         sort,
         strip,
+        strip_back: back,
+        strip_cover,
+        strip_kicker,
         strip_text,
+        path,
         resume,
         open_all,
         list,
         scope,
         notes_in,
-        export,
         empty: empty_area,
         empty_title,
         empty_text,
