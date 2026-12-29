@@ -79,6 +79,8 @@ pub const FPDFANNOT_COLORTYPE_InteriorColor: FPDFANNOT_COLORTYPE = 1;
 pub const FPDF_FILLMODE_NONE: c_int = 0;
 pub const FPDF_FILLMODE_WINDING: c_int = 2;
 
+pub const FPDF_TEXTRENDERMODE_INVISIBLE: c_int = 3;
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FS_POINTF {
@@ -397,6 +399,22 @@ pub struct PdfiumFns {
         unsafe extern "C" fn(FPDF_DOCUMENT, *const c_int, c_ulong, c_int) -> FPDF_BOOL,
     pub FPDFPage_GetRotation: unsafe extern "C" fn(FPDF_PAGE) -> c_int,
     pub FPDFPage_SetRotation: unsafe extern "C" fn(FPDF_PAGE, c_int),
+    pub FPDFPage_GetMediaBox: unsafe extern "C" fn(
+        FPDF_PAGE,
+        *mut c_float,
+        *mut c_float,
+        *mut c_float,
+        *mut c_float,
+    ) -> FPDF_BOOL,
+    pub FPDFPage_GetCropBox: unsafe extern "C" fn(
+        FPDF_PAGE,
+        *mut c_float,
+        *mut c_float,
+        *mut c_float,
+        *mut c_float,
+    ) -> FPDF_BOOL,
+    pub FPDFPage_SetCropBox:
+        unsafe extern "C" fn(FPDF_PAGE, c_float, c_float, c_float, c_float),
 
     pub FPDFPage_CreateAnnot:
         unsafe extern "C" fn(FPDF_PAGE, FPDF_ANNOTATION_SUBTYPE) -> FPDF_ANNOTATION,
@@ -451,6 +469,8 @@ pub struct PdfiumFns {
     pub FPDFPageObj_NewTextObj:
         unsafe extern "C" fn(FPDF_DOCUMENT, *const c_char, c_float) -> FPDF_PAGEOBJECT,
     pub FPDFText_SetText: unsafe extern "C" fn(FPDF_PAGEOBJECT, *const c_ushort) -> FPDF_BOOL,
+    pub FPDFTextObj_SetTextRenderMode:
+        unsafe extern "C" fn(FPDF_PAGEOBJECT, c_int) -> FPDF_BOOL,
     pub FPDFPageObj_CreateNewRect:
         unsafe extern "C" fn(c_float, c_float, c_float, c_float) -> FPDF_PAGEOBJECT,
     pub FPDFPageObj_SetFillColor:
@@ -514,6 +534,9 @@ pub struct PdfiumFns {
     pub FPDFPageObj_GetType: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> c_int,
     pub FPDFTextObj_GetFont: unsafe extern "C" fn(FPDF_PAGEOBJECT) -> *mut c_void,
     pub FPDFFont_GetBaseFontName: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> usize,
+    pub FPDFText_LoadStandardFont: unsafe extern "C" fn(FPDF_DOCUMENT, *const c_char) -> *mut c_void,
+    pub FPDFFont_GetGlyphWidth: unsafe extern "C" fn(*mut c_void, u32, c_float, *mut c_float) -> FPDF_BOOL,
+    pub FPDFFont_Close: unsafe extern "C" fn(*mut c_void),
     pub FPDFFont_GetWeight: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub FPDFPageObj_GetBounds: unsafe extern "C" fn(
         FPDF_PAGEOBJECT,
@@ -521,6 +544,18 @@ pub struct PdfiumFns {
         *mut c_float,
         *mut c_float,
         *mut c_float,
+    ) -> FPDF_BOOL,
+    pub FPDFPageObj_NewImageObj: unsafe extern "C" fn(FPDF_DOCUMENT) -> FPDF_PAGEOBJECT,
+    pub FPDFImageObj_SetBitmap:
+        unsafe extern "C" fn(*mut FPDF_PAGE, c_int, FPDF_PAGEOBJECT, FPDF_BITMAP) -> FPDF_BOOL,
+    pub FPDFImageObj_SetMatrix: unsafe extern "C" fn(
+        FPDF_PAGEOBJECT,
+        c_double,
+        c_double,
+        c_double,
+        c_double,
+        c_double,
+        c_double,
     ) -> FPDF_BOOL,
     pub FPDFImageObj_GetImagePixelSize:
         unsafe extern "C" fn(FPDF_PAGEOBJECT, *mut c_uint, *mut c_uint) -> FPDF_BOOL,
@@ -678,6 +713,9 @@ impl PdfiumLib {
             FPDF_MovePages: sym!(FPDF_MovePages),
             FPDFPage_GetRotation: sym!(FPDFPage_GetRotation),
             FPDFPage_SetRotation: sym!(FPDFPage_SetRotation),
+            FPDFPage_GetMediaBox: sym!(FPDFPage_GetMediaBox),
+            FPDFPage_GetCropBox: sym!(FPDFPage_GetCropBox),
+            FPDFPage_SetCropBox: sym!(FPDFPage_SetCropBox),
             FPDFPage_CreateAnnot: sym!(FPDFPage_CreateAnnot),
             FPDFPage_GetAnnotCount: sym!(FPDFPage_GetAnnotCount),
             FPDFPage_GetAnnot: sym!(FPDFPage_GetAnnot),
@@ -701,6 +739,7 @@ impl PdfiumLib {
             FPDFAnnot_SetFlags: sym!(FPDFAnnot_SetFlags),
             FPDFPageObj_NewTextObj: sym!(FPDFPageObj_NewTextObj),
             FPDFText_SetText: sym!(FPDFText_SetText),
+            FPDFTextObj_SetTextRenderMode: sym!(FPDFTextObj_SetTextRenderMode),
             FPDFPageObj_CreateNewRect: sym!(FPDFPageObj_CreateNewRect),
             FPDFPageObj_SetFillColor: sym!(FPDFPageObj_SetFillColor),
             FPDFPageObj_SetStrokeColor: sym!(FPDFPageObj_SetStrokeColor),
@@ -738,8 +777,14 @@ impl PdfiumLib {
             FPDFPageObj_GetType: sym!(FPDFPageObj_GetType),
             FPDFTextObj_GetFont: sym!(FPDFTextObj_GetFont),
             FPDFFont_GetBaseFontName: sym!(FPDFFont_GetBaseFontName),
+            FPDFText_LoadStandardFont: sym!(FPDFText_LoadStandardFont),
+            FPDFFont_GetGlyphWidth: sym!(FPDFFont_GetGlyphWidth),
+            FPDFFont_Close: sym!(FPDFFont_Close),
             FPDFFont_GetWeight: sym!(FPDFFont_GetWeight),
             FPDFPageObj_GetBounds: sym!(FPDFPageObj_GetBounds),
+            FPDFPageObj_NewImageObj: sym!(FPDFPageObj_NewImageObj),
+            FPDFImageObj_SetBitmap: sym!(FPDFImageObj_SetBitmap),
+            FPDFImageObj_SetMatrix: sym!(FPDFImageObj_SetMatrix),
             FPDFImageObj_GetImagePixelSize: sym!(FPDFImageObj_GetImagePixelSize),
             FPDFPageObj_GetMatrix: sym!(FPDFPageObj_GetMatrix),
             FPDFPageObj_GetFillColor: sym!(FPDFPageObj_GetFillColor),

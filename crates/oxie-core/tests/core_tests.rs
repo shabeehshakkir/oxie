@@ -277,7 +277,8 @@ fn single_page_steps_turn_pages_only_at_the_edge() {
     assert_eq!(page(&vp), 0);
     vp.step_by(500.0, &layout);
     assert_eq!(page(&vp), 1);
-    assert!((vp.scroll_y - top - 808.0 * 1.54).abs() < 0.1, "starts at the top");
+    let apart = layout.pages()[1].rect.y - layout.pages()[0].rect.y;
+    assert!((vp.scroll_y - top - apart * 1.54).abs() < 0.1, "starts at the top");
     vp.step_by(-500.0, &layout);
     assert_eq!(page(&vp), 0);
     assert!((vp.scroll_y - bottom).abs() < 0.1, "comes back at the bottom");
@@ -415,4 +416,50 @@ fn zooming_stays_on_the_page_in_the_middle_of_the_window() {
         vp.set_zoom_centered(vp.zoom * 1.25, &layout);
     }
     assert_eq!(vp.active_page(&layout), Some(PageIndex::new(8)));
+}
+
+#[test]
+fn a_fitted_page_follows_the_window_and_a_chosen_zoom_does_not() {
+    let sizes = vec![PageSize::new(595.0, 842.0); 5];
+    let layout = LayoutEngine::build(&sizes, LayoutMode::ContinuousSingle, LayoutConfig::default());
+    let mut vp = ViewportState::default();
+    vp.resize(990.0, 820.0, &layout);
+    vp.top_inset_pt = 56.0;
+    vp.fit_width(&layout);
+    vp.jump_to_page(PageIndex::new(2), &layout, false);
+    let top = |vp: &ViewportState| (vp.scroll_y + vp.top_inset_pt) / vp.zoom;
+    let before = top(&vp);
+    for (w, h) in [(1700.0, 1000.0), (700.0, 500.0), (2300.0, 1300.0)] {
+        vp.resize(w, h, &layout);
+        assert!((vp.zoom * layout.total_width() - w).abs() < 0.5, "fills {w}");
+        assert!((top(&vp) - before).abs() < 0.1, "stays at the same line");
+    }
+
+    vp.fit_page(&layout);
+    vp.resize(1200.0, 700.0, &layout);
+    let [x, y, w, h] = vp.doc_rect_to_screen(layout.page(PageIndex::new(2)).unwrap().rect);
+    assert!(x >= 0.0 && x + w <= 1200.0 && y >= 56.0 - 0.5 && y + h <= 700.5, "{y} {h}");
+
+    vp.set_zoom_centered(1.3, &layout);
+    vp.resize(900.0, 900.0, &layout);
+    assert_eq!(vp.zoom, 1.3);
+}
+
+#[test]
+fn page_edges_are_on_whole_pixels_and_all_gaps_look_the_same() {
+    let sizes = vec![PageSize::new(612.0, 792.0); 6];
+    let layout = LayoutEngine::build(&sizes, LayoutMode::ContinuousSingle, LayoutConfig::default());
+    for scale in [1.0, 2.0] {
+        let mut vp = ViewportState::default();
+        vp.backing_scale = scale;
+        vp.zoom = 1.537;
+        vp.scroll_by(0.0, 333.3, &layout);
+        let rects: Vec<[f32; 4]> = layout.pages().iter().map(|p| vp.doc_rect_to_pixels(p.rect)).collect();
+        let whole = |v: f32| (v * scale - (v * scale).round()).abs() < 0.01;
+        assert!(rects.iter().flatten().all(|v| whole(*v)));
+        for w in rects.windows(2) {
+            let gap = (w[1][1] - w[0][1] - w[0][3]) * scale;
+            assert!((gap - 15.37 * scale).abs() <= 1.0, "{gap}");
+        }
+    }
 }

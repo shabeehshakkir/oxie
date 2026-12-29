@@ -670,7 +670,10 @@ name = "oxie-pdfium"
 version = "0.1.0"
 dependencies = [
  "libloading",
+ "lopdf",
  "memmap2",
+ "objc2",
+ "objc2-foundation",
  "oxie-core",
  "parking_lot",
 ]

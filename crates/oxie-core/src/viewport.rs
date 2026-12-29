@@ -8,6 +8,15 @@ pub const MAX_ZOOM: f32 = 16.0;
 /// Zoom that any page can reach, however coarse.
 const MAX_ZOOM_FLOOR: f32 = 4.0;
 
+/// What the zoom follows when the window changes size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Fit {
+    #[default]
+    None,
+    Width,
+    Page,
+}
+
 /// Tracks camera position, zoom, backing scale, display modes, and page jump history.
 #[derive(Debug, Clone)]
 pub struct ViewportState {
@@ -27,6 +36,7 @@ pub struct ViewportState {
     pub rotation: PageRotation,
     /// Largest useful zoom for the page being read; see `set_image_resolution`.
     max_zoom: f32,
+    fit: Fit,
     /// The page last jumped to or clicked: the one shown in `LayoutMode::SinglePage`,
     /// and the one meant when two pages share a row.
     current_page: PageIndex,
@@ -49,6 +59,7 @@ impl Default for ViewportState {
             theme: ReadingTheme::Normal,
             rotation: PageRotation::Deg0,
             max_zoom: MAX_ZOOM,
+            fit: Fit::None,
             current_page: PageIndex::new(0),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -86,6 +97,34 @@ impl ViewportState {
         ]
     }
 
+    /// Like `doc_rect_to_screen`, with the edges on whole pixels so that they are crisp and
+    /// neighbors meet without a seam.
+    pub fn doc_rect_to_pixels(&self, rect: DocRect) -> [f32; 4] {
+        let snap = |v: f32| (v * self.backing_scale).round() / self.backing_scale;
+        let [x, y, w, h] = self.doc_rect_to_screen(rect);
+        let (left, top) = (snap(x), snap(y));
+        [left, top, snap(x + w) - left, snap(y + h) - top]
+    }
+
+    /// The window changed size. A page that was fitted to it stays so, at the same place.
+    pub fn resize(&mut self, width: f32, height: f32, layout: &LayoutEngine) {
+        if (self.viewport_width, self.viewport_height) == (width, height) {
+            return;
+        }
+        let page = self.active_page(layout);
+        let top = (self.scroll_y + self.top_inset_pt) / self.zoom;
+        (self.viewport_width, self.viewport_height) = (width, height);
+        match (self.fit, page) {
+            (Fit::Width, _) => {
+                self.zoom = self.fit_width_zoom(layout);
+                self.scroll_y = top * self.zoom - self.top_inset_pt;
+            }
+            (Fit::Page, Some(page)) => self.fit_to(page, layout),
+            _ => {}
+        }
+        self.clamp_scroll(layout);
+    }
+
     /// Zoom multiplicatively while keeping `anchor_screen` pinned to the same document point.
     pub fn zoom_at_screen_point(&mut self, factor: f32, anchor_screen: ViewportPoint, layout: &LayoutEngine) {
         let anchor_doc = self.screen_to_doc(anchor_screen);
@@ -93,6 +132,7 @@ impl ViewportState {
         // Scrolling onto a page with tighter limits must not make the next step jump.
         let new_zoom = (self.zoom * factor).clamp(min.min(self.zoom), max.max(self.zoom));
         self.zoom = new_zoom;
+        self.fit = Fit::None;
         self.scroll_x = anchor_doc.x * new_zoom - anchor_screen.x;
         self.scroll_y = anchor_doc.y * new_zoom - anchor_screen.y;
         self.clamp_scroll(layout);
@@ -108,7 +148,7 @@ impl ViewportState {
     /// size that fits the window.
     pub fn zoom_limits(&self, layout: &LayoutEngine) -> (f32, f32) {
         let fit_width = self.fit_width_zoom(layout);
-        let fit_page = self.fit_page_zoom(layout).unwrap_or(1.0);
+        let fit_page = self.active_page(layout).and_then(|p| self.fit_page_zoom(p, layout)).unwrap_or(1.0);
         let min = (fit_page * 0.5).min(fit_width).clamp(MIN_ZOOM, 1.0);
         (min, self.max_zoom.max(fit_width))
     }
@@ -219,11 +259,13 @@ impl ViewportState {
     /// same page. Two pages side by side are always shown whole.
     pub fn change_layout(&mut self, old: &LayoutEngine, new: &LayoutEngine) {
         let page = self.active_page(old).unwrap_or(PageIndex::new(0));
-        let fitted = (self.zoom / self.fit_width_zoom(old) - 1.0).abs() < 0.01;
         let fit = self.fit_width_zoom(new);
         let spread = matches!(new.mode(), LayoutMode::TwoPageSpread | LayoutMode::TwoPageCover);
-        if fitted || (spread && self.zoom > fit) {
+        if self.fit == Fit::Width || (spread && self.zoom > fit) {
             self.zoom = fit;
+            self.fit = Fit::Width;
+        } else {
+            self.fit = Fit::None;
         }
         self.jump_to_page(page, new, false);
     }
@@ -232,12 +274,12 @@ impl ViewportState {
         let w = layout.total_width();
         if w > 0.0 && self.viewport_width > 0.0 {
             self.set_zoom_centered(self.fit_width_zoom(layout), layout);
+            self.fit = Fit::Width;
         }
     }
 
-    /// Zoom at which the active page, or the pair it is in, fits the window.
-    fn fit_page_zoom(&self, layout: &LayoutEngine) -> Option<f32> {
-        let active = self.active_page(layout)?;
+    /// Zoom at which a page, or the pair it is in, fits the window.
+    fn fit_page_zoom(&self, active: PageIndex, layout: &LayoutEngine) -> Option<f32> {
         let row = &layout.pages()[layout.row(active)];
         let (first, last) = (row.first()?, row.last()?);
         let height = first.rect.bottom().max(last.rect.bottom()) - first.rect.y.min(last.rect.y);
@@ -250,14 +292,18 @@ impl ViewportState {
     }
 
     pub fn fit_page(&mut self, layout: &LayoutEngine) {
-        let active = self.active_page(layout).unwrap_or(PageIndex::new(0));
-        let Some(zoom) = self.fit_page_zoom(layout) else {
+        self.fit_to(self.active_page(layout).unwrap_or(PageIndex::new(0)), layout);
+    }
+
+    fn fit_to(&mut self, active: PageIndex, layout: &LayoutEngine) {
+        let Some(zoom) = self.fit_page_zoom(active, layout) else {
             return;
         };
         let row = &layout.pages()[layout.row(active)];
         let top = row.iter().map(|p| p.rect.y).fold(f32::INFINITY, f32::min);
         self.current_page = active;
         self.zoom = zoom;
+        self.fit = Fit::Page;
         self.scroll_y = (top - layout.config().canvas_margin_pt) * zoom - self.top_inset_pt;
         self.clamp_scroll(layout);
     }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use oxie_core::{LayoutMode, PageRotation, ReadingTheme};
 
-const MAX_ENTRIES: usize = 200;
+const MAX_ENTRIES: usize = 2000;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedDocState {
@@ -56,6 +56,16 @@ pub fn save_doc_state(path: &Path, state: &SavedDocState) {
 fn canonical_key(path: &Path) -> String {
     let p = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     p.to_string_lossy().replace(['\t', '\n', '\r'], " ")
+}
+
+/// The page each file was left on, most recently open first.
+pub fn last_pages() -> Vec<(PathBuf, u32)> {
+    let text = store_path().and_then(|f| fs::read_to_string(f).ok()).unwrap_or_default();
+    let rows = text.lines().filter_map(|line| {
+        let mut parts = line.split('\t');
+        Some((PathBuf::from(parts.next()?), parts.next()?.parse().ok()?))
+    });
+    rows.collect()
 }
 
 pub fn load_doc_state_from(store: &Path, doc_path: &Path) -> Option<SavedDocState> {

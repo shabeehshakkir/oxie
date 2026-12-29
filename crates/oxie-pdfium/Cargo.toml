@@ -9,3 +9,15 @@ oxie-core.workspace = true
 libloading.workspace = true
 memmap2.workspace = true
 parking_lot.workspace = true
+lopdf.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSGeometry",
+    "NSObject",
+    "NSRange",
+    "NSString",
+] }

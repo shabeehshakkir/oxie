@@ -1,27 +1,52 @@
 pub mod annotations;
+pub mod crop;
+pub mod diff;
 pub mod document;
+pub mod docx;
 pub mod engine;
 pub mod fill_text;
 pub mod form;
 pub mod geometry;
 pub mod layout;
+pub mod notes_export;
+pub mod page_range;
+pub mod redact;
 pub mod shape;
 pub mod signature;
 pub mod stroke;
+pub mod table_export;
 pub mod text_structure;
 pub mod tiling;
 pub mod viewport;
 
 pub use annotations::{AnnotationStore, HighlightColor, NoteKind, PageMarkup, StudyAnnotation};
+pub use crop::{
+    AutoCropMode, PageMargins, compute_move_pages_dest, detect_content_bounds_bgra,
+    parse_margin_spec, split_groups_from_dividers, union_content_bounds, unrotate_page_rect,
+};
+pub use diff::{
+    DiffOpKind, DiffSpan, DocumentDiff, PageDiff, compute_pixel_diff_bgra, diff_documents,
+    diff_page_texts,
+};
+pub use redact::{
+    EncryptOptions, RedactionMatch, RedactionRegion, ScrubOptions, ScrubReport,
+    find_redaction_matches, find_text_redaction_rects,
+    rects_intersect,
+};
+pub use table_export::{
+    ExtractedTable, TableFormat, extract_table_at_point, extract_tables_from_layout, format_table,
+};
 
 pub use document::{
     DocumentId, DocumentMetadata, LayoutMode, LinkTarget, OutlineItem, PageIndex, PageInfo,
     PageLink, PageRotation, PageSize, PageText, ReadingTheme, TextChar, coalesce_line_rects,
     paper_size_name, rotate_page_rect, unrotate_page_point,
 };
+pub use docx::{DocxPageInput, build_docx, build_plain_text};
 pub use engine::{
-    DocumentCommand, DocumentMutator, EngineError, InvalidationScope, MarkupKind, MutationSummary,
-    PdfDocumentSession, PdfEngine, RenderOutcome, SaveMode, SaveOutcome, TileRenderRequest,
+    DocumentCommand, DocumentMutator, EngineError, ImagePageData, InvalidationScope, MarkupKind,
+    MutationSummary, OcrMode, PdfDocumentSession, PdfEngine, RenderOutcome, SaveMode, SaveOutcome,
+    TileRenderRequest,
 };
 pub use fill_text::{
     FREE_LINE_CENTER, free_text_height, resize_free_rect,
@@ -37,6 +62,8 @@ pub use geometry::{
     ViewportRect, page_to_pdf_point, page_to_pdf_rect, pdf_to_page_point, pdf_to_page_rect,
 };
 pub use layout::{LayoutConfig, LayoutEngine, PageLayout};
+pub use notes_export::{ExportedNote, NotesSection, notes_to_docx, notes_to_markdown};
+pub use page_range::{parse_page_ranges, parse_split_groups, split_every_n};
 pub use shape::{Shape, ShapeFill, ShapeKind, ShapeStyle, evened};
 pub use signature::{
     InkLayer, PageFrame, PathSeg, PlacedSignature, SignatureArt, signature_spot, turned, turned_bounds,

@@ -7,14 +7,14 @@ use objc2::runtime::Sel;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAutoresizingMaskOptions, NSBox, NSBoxType, NSButton, NSColor, NSColorSpace, NSFont, NSMenu, NSMenuItem,
-    NSTextField, NSView,
+    NSSegmentDistribution, NSSegmentSwitchTracking, NSSegmentedControl, NSTextField, NSView,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use oxie_core::{LayoutMode, PageIndex, ReadingTheme};
 
-use crate::glass::{sf_symbol_sized, theme_swatch_image};
+use crate::glass::{apply_capsule_shape, sf_symbol_sized, theme_swatch_image};
 use crate::sidebar::PageAction;
 use crate::state::TabStateRc;
 
@@ -61,8 +61,8 @@ define_class!(
 
     impl FooterHandler {
         #[unsafe(method(footerLayout:))]
-        fn pick_layout(&self, sender: &NSButton) {
-            if let Some((mode, _)) = LAYOUTS.get(sender.tag() as usize) {
+        fn pick_layout(&self, sender: &NSSegmentedControl) {
+            if let Some((mode, _)) = LAYOUTS.get(sender.selectedSegment() as usize) {
                 (self.ivars().cb.on_layout)(*mode);
             }
         }
@@ -151,7 +151,7 @@ impl FooterHandler {
 
 pub struct SidebarFooter {
     pub view: Retained<NSView>,
-    layout_btns: Vec<Retained<NSButton>>,
+    layouts: Retained<NSSegmentedControl>,
     theme_btns: Vec<Retained<NSButton>>,
     page_label: Retained<NSTextField>,
     /// The theme the swatches are drawn for.
@@ -234,15 +234,34 @@ impl SidebarFooter {
         };
 
         add_label(0, "Layout");
-        let layout_btns = LAYOUTS
-            .iter()
-            .enumerate()
-            .map(|(i, (mode, symbol))| {
-                let b = add_button(0, i, mode.label(), i as isize, sel!(footerLayout:));
-                set_symbol(&b, symbol, mode.label());
-                b
-            })
-            .collect();
+        let layouts = unsafe {
+            NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                &NSArray::from_retained_slice(&LAYOUTS.map(|_| NSString::from_str(""))),
+                NSSegmentSwitchTracking::SelectOne,
+                Some(&handler),
+                Some(sel!(footerLayout:)),
+                mtm,
+            )
+        };
+        layouts.setSegmentDistribution(NSSegmentDistribution::FillEqually);
+        apply_capsule_shape(&layouts);
+        layouts.setRefusesFirstResponder(true);
+        for (i, (mode, symbol)) in LAYOUTS.iter().enumerate() {
+            let tip = NSString::from_str(mode.label());
+            layouts.setImage_forSegment(sf_symbol_sized(symbol, mode.label(), 12.0, 0.0).as_deref(), i as isize);
+            layouts.setToolTip_forSegment(Some(&tip), i as isize);
+        }
+        // Each segment sits exactly over the button column below it.
+        let layouts_w = LAYOUTS.len() as f64 * (BTN_W + BTN_GAP);
+        layouts.setFrame(NSRect::new(
+            NSPoint::new(
+                width - MARGIN - layouts_w + BTN_GAP * 0.5,
+                row_y(0) + (ROW_HEIGHT - BTN_H) * 0.5,
+            ),
+            NSSize::new(layouts_w, BTN_H),
+        ));
+        layouts.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinXMargin);
+        view.addSubview(&layouts);
 
         add_label(1, "Theme");
         let theme_btns = THEMES
@@ -265,19 +284,13 @@ impl SidebarFooter {
             set_symbol(&add_button(2, col, tip, tag, action), symbol, tip);
         }
 
-        Self { view, layout_btns, theme_btns, page_label, shown_theme: Cell::new(None), handler }
+        Self { view, layouts, theme_btns, page_label, shown_theme: Cell::new(None), handler }
     }
 
     pub fn sync(&self, layout: LayoutMode, theme: ReadingTheme, page: PageIndex) {
         let accent = NSColor::controlAccentColor();
-        for ((mode, _), b) in LAYOUTS.iter().zip(&self.layout_btns) {
-            let selected = *mode == layout;
-            if let Some(l) = b.layer() {
-                let fill = if selected { accent.clone() } else { NSColor::clearColor() };
-                l.setBackgroundColor(Some(&fill.CGColor()));
-            }
-            let tint = if selected { NSColor::whiteColor() } else { NSColor::labelColor() };
-            b.setContentTintColor(Some(&tint));
+        if let Some(i) = LAYOUTS.iter().position(|(mode, _)| *mode == layout) {
+            self.layouts.setSelectedSegment(i as isize);
         }
         if self.shown_theme.replace(Some(theme)) != Some(theme) {
             let ring = accent

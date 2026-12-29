@@ -205,6 +205,7 @@ impl TextChar {
 pub struct PageText {
     pub chars: Vec<TextChar>,
     pub full_text: String,
+    pub from_ocr: bool,
     structure: PageStructure,
 }
 
@@ -218,8 +219,15 @@ impl PageText {
         Self {
             chars,
             full_text,
+            from_ocr: false,
             structure,
         }
+    }
+
+    pub fn from_ocr_chars(chars: Vec<TextChar>) -> Self {
+        let mut page_text = Self::from_chars(chars);
+        page_text.from_ocr = true;
+        page_text
     }
 
     pub fn is_empty(&self) -> bool {

@@ -21,9 +21,10 @@ pub struct LayoutConfig {
 impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
-            page_gap_pt: 16.0,
-            spread_gutter_pt: 12.0,
-            canvas_margin_pt: 24.0,
+            // The same all around, so that pages read as one even strip.
+            page_gap_pt: 10.0,
+            spread_gutter_pt: 10.0,
+            canvas_margin_pt: 10.0,
         }
     }
 }

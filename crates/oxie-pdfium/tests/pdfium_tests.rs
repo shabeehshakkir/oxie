@@ -1681,3 +1681,1052 @@ fn a_pen_stroke_is_curved_and_lands_where_it_was_drawn() {
     assert!(is_red(&*session, 64, 93));
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn pdfium_merge_split_insert_pages_and_images() {
+    use oxie_core::{DocumentCommand, ImagePageData, PageIndex, PageSize, SaveMode};
+
+    let make_text_pdf = |labels: &[&str]| -> std::path::PathBuf {
+        let mut objects = Vec::new();
+        objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
+        let kids: Vec<String> = (0..labels.len()).map(|i| format!("{} 0 R", 4 + i * 2)).collect();
+        objects.push(format!(
+            "<< /Type /Pages /Kids [{}] /Count {} >>",
+            kids.join(" "),
+            labels.len()
+        ));
+        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
+        for (i, label) in labels.iter().enumerate() {
+            let content_obj = 5 + i * 2;
+            let body = format!("BT /F1 14 Tf 50 720 Td ({label}) Tj ET");
+            objects.push(format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_obj} 0 R >>"
+            ));
+            objects.push(format!("<< /Length {} >>\nstream\n{body}\nendstream", body.len()));
+        }
+        write_temp_pdf(&build_pdf_from_objects(&objects))
+    };
+
+    let pdf_a = make_text_pdf(&["AlphaOne", "AlphaTwo"]);
+    let pdf_b = make_text_pdf(&["BetaOne", "BetaTwo", "BetaThree"]);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let merged_path = pdf_a.with_file_name(format!("oxie_merged_{n}.pdf"));
+    let split_dir = pdf_a.with_file_name(format!("oxie_split_{n}"));
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let merged_count = engine
+        .merge_files(&[pdf_a.clone(), pdf_b.clone()], &merged_path)
+        .expect("merge files");
+    assert_eq!(merged_count, 5);
+
+    let mut session = engine.open_file(&merged_path, None).expect("open merged");
+    assert_eq!(session.page_count(), 5);
+
+    // Insert 2 blank pages after page 1.
+    session
+        .apply_command(&DocumentCommand::InsertBlankPages {
+            at_index: 1,
+            count: 2,
+            size: PageSize::new(595.28, 841.89),
+        })
+        .expect("insert blank pages");
+    assert_eq!(session.page_count(), 7);
+
+    // Insert only pages [0, 2] (BetaOne, BetaThree) from pdf_b at end.
+    session
+        .apply_command(&DocumentCommand::InsertPdfPagesRange {
+            source_path: pdf_b.clone(),
+            page_indices: Some(vec![0, 2]),
+            at_index: 7,
+        })
+        .expect("insert range");
+    assert_eq!(session.page_count(), 9);
+
+    // Insert a solid red-tinted 16x16 image as a page at index 0.
+    let mut bgra = Vec::with_capacity(16 * 16 * 4);
+    for _ in 0..(16 * 16) {
+        bgra.extend_from_slice(&[20, 40, 220, 255]);
+    }
+    session
+        .apply_command(&DocumentCommand::InsertImagePages {
+            images: vec![ImagePageData {
+                width_px: 16,
+                height_px: 16,
+                bgra,
+            }],
+            at_index: 0,
+        })
+        .expect("insert image page");
+    assert_eq!(session.page_count(), 10);
+
+    // Verify rendered image page has red pixels.
+    let mut ov = Vec::new();
+    let sz = session
+        .render_overview(PageIndex::new(0), 64, PageRotation::Deg0, &mut ov)
+        .expect("render image page overview");
+    let mid = ((sz.height / 2 * sz.width + sz.width / 2) * 4) as usize;
+    assert!(ov[mid + 2] > 180 && ov[mid] < 80, "expected red image pixel, got {:?}", &ov[mid..mid + 4]);
+
+    // Split into 2 files (pages 1-4 and 5-10).
+    let g1: Vec<PageIndex> = (0..4).map(PageIndex::new).collect();
+    let g2: Vec<PageIndex> = (4..10).map(PageIndex::new).collect();
+    let outcome = session
+        .save_pdf(&SaveMode::SplitIntoFiles {
+            groups: vec![g1, g2],
+            dest_dir: split_dir.clone(),
+            base_name: "Bundle".to_string(),
+        })
+        .expect("split pdf");
+    assert!(outcome.reveal_in_finder);
+
+    let mut entries: Vec<_> = fs::read_dir(&split_dir)
+        .expect("read split dir")
+        .map(|e| e.unwrap().path())
+        .collect();
+    entries.sort();
+    assert_eq!(entries.len(), 2, "expected 2 split PDFs, got {entries:?}");
+    let s1 = engine.open_file(&entries[0], None).unwrap();
+    let s2 = engine.open_file(&entries[1], None).unwrap();
+    assert_eq!(s1.page_count(), 4);
+    assert_eq!(s2.page_count(), 6);
+
+    let _ = fs::remove_file(&pdf_a);
+    let _ = fs::remove_file(&pdf_b);
+    let _ = fs::remove_file(&merged_path);
+    let _ = fs::remove_dir_all(&split_dir);
+}
+
+#[test]
+fn pdfium_export_docx_and_plain_text() {
+    use oxie_core::SaveMode;
+
+    let p1 = concat!(
+        "BT /F1 20 Tf 50 720 Td (Annual Report) Tj ET\n",
+        "BT /F1 11 Tf 50 680 Td (Summary paragraph with clean text.) Tj ET\n",
+        "0.5 w 0 0 0 RG 50 620 m 350 620 l S 50 595 m 350 595 l S\n",
+        "50 595 m 50 620 l S 200 595 m 200 620 l S 350 595 m 350 620 l S\n",
+        "BT /F1 10 Tf 58 604 Td (Metric) Tj ET\n",
+        "BT /F1 10 Tf 208 604 Td (Value) Tj ET\n",
+    );
+    let p2 = "BT /F1 11 Tf 50 720 Td (Second page details.) Tj ET\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{p1}endstream", p1.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{p2}endstream", p2.len()),
+    ];
+    let pdf_path = write_temp_pdf(&build_pdf_from_objects(&objects));
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let docx_path = pdf_path.with_file_name(format!("oxie_export_{n}.docx"));
+    let txt_path = pdf_path.with_file_name(format!("oxie_export_{n}.txt"));
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&pdf_path, None).expect("open pdf");
+
+    let docx_out = session
+        .save_pdf(&SaveMode::ExportDocx {
+            dest_path: docx_path.clone(),
+            title: "Annual Report".to_string(),
+        })
+        .expect("export docx");
+    assert!(docx_out.reveal_in_finder);
+    let docx_bytes = fs::read(&docx_path).expect("read docx");
+    assert!(docx_bytes.starts_with(b"PK\x03\x04"));
+    let raw = String::from_utf8_lossy(&docx_bytes);
+    assert!(raw.contains("Annual Report"));
+    assert!(raw.contains("Summary paragraph"));
+    assert!(raw.contains("<w:tbl>"));
+    assert!(raw.contains("<w:br w:type=\"page\"/>"));
+    assert!(raw.contains("Second page details."));
+
+    let txt_out = session
+        .save_pdf(&SaveMode::ExportPlainText {
+            dest_path: txt_path.clone(),
+        })
+        .expect("export txt");
+    assert!(txt_out.reveal_in_finder);
+    let txt = fs::read_to_string(&txt_path).expect("read txt");
+    assert!(txt.contains("Annual Report"));
+    assert!(txt.contains("--- Page 2 ---"));
+    assert!(txt.contains("Second page details."));
+
+    let _ = fs::remove_file(&pdf_path);
+    let _ = fs::remove_file(&docx_path);
+    let _ = fs::remove_file(&txt_path);
+}
+
+#[cfg(target_os = "macos")]
+fn build_scanned_image_pdf(engine: &PdfiumEngine, content_stream: &str) -> PathBuf {
+    use oxie_core::{
+        DocumentCommand, ImagePageData, PageRect, PageSize, PixelSize, SaveMode, TileRenderRequest,
+    };
+
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!(
+            "<< /Length {} >>\nstream\n{content_stream}endstream",
+            content_stream.len()
+        ),
+    ];
+    let src_path = write_temp_pdf(&build_pdf_from_objects(&objects));
+    let src_session = engine.open_file(&src_path, None).expect("open source pdf");
+
+    // Render page 0 at 2x (144 DPI) to simulate a scanned image.
+    let w = 1224_u32;
+    let h = 1584_u32;
+    let mut bgra = vec![255_u8; (w * h * 4) as usize];
+    let req = TileRenderRequest {
+        page: PageIndex::new(0),
+        scale_px_per_pt: 2.0,
+        page_clip_pt: PageRect::new(0.0, 0.0, 612.0, 792.0),
+        pixel_size: PixelSize::new(w, h),
+        tile_origin_px: (0.0, 0.0),
+        rotation: PageRotation::Deg0,
+    };
+    src_session
+        .render_tile(&req, &mut bgra, &|| false)
+        .expect("render source page");
+    drop(src_session);
+
+    // Create a brand-new image-only PDF by replacing a blank page with the raster image.
+    let blank_objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>".to_string(),
+    ];
+    let scan_path = write_temp_pdf(&build_pdf_from_objects(&blank_objects));
+    let mut scan_session = engine.open_file(&scan_path, None).expect("open blank pdf");
+    scan_session
+        .apply_command(&DocumentCommand::InsertImagePages {
+            images: vec![ImagePageData {
+                width_px: w,
+                height_px: h,
+                bgra,
+            }],
+            at_index: 1,
+        })
+        .expect("insert raster image page");
+    scan_session
+        .apply_command(&DocumentCommand::DeletePage {
+            page: PageIndex::new(0),
+        })
+        .expect("delete initial blank page");
+    let _ = PageSize::new(612.0, 792.0);
+    scan_session
+        .save_pdf(&SaveMode::SaveInPlace {
+            path: scan_path.clone(),
+        })
+        .expect("save image-only pdf");
+    drop(scan_session);
+    let _ = fs::remove_file(&src_path);
+    scan_path
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn vision_ocr_recognizes_scanned_image_pdf() {
+    use oxie_core::OcrMode;
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let stream = concat!(
+        "BT /F1 26 Tf 60 700 Td (Invoice Number 2026) Tj ET\n",
+        "BT /F1 18 Tf 60 650 Td (Hello Oxie Vision OCR) Tj ET\n",
+    );
+    let scan_path = build_scanned_image_pdf(&engine, stream);
+    let session = engine.open_file(&scan_path, None).expect("open scanned pdf");
+    let page = PageIndex::new(0);
+
+    // Without OCR, an image-only PDF has no embedded text.
+    let raw = session
+        .extract_page_text_with_options(page, false, OcrMode::Fast)
+        .expect("raw text");
+    assert!(raw.full_text.trim().is_empty(), "expected empty embedded text");
+    assert!(!raw.from_ocr);
+
+    // Automatic OCR detects the scan and returns accurate text + bounding boxes.
+    let ocr_text = session.extract_page_text(page).expect("auto ocr text");
+    assert!(ocr_text.from_ocr, "expected from_ocr=true");
+    assert!(
+        ocr_text.full_text.contains("Invoice") && ocr_text.full_text.contains("2026"),
+        "OCR output missing expected text: {:?}",
+        ocr_text.full_text
+    );
+    assert!(
+        ocr_text.full_text.contains("Hello") && ocr_text.full_text.contains("Oxie"),
+        "OCR output missing second line: {:?}",
+        ocr_text.full_text
+    );
+    for ch in &ocr_text.chars {
+        if !ch.ch.is_whitespace() {
+            assert!(ch.rect.width > 0.0 && ch.rect.height > 0.0);
+            assert!(ch.rect.x >= 0.0 && ch.rect.y >= 0.0);
+            assert!(ch.rect.right() <= 612.5 && ch.rect.bottom() <= 792.5);
+        }
+    }
+
+    let _ = fs::remove_file(&scan_path);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn apply_ocr_layer_embeds_invisible_searchable_text_without_visual_change() {
+    use oxie_core::{DocumentCommand, OcrMode, SaveMode};
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let stream = concat!(
+        "BT /F1 26 Tf 60 700 Td (Contract Agreement) Tj ET\n",
+        "BT /F1 18 Tf 60 650 Td (Searchable Layer Test) Tj ET\n",
+    );
+    let scan_path = build_scanned_image_pdf(&engine, stream);
+    let mut session = engine.open_file(&scan_path, None).expect("open scanned pdf");
+    let page = PageIndex::new(0);
+
+    let mut before_px = Vec::new();
+    session
+        .render_overview(page, 240, PageRotation::Deg0, &mut before_px)
+        .expect("render before");
+
+    let summary = session
+        .apply_command(&DocumentCommand::ApplyOcrLayer {
+            pages: vec![page],
+            mode: OcrMode::Accurate,
+            only_scanned: true,
+        })
+        .expect("apply ocr layer");
+    assert!(summary.label.contains("Recognized text"), "label: {}", summary.label);
+
+    session
+        .save_pdf(&SaveMode::SaveInPlace {
+            path: scan_path.clone(),
+        })
+        .expect("save ocred pdf");
+
+    // Verify undo works and restores image-only state before checking saved file.
+    let mut after_px = Vec::new();
+    session
+        .render_overview(page, 240, PageRotation::Deg0, &mut after_px)
+        .expect("render after");
+    assert_eq!(
+        before_px, after_px,
+        "invisible OCR text layer must not alter rendered pixels"
+    );
+
+    assert!(session.undo().expect("undo").is_some());
+    let undone_raw = session
+        .extract_page_text_with_options(page, false, OcrMode::Fast)
+        .expect("undone raw");
+    assert!(
+        undone_raw.full_text.trim().is_empty(),
+        "undo should remove embedded OCR text"
+    );
+    drop(session);
+
+    // Reopen saved file from disk: OCR DISABLED must now read the permanent embedded text!
+    let reopened = engine.open_file(&scan_path, None).expect("reopen saved pdf");
+    let embedded = reopened
+        .extract_page_text_with_options(page, false, OcrMode::Fast)
+        .expect("embedded text");
+    assert!(!embedded.from_ocr, "expected native embedded text after reload");
+    assert!(
+        embedded.full_text.contains("Contract") && embedded.full_text.contains("Agreement"),
+        "embedded text missing expected words: {:?}",
+        embedded.full_text
+    );
+    assert!(
+        embedded.full_text.contains("Searchable") && embedded.full_text.contains("Test"),
+        "embedded text missing second line: {:?}",
+        embedded.full_text
+    );
+
+    let _ = fs::remove_file(&scan_path);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn export_docx_uses_ocr_on_scanned_pdf() {
+    use oxie_core::SaveMode;
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let stream = concat!(
+        "BT /F1 26 Tf 60 700 Td (Quarterly Summary) Tj ET\n",
+        "BT /F1 18 Tf 60 650 Td (Revenue Growth Report) Tj ET\n",
+    );
+    let scan_path = build_scanned_image_pdf(&engine, stream);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let docx_path = scan_path.with_file_name(format!("oxie_ocr_export_{n}.docx"));
+
+    let mut session = engine.open_file(&scan_path, None).expect("open scanned pdf");
+    session
+        .save_pdf(&SaveMode::ExportDocx {
+            dest_path: docx_path.clone(),
+            title: "Scanned Summary".to_string(),
+        })
+        .expect("export docx from scan");
+
+    let docx_bytes = fs::read(&docx_path).expect("read docx");
+    assert!(docx_bytes.starts_with(b"PK\x03\x04"));
+    let raw = String::from_utf8_lossy(&docx_bytes);
+    assert!(
+        raw.contains("Quarterly") && raw.contains("Summary"),
+        "docx missing OCR text"
+    );
+    assert!(
+        raw.contains("Revenue") && raw.contains("Report"),
+        "docx missing OCR second line"
+    );
+
+    let _ = fs::remove_file(&scan_path);
+    let _ = fs::remove_file(&docx_path);
+}
+
+#[test]
+fn batch_move_rotate_duplicate_and_delete_pages() {
+    use oxie_core::{DocumentCommand, SaveMode};
+
+    let page_stream = |label: &str| {
+        format!("BT /F1 18 Tf 72 700 Td ({label}) Tj ET\n")
+    };
+    let s1 = page_stream("PageOne");
+    let s2 = page_stream("PageTwo");
+    let s3 = page_stream("PageThree");
+    let s4 = page_stream("PageFour");
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R 6 0 R 8 0 R 10 0 R] /Count 4 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s1}endstream", s1.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s2}endstream", s2.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 9 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s3}endstream", s3.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 11 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s4}endstream", s4.len()),
+    ];
+    let path = write_temp_pdf(&build_pdf_from_objects(&objects));
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&path, None).expect("open pdf");
+
+    let labels = |s: &dyn oxie_core::PdfDocumentSession| -> Vec<String> {
+        (0..s.page_count())
+            .map(|i| {
+                s.extract_page_text_with_options(PageIndex::new(i), false, oxie_core::OcrMode::Fast)
+                    .unwrap()
+                    .full_text
+                    .trim()
+                    .to_string()
+            })
+            .collect()
+    };
+
+    assert_eq!(labels(&*session), vec!["PageOne", "PageTwo", "PageThree", "PageFour"]);
+
+    // Move [0, 1] after page 4 (slot 4) => [PageThree, PageFour, PageOne, PageTwo]
+    session
+        .apply_command(&DocumentCommand::MovePages {
+            pages: vec![PageIndex::new(0), PageIndex::new(1)],
+            drop_slot: 4,
+        })
+        .expect("move pages forward");
+    assert_eq!(labels(&*session), vec!["PageThree", "PageFour", "PageOne", "PageTwo"]);
+
+    // Undo restores original order
+    session.undo().expect("undo move");
+    assert_eq!(labels(&*session), vec!["PageOne", "PageTwo", "PageThree", "PageFour"]);
+
+    // Batch rotate pages 0 and 2 clockwise => landscape dimensions
+    session
+        .apply_command(&DocumentCommand::RotatePages {
+            pages: vec![PageIndex::new(0), PageIndex::new(2)],
+            quarter_turns_cw: 1,
+        })
+        .expect("rotate batch");
+    assert!((session.page_sizes()[0].width_pt - 792.0).abs() < 1.0);
+    assert!((session.page_sizes()[1].width_pt - 612.0).abs() < 1.0);
+    assert!((session.page_sizes()[2].width_pt - 792.0).abs() < 1.0);
+
+    // Duplicate pages 0 and 1 => 6 pages total
+    session
+        .apply_command(&DocumentCommand::DuplicatePages {
+            pages: vec![PageIndex::new(0), PageIndex::new(1)],
+        })
+        .expect("duplicate pages");
+    assert_eq!(session.page_count(), 6);
+    assert_eq!(
+        labels(&*session),
+        vec!["PageOne", "PageTwo", "PageOne", "PageTwo", "PageThree", "PageFour"]
+    );
+
+    // Reject deleting all pages
+    let all: Vec<PageIndex> = (0..session.page_count()).map(PageIndex::new).collect();
+    assert!(session.apply_command(&DocumentCommand::DeletePages { pages: all }).is_err());
+
+    // Delete 2 duplicated pages => 4 pages remaining and save persists
+    session
+        .apply_command(&DocumentCommand::DeletePages {
+            pages: vec![PageIndex::new(2), PageIndex::new(3)],
+        })
+        .expect("delete batch");
+    assert_eq!(labels(&*session), vec!["PageOne", "PageTwo", "PageThree", "PageFour"]);
+    session
+        .save_pdf(&SaveMode::SaveInPlace { path: path.clone() })
+        .expect("save");
+    drop(session);
+
+    let reopened = engine.open_file(&path, None).expect("reopen");
+    assert_eq!(reopened.page_count(), 4);
+    assert!((reopened.page_sizes()[0].width_pt - 792.0).abs() < 1.0);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn auto_crop_margins_trims_whitespace_and_resets_losslessly() {
+    use oxie_core::{AutoCropMode, DocumentCommand, OcrMode, SaveMode};
+
+    // Centered block inside wide white margins on 612x792 pages.
+    let s1 = "BT /F1 20 Tf 180 420 Td (Centered Report Text) Tj ET\n0 0 0 rg 180 340 240 60 re f\n";
+    let s2 = "BT /F1 20 Tf 200 400 Td (Rotated Margin Page) Tj ET\n0 0 0 rg 200 320 200 60 re f\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s1}endstream", s1.len()),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Rotate 90 /Resources << /Font << /F1 3 0 R >> >> /Contents 7 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s2}endstream", s2.len()),
+    ];
+    let path = write_temp_pdf(&build_pdf_from_objects(&objects));
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&path, None).expect("open pdf");
+
+    assert!((session.page_sizes()[0].width_pt - 612.0).abs() < 1.0);
+    assert!((session.page_sizes()[0].height_pt - 792.0).abs() < 1.0);
+
+    session
+        .apply_command(&DocumentCommand::AutoCropPages {
+            pages: vec![PageIndex::new(0), PageIndex::new(1)],
+            mode: AutoCropMode::PerPage,
+            padding_pt: 12.0,
+        })
+        .expect("auto crop");
+
+    let p0_cropped = session.page_sizes()[0];
+    let p1_cropped = session.page_sizes()[1];
+    assert!(p0_cropped.width_pt < 400.0, "expected trimmed width, got {}", p0_cropped.width_pt);
+    assert!(p0_cropped.height_pt < 300.0, "expected trimmed height, got {}", p0_cropped.height_pt);
+    assert!(p1_cropped.width_pt < 350.0, "expected trimmed rotated width, got {}", p1_cropped.width_pt);
+    assert!(p1_cropped.height_pt < 400.0, "expected trimmed rotated height, got {}", p1_cropped.height_pt);
+
+    let txt0 = session
+        .extract_page_text_with_options(PageIndex::new(0), false, OcrMode::Fast)
+        .unwrap();
+    assert!(txt0.full_text.contains("Centered Report Text"));
+
+    // Save and reopen confirms CropBox persists cleanly.
+    session
+        .save_pdf(&SaveMode::SaveInPlace { path: path.clone() })
+        .expect("save cropped");
+    drop(session);
+
+    let mut reopened = engine.open_file(&path, None).expect("reopen cropped");
+    assert!((reopened.page_sizes()[0].width_pt - p0_cropped.width_pt).abs() < 1.0);
+    assert!((reopened.page_sizes()[1].width_pt - p1_cropped.width_pt).abs() < 1.0);
+
+    // Lossless reset restores exact original MediaBox dimensions.
+    reopened
+        .apply_command(&DocumentCommand::ResetCropPages {
+            pages: vec![PageIndex::new(0), PageIndex::new(1)],
+        })
+        .expect("reset crop");
+    assert!((reopened.page_sizes()[0].width_pt - 612.0).abs() < 1.0);
+    assert!((reopened.page_sizes()[0].height_pt - 792.0).abs() < 1.0);
+    assert!((reopened.page_sizes()[1].width_pt - 792.0).abs() < 1.0);
+    assert!((reopened.page_sizes()[1].height_pt - 612.0).abs() < 1.0);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn manual_crop_margins_trims_exact_points() {
+    use oxie_core::{DocumentCommand, PageMargins, SaveMode};
+
+    let s = "BT /F1 14 Tf 100 400 Td (Manual Crop) Tj ET\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s}endstream", s.len()),
+    ];
+    let path = write_temp_pdf(&build_pdf_from_objects(&objects));
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&path, None).expect("open pdf");
+
+    session
+        .apply_command(&DocumentCommand::CropPagesMargins {
+            pages: vec![PageIndex::new(0)],
+            margins: PageMargins {
+                left_pt: 36.0,
+                top_pt: 48.0,
+                right_pt: 36.0,
+                bottom_pt: 48.0,
+            },
+        })
+        .expect("manual crop");
+    assert!((session.page_sizes()[0].width_pt - 540.0).abs() < 0.5);
+    assert!((session.page_sizes()[0].height_pt - 696.0).abs() < 0.5);
+
+    session
+        .save_pdf(&SaveMode::SaveInPlace { path: path.clone() })
+        .expect("save manual crop");
+    drop(session);
+
+    let reopened = engine.open_file(&path, None).expect("reopen manual crop");
+    assert!((reopened.page_sizes()[0].width_pt - 540.0).abs() < 0.5);
+    assert!((reopened.page_sizes()[0].height_pt - 696.0).abs() < 0.5);
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn redact_regions_permanently_removes_digital_text_and_scanned_pixels() {
+    use oxie_core::{DocumentCommand, OcrMode, RedactionRegion, SaveMode, find_text_redaction_rects};
+
+    // 1. Digital PDF: redact "SECRET123", keep "Public Info"
+    let stream = concat!(
+        "BT /F1 18 Tf 60 700 Td (Public Info) Tj ET\n",
+        "BT /F1 18 Tf 60 650 Td (SECRET123) Tj ET\n",
+    );
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+    ];
+    let path = write_temp_pdf(&build_pdf_from_objects(&objects));
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&path, None).expect("open digital pdf");
+    let page = PageIndex::new(0);
+    let pt = session
+        .extract_page_text_with_options(page, false, OcrMode::Fast)
+        .unwrap();
+    let hits = find_text_redaction_rects(&pt, "SECRET123", true);
+    assert_eq!(hits.len(), 1, "expected 1 hit for SECRET123");
+
+    session
+        .apply_command(&DocumentCommand::RedactRegions {
+            regions: hits
+                .into_iter()
+                .map(|rect| RedactionRegion { page, rect })
+                .collect(),
+        })
+        .expect("redact digital");
+    session
+        .save_pdf(&SaveMode::SaveInPlace { path: path.clone() })
+        .expect("save redacted digital");
+    drop(session);
+
+    let reopened = engine.open_file(&path, None).expect("reopen redacted");
+    let after = reopened
+        .extract_page_text_with_options(page, false, OcrMode::Fast)
+        .unwrap();
+    assert!(
+        !after.full_text.contains("SECRET123"),
+        "SECRET123 must be permanently gone, got: {:?}",
+        after.full_text
+    );
+    assert!(
+        after.full_text.contains("Public Info"),
+        "Public Info must remain, got: {:?}",
+        after.full_text
+    );
+    let _ = fs::remove_file(&path);
+
+    // 2. Scanned image-only PDF: pixels inside redaction box must become opaque black.
+    #[cfg(target_os = "macos")]
+    {
+        let scan_path = build_scanned_image_pdf(&engine, stream);
+        let mut scan_session = engine.open_file(&scan_path, None).expect("open scan");
+        let rect = PageRect::new(50.0, 110.0, 160.0, 40.0);
+        scan_session
+            .apply_command(&DocumentCommand::RedactRegions {
+                regions: vec![RedactionRegion { page, rect }],
+            })
+            .expect("redact scan");
+        scan_session
+            .save_pdf(&SaveMode::SaveInPlace {
+                path: scan_path.clone(),
+            })
+            .expect("save redacted scan");
+        drop(scan_session);
+
+        let re_scan = engine.open_file(&scan_path, None).expect("reopen scan");
+        let mut px = Vec::new();
+        let sz = re_scan
+            .render_overview(page, 200, PageRotation::Deg0, &mut px)
+            .expect("render redacted scan");
+        // Sample center of redacted box (130, 130 pt on 612x792 page).
+        let sx = ((130.0 / 612.0) * sz.width as f32) as usize;
+        let sy = ((130.0 / 792.0) * sz.height as f32) as usize;
+        let off = (sy * sz.width as usize + sx) * 4;
+        assert!(
+            px[off] < 15 && px[off + 1] < 15 && px[off + 2] < 15,
+            "expected black redacted pixel, got BGRA {:?}",
+            &px[off..off + 4]
+        );
+        let _ = fs::remove_file(&scan_path);
+    }
+}
+
+#[test]
+fn scrub_metadata_strips_info_and_annotations() {
+    use oxie_core::{DocumentCommand, MarkupKind, SaveMode, ScrubOptions};
+
+    let s = "BT /F1 14 Tf 60 700 Td (Sensitive Report) Tj ET\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s}endstream", s.len()),
+        "<< /Title (Secret Title) /Author (Alice Smith) /Creator (Oxie Test) >>".to_string(),
+    ];
+    let mut pdf_bytes = build_pdf_from_objects(&objects);
+    // Inject /Info 6 0 R into trailer.
+    let trailer_pos = pdf_bytes
+        .windows(b"/Root 1 0 R".len())
+        .position(|w| w == b"/Root 1 0 R")
+        .expect("trailer root");
+    pdf_bytes.splice(
+        trailer_pos + b"/Root 1 0 R".len()..trailer_pos + b"/Root 1 0 R".len(),
+        b" /Info 6 0 R".iter().copied(),
+    );
+    let src_path = write_temp_pdf(&pdf_bytes);
+    let clean_path = src_path.with_file_name("oxie_scrubbed_test.pdf");
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&src_path, None).expect("open pdf");
+    assert_eq!(session.metadata().author.as_deref(), Some("Alice Smith"));
+
+    session
+        .apply_command(&DocumentCommand::AddMarkup {
+            page: PageIndex::new(0),
+            kind: MarkupKind::Highlight,
+            rects: vec![PageRect::new(60.0, 80.0, 80.0, 14.0)],
+            color: [255, 230, 0, 128],
+            note: "Private note".to_string(),
+        })
+        .expect("add highlight");
+    session
+        .save_pdf(&SaveMode::ScrubMetadata {
+            dest_path: clean_path.clone(),
+            options: ScrubOptions::default(),
+        })
+        .expect("scrub pdf");
+    drop(session);
+
+    let file = lopdf::Document::load(&clean_path).expect("parse scrubbed");
+    let everything = format!("{:?}", file.objects);
+    assert!(!everything.contains("Subtype: /Highlight") && !everything.contains("/Highlight"), "the note is still in the file");
+    let scrubbed = engine.open_file(&clean_path, None).expect("open scrubbed");
+    assert!(scrubbed.metadata().title.is_none());
+    assert!(scrubbed.metadata().author.is_none());
+    assert!(scrubbed.metadata().creator.is_none());
+    assert!(scrubbed.extract_page_markups(PageIndex::new(0)).unwrap().is_empty());
+
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&clean_path);
+}
+
+#[test]
+fn encrypt_pdf_aes256_requires_password_and_opens_with_password() {
+    use oxie_core::{EncryptOptions, EngineError, OcrMode, SaveMode};
+
+    let s = "BT /F1 16 Tf 60 700 Td (Encrypted Vault Document) Tj ET\n";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{s}endstream", s.len()),
+    ];
+    let src_path = write_temp_pdf(&build_pdf_from_objects(&objects));
+    let enc_path = src_path.with_file_name("oxie_encrypted_aes256_test.pdf");
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&src_path, None).expect("open src");
+    session
+        .save_pdf(&SaveMode::EncryptPdf {
+            dest_path: enc_path.clone(),
+            options: EncryptOptions {
+                user_password: "oxie-secret-user".to_string(),
+                owner_password: "oxie-secret-owner".to_string(),
+                allow_print: true,
+                allow_copy: false,
+                allow_modify: false,
+                allow_annotate: false,
+            },
+        })
+        .expect("encrypt pdf");
+    drop(session);
+
+    // Opening without password must fail with PasswordRequired.
+    match engine.open_file(&enc_path, None) {
+        Err(EngineError::PasswordRequired) => {}
+        other => panic!("expected PasswordRequired, got {:?}", other.err()),
+    }
+
+    // Opening with the correct password succeeds and reads text.
+    let mut unlocked = engine
+        .open_file(&enc_path, Some("oxie-secret-user"))
+        .expect("unlock with password");
+    let text = unlocked
+        .extract_page_text_with_options(PageIndex::new(0), false, OcrMode::Fast)
+        .unwrap();
+    assert!(text.full_text.contains("Encrypted Vault Document"));
+
+    // Saving an edit keeps both the document and its password.
+    let page = PageIndex::new(0);
+    unlocked.apply_command(&oxie_core::DocumentCommand::RotatePage { page, quarter_turns_cw: 1 }).unwrap();
+    unlocked.save_pdf(&SaveMode::SaveInPlace { path: enc_path.clone() }).expect("save unlocked");
+    let text = unlocked.extract_page_text_with_options(page, false, OcrMode::Fast).unwrap();
+    assert!(text.full_text.contains("Encrypted Vault Document"));
+    drop(unlocked);
+    assert!(matches!(engine.open_file(&enc_path, None), Err(EngineError::PasswordRequired)));
+    let again = engine.open_file(&enc_path, Some("oxie-secret-user")).expect("open after saving");
+    let text = again.extract_page_text_with_options(page, false, OcrMode::Fast).unwrap();
+    assert!(text.full_text.contains("Encrypted Vault Document"));
+
+    let _ = fs::remove_file(&src_path);
+    let _ = fs::remove_file(&enc_path);
+}
+
+#[test]
+fn diff_documents_and_table_export_integration() {
+    use oxie_core::{
+        OcrMode, TableFormat, diff_documents, extract_tables_from_layout, format_table,
+    };
+
+    let s1 = concat!(
+        "0.5 w 0 0 0 RG 50 620 m 350 620 l S 50 595 m 350 595 l S 50 570 m 350 570 l S\n",
+        "50 570 m 50 620 l S 200 570 m 200 620 l S 350 570 m 350 620 l S\n",
+        "BT /F1 10 Tf 58 604 Td (Metric) Tj ET\n",
+        "BT /F1 10 Tf 208 604 Td (Value) Tj ET\n",
+        "BT /F1 10 Tf 58 579 Td (Revenue) Tj ET\n",
+        "BT /F1 10 Tf 208 579 Td (100M) Tj ET\n",
+    );
+    let s2 = concat!(
+        "0.5 w 0 0 0 RG 50 620 m 350 620 l S 50 595 m 350 595 l S 50 570 m 350 570 l S\n",
+        "50 570 m 50 620 l S 200 570 m 200 620 l S 350 570 m 350 620 l S\n",
+        "BT /F1 10 Tf 58 604 Td (Metric) Tj ET\n",
+        "BT /F1 10 Tf 208 604 Td (Value) Tj ET\n",
+        "BT /F1 10 Tf 58 579 Td (Revenue) Tj ET\n",
+        "BT /F1 10 Tf 208 579 Td (145M) Tj ET\n",
+    );
+    let make_pdf = |s: &str| {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>".to_string(),
+            format!("<< /Length {} >>\nstream\n{s}endstream", s.len()),
+        ];
+        write_temp_pdf(&build_pdf_from_objects(&objects))
+    };
+    let p1 = make_pdf(s1);
+    let p2 = make_pdf(s2);
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let d1 = engine.open_file(&p1, None).unwrap();
+    let d2 = engine.open_file(&p2, None).unwrap();
+    let t1 = d1.extract_page_text_with_options(PageIndex::new(0), false, OcrMode::Fast).unwrap();
+    let t2 = d2.extract_page_text_with_options(PageIndex::new(0), false, OcrMode::Fast).unwrap();
+
+    let diff = diff_documents(std::slice::from_ref(&t1), &[t2]);
+    assert_eq!(diff.changed_page_indices, vec![0]);
+    assert_eq!(diff.total_deletions, 1);
+    assert_eq!(diff.total_insertions, 1);
+
+    let layout = d1.extract_page_form_layout(PageIndex::new(0), Some(&t1)).unwrap();
+    let tables = extract_tables_from_layout(&layout, Some(&t1));
+    assert_eq!(tables.len(), 1);
+    let csv = format_table(&tables[0], TableFormat::Csv);
+    assert!(csv.contains("Metric,Value"), "csv={csv:?}");
+    assert!(csv.contains("Revenue,100M"), "csv={csv:?}");
+    let md = format_table(&tables[0], TableFormat::Markdown);
+    assert!(md.contains("| Metric | Value |"), "md={md:?}");
+
+    let _ = fs::remove_file(&p1);
+    let _ = fs::remove_file(&p2);
+}
+
+/// One-page file with Helvetica as F1; `extra` is added to the page dictionary.
+fn text_page_pdf(stream: &str, extra: &str) -> PathBuf {
+    write_temp_pdf(&build_pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R {extra} >>"),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+    ]))
+}
+
+fn redact_words(path: &std::path::Path, words: &[&str]) -> (oxie_core::PageText, oxie_core::PageText) {
+    use oxie_core::{DocumentCommand, RedactionRegion, SaveMode, find_text_redaction_rects};
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let page = PageIndex::new(0);
+    let mut session = engine.open_file(path, None).expect("open");
+    let before = session.extract_page_text(page).expect("text");
+    let regions: Vec<_> = words
+        .iter()
+        .flat_map(|w| find_text_redaction_rects(&before, w, true))
+        .map(|rect| RedactionRegion { page, rect })
+        .collect();
+    assert!(regions.len() >= words.len(), "every word is found");
+    session.apply_command(&DocumentCommand::RedactRegions { regions }).expect("redact");
+    session.save_pdf(&SaveMode::SaveInPlace { path: path.to_path_buf() }).expect("save");
+    drop(session);
+    let after = engine.open_file(path, None).expect("reopen").extract_page_text(page).expect("text");
+    (before, after)
+}
+
+#[test]
+fn redaction_cuts_only_the_matched_letters_and_moves_nothing() {
+    // Shared lines, kerning, scaled coordinates, spacing, line operators and an unclosed q.
+    let stream = concat!(
+        "q 0.5 0 0 0.5 0 0 cm BT /F1 36 Tf 2 Tc 5 Tw 120 1400 Td (Before SECRET after) Tj\n",
+        "40 TL (Next line SECRET end) ' 1 1 (Third SECRET tail) \" ET Q\n",
+        "BT /F1 12 Tf 90 Tz 60 500 Td [(Kern) -200 (ed SEC) 30 (RET wo) -50 (rds)] TJ ET\n",
+        "/Span << /ActualText (SECRET) >> BDC BT /F1 12 Tf 60 450 Td (Tagged SECRET) Tj ET EMC\n",
+        "q 1 0 0 1 10 0 cm BT /F1 12 Tf 60 400 Td (Last SECRET one) Tj ET\n",
+    );
+    let path = text_page_pdf(stream, "");
+    let (before, after) = redact_words(&path, &["SECRET"]);
+    let gone = |c: &&oxie_core::TextChar| !c.ch.is_whitespace() && !c.ch.is_control();
+    let squash = |t: &oxie_core::PageText| t.chars.iter().filter(gone).map(|c| c.ch).collect::<String>();
+    assert_eq!(squash(&after), squash(&before).replace("SECRET", ""));
+    for c in after.chars.iter().filter(gone) {
+        assert!(
+            before.chars.iter().any(|b| b.ch == c.ch
+                && (b.rect.x - c.rect.x).abs() < 0.1
+                && (b.rect.y - c.rect.y).abs() < 0.1),
+            "{:?} moved",
+            c.ch
+        );
+    }
+
+    let doc = lopdf::Document::load(&path).expect("parse");
+    for object in doc.objects.values() {
+        if let Ok(stream) = object.as_stream() {
+            let data = stream.decompressed_content().unwrap_or_else(|_| stream.content.clone());
+            assert!(!data.windows(6).any(|w| w == b"SECRET"), "a copy of the word is still in the file");
+        }
+    }
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn a_page_that_cannot_be_cut_is_flattened_the_right_way_round() {
+    // The font has an encoding this code does not read, on a page turned sideways.
+    let stream = "BT /F1 40 Tf 100 600 Td (SECRET) Tj ET\n0 0 1 rg 400 100 100 100 re f\nBI /W 1 /H 1 /BPC 8 /CS /G ID a EI\n";
+    let stream = stream.replace("BI /W", "q 300 0 0 60 90 590 cm BI /W").replace(" EI\n", " EI Q\n");
+    let path = text_page_pdf(&stream, "/Rotate 90");
+    let (_, after) = redact_words(&path, &["SECRET"]);
+    assert!(after.chars.is_empty(), "nothing readable is left");
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let session = engine.open_file(&path, None).expect("reopen");
+    let size = session.page_sizes()[0];
+    assert!(size.width_pt > size.height_pt, "still turned");
+    let mut px = Vec::new();
+    let shot = session.render_overview(PageIndex::new(0), 396, PageRotation::Deg0, &mut px).expect("render");
+    // A quarter turn clockwise sends (x, y) from the bottom left to (y, x) from the top left.
+    let at = |x: usize, y: usize| {
+        let i = (x / 2 * shot.width as usize + y / 2) * 4;
+        [px[i], px[i + 1], px[i + 2]]
+    };
+    assert!(at(180, 612).iter().all(|&v| v < 20), "the word is black: {:?}", at(180, 612));
+    let blue = at(450, 150);
+    assert!(blue[0] > 200 && blue[2] < 40, "the square stayed put: {blue:?}");
+    let doc = lopdf::Document::load(&path).expect("parse");
+    let pictures = doc.objects.values().filter(|o| {
+        o.as_stream().is_ok_and(|s| s.dict.get(b"Subtype").and_then(|n| n.as_name()).is_ok_and(|n| n == b"Image"))
+    });
+    assert!(pictures.count() <= 2, "only the flattened page (and its transparency) remains");
+    let _ = fs::remove_file(&path);
+}
+
+/// Replace `word` and return what the page said before and after, letters with their places.
+fn replace_word(path: &std::path::Path, page: PageIndex, word: &str, new_text: &str) -> (oxie_core::PageText, oxie_core::PageText, PageRect) {
+    use oxie_core::{DocumentCommand, find_text_redaction_rects};
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(path, None).expect("open");
+    let before = session.extract_page_text(page).expect("text");
+    let rect = find_text_redaction_rects(&before, word, true)[0];
+    session
+        .apply_command(&DocumentCommand::EditCellText {
+            page,
+            rect,
+            new_text: new_text.to_string(),
+            font_size_pt: 9.0,
+            color: [0, 0, 0, 255],
+            clear_existing: true,
+            clear_rect: None,
+        })
+        .expect("replace");
+    let after = session.extract_page_text(page).expect("text");
+    (before, after, rect)
+}
+
+/// How many letters away from `rect` are no longer where they were.
+fn moved_letters(before: &oxie_core::PageText, after: &oxie_core::PageText, rect: PageRect) -> usize {
+    let near = |a: f32, b: f32| (a - b).abs() < 0.3;
+    let edited = PageRect::new(rect.x - 3.0, rect.y - 3.0, rect.width + 6.0, rect.height + 6.0);
+    before
+        .chars
+        .iter()
+        .filter(|c| !c.is_generated && !c.ch.is_whitespace() && !c.ch.is_control())
+        .filter(|c| !edited.contains(oxie_core::PagePoint::new(c.rect.x + c.rect.width / 2.0, c.rect.y + c.rect.height / 2.0)))
+        .filter(|c| !after.chars.iter().any(|a| a.ch == c.ch && near(a.rect.x, c.rect.x) && near(a.rect.y, c.rect.y)))
+        .count()
+}
+
+#[test]
+fn replacing_a_word_leaves_the_rest_of_the_line_and_page_in_place() {
+    let stream = concat!(
+        "BT /F1 12 Tf 90 Tz 0.4 Tc 60 700 Td [(Kern) -200 (ed line with OLD) 30 (WORD in) -50 ( it)] TJ\n",
+        "14 TL T* (The line below) Tj T* (and one more) Tj ET\n",
+        "q 0.5 0 0 0.5 20 0 cm BT /F1 30 Tf 80 1000 Td (Scaled text) Tj ET Q\n",
+    );
+    let path = text_page_pdf(stream, "");
+    let (before, after, rect) = replace_word(&path, PageIndex::new(0), "OLDWORD", "FRESH");
+    assert_eq!(moved_letters(&before, &after, rect), 0);
+    let squash = |t: &oxie_core::PageText| t.full_text.replace(char::is_whitespace, "");
+    assert!(squash(&after).contains("FRESH"), "{}", after.full_text);
+    assert!(!squash(&after).contains("OLDWORD"));
+    assert_eq!(squash(&before).len() - "OLDWORD".len(), squash(&after).len() - "FRESH".len());
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn text_that_cannot_be_cut_is_covered_and_nothing_moves() {
+    // The word is inside a nested drawing, out of reach of both ways of deleting it.
+    let form = "BT /F1 14 Tf 10 10 Td (NESTED) Tj ET\n";
+    let page = "BT /F1 12 Tf 60 700 Td (Outside) Tj ET q 1 0 0 1 100 500 cm /Fx Do Q\n";
+    let path = write_temp_pdf(&build_pdf_from_objects(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /XObject << /Fx 6 0 R >> >> /Contents 5 0 R >>".to_string(),
+        format!("<< /Length {} >>\nstream\n{page}endstream", page.len()),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 200 50] /Resources << /Font << /F1 3 0 R >> >> /Length {} >>\nstream\n{form}endstream", form.len()),
+    ]));
+    let (before, after, rect) = replace_word(&path, PageIndex::new(0), "NESTED", "NEW");
+    assert_eq!(moved_letters(&before, &after, rect), 0);
+    assert!(after.full_text.contains("NEW"), "{}", after.full_text);
+    let _ = fs::remove_file(&path);
+}

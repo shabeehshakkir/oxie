@@ -6,6 +6,7 @@ use oxie_core::{
     PagePoint, PageRect, StudyAnnotation,
 };
 
+use crate::library_text;
 use crate::state::DocumentTabState;
 
 /// Identifies one note.
@@ -41,6 +42,18 @@ impl NoteItem {
         }
     }
 
+    /// The form in which the library lists it.
+    pub fn for_library(&self) -> library_text::Note {
+        library_text::Note {
+            page: self.page.0,
+            at: self.rects.first().map_or((0.0, 0.0), |r| (r.x, r.y)),
+            kind: self.kind.label().to_string(),
+            color: self.color,
+            quote: self.quote.split_whitespace().collect::<Vec<_>>().join(" "),
+            note: self.note.clone(),
+        }
+    }
+
     fn from_stored(a: &StudyAnnotation) -> Self {
         Self {
             source: NoteRef::Stored(a.id),
@@ -66,24 +79,29 @@ fn same_place(stored: &StudyAnnotation, m: &PageMarkup) -> bool {
     matches!((stored.rects.first(), m.rects.first()), (Some(a), Some(b)) if a.is_close_to(*b, 2.0))
 }
 
+/// Notes on one page, from top to bottom.
+pub fn merge_notes(page: PageIndex, markups: &[PageMarkup], stored: &[&StudyAnnotation]) -> Vec<NoteItem> {
+    let mut items: Vec<NoteItem> = markups.iter().map(|m| NoteItem::from_markup(page, m)).collect();
+    items.extend(
+        stored
+            .iter()
+            .filter(|a| !markups.iter().any(|m| same_place(a, m)))
+            .map(|a| NoteItem::from_stored(a)),
+    );
+    let place = |i: &NoteItem| i.rects.first().map_or((0.0, 0.0), |r| (r.y, r.x));
+    items.sort_by(|a, b| {
+        let (a, b) = (place(a), place(b));
+        a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
+    });
+    items
+}
+
 impl DocumentTabState {
     /// Notes on one page, from top to bottom.
     pub fn page_notes(&self, page: PageIndex) -> Vec<NoteItem> {
         let markups = self.markups.get(&page).map_or(&[][..], Vec::as_slice);
-        let mut items: Vec<NoteItem> =
-            markups.iter().map(|m| NoteItem::from_markup(page, m)).collect();
-        items.extend(
-            self.annotations
-                .for_page(page)
-                .filter(|a| !markups.iter().any(|m| same_place(a, m)))
-                .map(NoteItem::from_stored),
-        );
-        let place = |i: &NoteItem| i.rects.first().map_or((0.0, 0.0), |r| (r.y, r.x));
-        items.sort_by(|a, b| {
-            let (a, b) = (place(a), place(b));
-            a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
-        });
-        items
+        let stored: Vec<_> = self.annotations.for_page(page).collect();
+        merge_notes(page, markups, &stored)
     }
 
     pub fn all_notes(&self) -> Vec<NoteItem> {

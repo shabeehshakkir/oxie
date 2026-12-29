@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::fs::File;
 use std::path::Path;
@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 use oxie_core::{
-    DocumentCommand, DocumentMetadata, EngineError, InvalidationScope, MutationSummary,
-    OutlineItem, PageFormLayout, PageIndex, PageLink, PageMarkup, PageRotation, PageSize, PageText,
-    PdfDocumentSession, PixelSize, RenderOutcome, SaveMode, SaveOutcome, TileRenderRequest,
+    DocumentCommand, DocumentMetadata, EngineError, InvalidationScope, MutationSummary, OcrMode,
+    OutlineItem, PageFormLayout, PageIndex, PageLink, PageMarkup, PageRect, PageRotation, PageSize,
+    PageText, PdfDocumentSession, PixelSize, RedactionRegion, RenderOutcome, SaveMode, SaveOutcome, TileRenderRequest,
 };
 
 use crate::bindings::{
@@ -17,12 +17,15 @@ use crate::bindings::{
     FPDF_ERR_SECURITY, FPDF_FORMFILLINFO, FPDF_FORMHANDLE, FS_SIZEF, PDFACTION_GOTO, PdfiumLib,
     decode_utf16le_nul,
 };
+use crate::edit::Clearing;
+use crate::redact_content::{Purpose, cut_text};
 use crate::render::OpenPages;
-use crate::{edit, form, markup, render, text};
+use crate::{edit, form, markup, ocr, render, security, text};
 
 const MAX_UNDO_STEPS: usize = 20;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_SINGLE_SNAPSHOT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_OCR_CACHE_PAGES: usize = 64;
 
 enum PdfBacking {
     Mmap(Mmap),
@@ -66,6 +69,8 @@ pub struct PdfiumDocumentSession {
     history_bytes: usize,
     /// Pages kept parsed between tiles.
     open_pages: RefCell<OpenPages>,
+    /// Bounded cache of live Vision OCR text results for scanned pages.
+    ocr_cache: RefCell<HashMap<PageIndex, (OcrMode, PageText)>>,
 }
 
 // SAFETY: `PdfiumDocumentSession` is only accessed through methods that
@@ -141,6 +146,7 @@ impl PdfiumDocumentSession {
             redo_stack: VecDeque::new(),
             history_bytes: 0,
             open_pages: RefCell::default(),
+            ocr_cache: RefCell::default(),
         })
     }
 
@@ -164,6 +170,7 @@ impl PdfiumDocumentSession {
         self.metadata = metadata;
         self.page_sizes = page_sizes;
         self.outline = outline;
+        self.ocr_cache.get_mut().clear();
         Ok(())
     }
 
@@ -182,6 +189,254 @@ impl PdfiumDocumentSession {
                 break;
             }
         }
+    }
+
+    /// Cut the text in `regions` out of the file and black the regions out.
+    fn redact(&mut self, regions: &[RedactionRegion]) -> Result<(String, InvalidationScope), EngineError> {
+        let by_page = security::regions_by_page(&self.page_sizes, regions);
+        let count: usize = by_page.values().map(Vec::len).sum();
+        let (original, areas) = {
+            let _guard = self.lib.api_lock.lock();
+            let areas = security::pdf_areas(&self.lib, self.doc, &self.page_sizes, &by_page)?;
+            (edit::save_doc_to_bytes(&self.lib, self.doc)?, areas)
+        };
+
+        // Pages whose text cannot be cut exactly become pictures instead.
+        let mut flatten = BTreeSet::new();
+        let cut = loop {
+            let result = {
+                let _guard = self.lib.api_lock.lock();
+                let widths = |name: &str| security::standard_font_widths(&self.lib, name);
+                cut_text(&original, &areas, &flatten, self.page_sizes.len(), &widths, Purpose::Redact)
+            };
+            let Some((bytes, refused)) = result else {
+                flatten = by_page.keys().copied().collect();
+                break None;
+            };
+            flatten.extend(refused);
+            let wrong = self.badly_cut_pages(&bytes, &by_page, &flatten)?;
+            if wrong.is_empty() {
+                break Some(bytes);
+            }
+            flatten.extend(wrong);
+        };
+
+        if let Some(bytes) = cut {
+            self.reload_from_backing(PdfBacking::Owned(bytes), Path::new("redacted.pdf"))?;
+        }
+        if !flatten.is_empty() {
+            let result = {
+                let _guard = self.lib.api_lock.lock();
+                self.open_pages.get_mut().close_all(&self.lib, self.form_handle);
+                security::flatten_pages(&self.lib, self.doc, &self.page_sizes, &by_page, &flatten)
+            };
+            if let Err(e) = result {
+                self.reload_from_backing(PdfBacking::Owned(original), Path::new("redacted.pdf"))?;
+                return Err(e);
+            }
+        }
+        let scope = match by_page.keys().next() {
+            Some(&page) if by_page.len() == 1 => InvalidationScope::SinglePage(page),
+            _ => InvalidationScope::AllPages,
+        };
+        let plural = if count == 1 { "" } else { "s" };
+        Ok((format!("Redact {count} Area{plural}"), scope))
+    }
+
+    /// Run a command that takes something off a page, without letting the rest of it move.
+    fn edit_page(
+        &mut self,
+        cmd: &DocumentCommand,
+        page: PageIndex,
+        area: PageRect,
+        replaces_text: bool,
+        snapshot: Option<&[u8]>,
+    ) -> Result<(String, InvalidationScope), EngineError> {
+        let size = *self.page_sizes.get(page.as_usize()).ok_or(EngineError::PageOutOfRange(page.0))?;
+        let before = text::extract_page_text(&self.lib, self.doc, page, size)?;
+        let original = {
+            let _guard = self.lib.api_lock.lock();
+            self.open_pages.get_mut().close_all(&self.lib, self.form_handle);
+            match snapshot {
+                Some(bytes) => bytes.to_vec(),
+                None => edit::save_doc_to_bytes(&self.lib, self.doc)?,
+            }
+        };
+        if replaces_text {
+            let (style, in_annotation) = {
+                let _guard = self.lib.api_lock.lock();
+                edit::text_to_replace(&self.lib, self.doc, &self.page_sizes, page, area)?
+            };
+            if !in_annotation && let Some(bytes) = self.without_text(&original, page, area)? {
+                self.reload_from_backing(PdfBacking::Owned(bytes), Path::new("edited.pdf"))?;
+                let result = self.run_command(cmd, Clearing::Done(style));
+                if result.is_err() {
+                    self.reload_from_backing(PdfBacking::Owned(original), Path::new("edited.pdf"))?;
+                }
+                return result;
+            }
+        }
+        let result = self.run_command(cmd, Clearing::Delete)?;
+        let after = text::extract_page_text(&self.lib, self.doc, page, size)?;
+        if security::rest_unmoved(&before, &after, &[area]) {
+            return Ok(result);
+        }
+        self.reload_from_backing(PdfBacking::Owned(original), Path::new("edited.pdf"))?;
+        self.run_command(cmd, Clearing::Cover)
+    }
+
+    fn run_command(
+        &mut self,
+        cmd: &DocumentCommand,
+        clearing: Clearing,
+    ) -> Result<(String, InvalidationScope), EngineError> {
+        let _guard = self.lib.api_lock.lock();
+        self.open_pages.get_mut().close_all(&self.lib, self.form_handle);
+        edit::apply_command_to_doc(&self.lib, self.doc, self.form_handle, &mut self.page_sizes, cmd, clearing)
+    }
+
+    /// `original` with only the letters in `area` gone, if that can be done exactly.
+    fn without_text(
+        &self,
+        original: &[u8],
+        page: PageIndex,
+        area: PageRect,
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let by_page = BTreeMap::from([(page, vec![area])]);
+        let none = BTreeSet::new();
+        let cut = {
+            let _guard = self.lib.api_lock.lock();
+            let areas = security::pdf_areas(&self.lib, self.doc, &self.page_sizes, &by_page)?;
+            let widths = |name: &str| security::standard_font_widths(&self.lib, name);
+            cut_text(original, &areas, &none, self.page_sizes.len(), &widths, Purpose::Replace)
+        };
+        let Some((bytes, _)) = cut.filter(|(_, refused)| refused.is_empty()) else { return Ok(None) };
+        Ok(self.badly_cut_pages(&bytes, &by_page, &none)?.is_empty().then_some(bytes))
+    }
+
+    /// Pages of `bytes`, other than `skip`, where a redaction left text behind or moved any.
+    fn badly_cut_pages(
+        &self,
+        bytes: &[u8],
+        by_page: &BTreeMap<PageIndex, Vec<PageRect>>,
+        skip: &BTreeSet<PageIndex>,
+    ) -> Result<Vec<PageIndex>, EngineError> {
+        let (doc, _, sizes, _) = {
+            let _guard = self.lib.api_lock.lock();
+            load_doc_from_slice_locked(&self.lib, bytes, None, Path::new("redacted.pdf"))?
+        };
+        let mut wrong = Vec::new();
+        for (&page, rects) in by_page.iter().filter(|(p, _)| !skip.contains(p)) {
+            let size = self.page_sizes[page.as_usize()];
+            let before = text::extract_page_text(&self.lib, self.doc, page, size);
+            let after = text::extract_page_text(&self.lib, doc, page, size);
+            let same = matches!((before, after), (Ok(b), Ok(a)) if security::only_removed(&b, &a, rects));
+            if !same || sizes.get(page.as_usize()) != Some(&size) {
+                wrong.push(page);
+            }
+        }
+        let _guard = self.lib.api_lock.lock();
+        unsafe { (self.lib.fns.FPDF_CloseDocument)(doc) };
+        Ok(wrong)
+    }
+
+    fn apply_ocr_layer(
+        &mut self,
+        pages: &[PageIndex],
+        mode: OcrMode,
+        only_scanned: bool,
+    ) -> Result<MutationSummary, EngineError> {
+        let mut seen = HashSet::new();
+        let mut targets = Vec::new();
+        for &p in pages {
+            if p.as_usize() < self.page_sizes.len() && seen.insert(p) {
+                targets.push(p);
+            }
+        }
+        if targets.is_empty() {
+            return Err(EngineError::Edit("No valid pages selected for OCR.".to_string()));
+        }
+
+        let mut recognized: Vec<(PageIndex, ocr::OcrPageResult)> = Vec::new();
+        for page in targets {
+            let size = self.page_sizes[page.as_usize()];
+            let embedded_non_ws = if only_scanned {
+                text::extract_page_text(&self.lib, self.doc, page, size)?
+                    .chars
+                    .iter()
+                    .filter(|c| !c.ch.is_whitespace())
+                    .count()
+            } else {
+                0
+            };
+            let Some((bgra, w, h)) = ocr::render_for_ocr(
+                &self.lib,
+                self.doc,
+                page,
+                size,
+                mode,
+                only_scanned,
+                embedded_non_ws,
+            )?
+            else {
+                continue;
+            };
+            let res = ocr::recognize_bgra(&bgra, w, h, size, mode)?;
+            if !res.words.is_empty() {
+                recognized.push((page, res));
+            }
+        }
+
+        if recognized.is_empty() {
+            return Err(EngineError::Edit(
+                "No scanned pages needed OCR (text is already searchable or none was detected)."
+                    .to_string(),
+            ));
+        }
+
+        let pre_snapshot = if self.backing.as_slice().len() <= MAX_SINGLE_SNAPSHOT_BYTES {
+            let _guard = self.lib.api_lock.lock();
+            edit::save_doc_to_bytes(&self.lib, self.doc).ok()
+        } else {
+            None
+        };
+
+        let total_words = {
+            let _guard = self.lib.api_lock.lock();
+            self.open_pages.get_mut().close_all(&self.lib, self.form_handle);
+            edit::embed_ocr_text_layers(&self.lib, self.doc, &self.page_sizes, &recognized)?
+        };
+        if total_words == 0 {
+            return Err(EngineError::Edit("Could not embed OCR text objects.".to_string()));
+        }
+
+        for (p, _) in &recognized {
+            self.ocr_cache.get_mut().remove(p);
+        }
+        let invalidated = if recognized.len() == 1 {
+            InvalidationScope::SinglePage(recognized[0].0)
+        } else {
+            InvalidationScope::AllPages
+        };
+        let label = format!(
+            "Recognized text on {} page(s) ({total_words} words)",
+            recognized.len()
+        );
+        if let Some(bytes) = pre_snapshot {
+            for old in self.redo_stack.drain(..) {
+                self.history_bytes = self.history_bytes.saturating_sub(old.bytes.len());
+            }
+            self.history_bytes += bytes.len();
+            self.undo_stack.push_back(HistorySnapshot {
+                label: label.clone(),
+                rev: self.current_rev,
+                bytes,
+            });
+            self.trim_history();
+        }
+        self.next_rev += 1;
+        self.current_rev = self.next_rev;
+        Ok(self.make_summary(label, invalidated))
     }
 
     fn make_summary(&self, label: String, invalidated: InvalidationScope) -> MutationSummary {
@@ -316,12 +571,68 @@ impl PdfDocumentSession for PdfiumDocumentSession {
     }
 
     fn extract_page_text(&self, page: PageIndex) -> Result<PageText, EngineError> {
+        self.extract_page_text_with_options(page, true, OcrMode::Accurate)
+    }
+
+    fn extract_page_text_with_options(
+        &self,
+        page: PageIndex,
+        allow_ocr: bool,
+        ocr_mode: OcrMode,
+    ) -> Result<PageText, EngineError> {
         let size = self
             .page_sizes
             .get(page.as_usize())
             .copied()
             .ok_or(EngineError::PageOutOfRange(page.0))?;
-        text::extract_page_text(&self.lib, self.doc, page, size)
+        let embedded = text::extract_page_text(&self.lib, self.doc, page, size)?;
+        if !allow_ocr {
+            return Ok(embedded);
+        }
+        let embedded_non_ws = embedded
+            .chars
+            .iter()
+            .filter(|c| !c.ch.is_whitespace())
+            .count();
+        if embedded_non_ws >= ocr::DIGITAL_TEXT_THRESHOLD {
+            return Ok(embedded);
+        }
+        if let Some((cached_mode, cached_text)) = self.ocr_cache.borrow().get(&page)
+            && *cached_mode >= ocr_mode
+        {
+            return Ok(cached_text.clone());
+        }
+        let Some((bgra, w, h)) = ocr::render_for_ocr(
+            &self.lib,
+            self.doc,
+            page,
+            size,
+            ocr_mode,
+            true,
+            embedded_non_ws,
+        )?
+        else {
+            return Ok(embedded);
+        };
+        let recognized = ocr::recognize_bgra(&bgra, w, h, size, ocr_mode)?;
+        let ocr_non_ws = recognized
+            .page_text
+            .chars
+            .iter()
+            .filter(|c| !c.ch.is_whitespace())
+            .count();
+        if ocr_non_ws > embedded_non_ws {
+            let mut cache = self.ocr_cache.borrow_mut();
+            if cache.len() >= MAX_OCR_CACHE_PAGES
+                && let Some(&evict_key) = cache.keys().next()
+            {
+                cache.remove(&evict_key);
+            }
+            cache.insert(page, (ocr_mode, recognized.page_text.clone()));
+            Ok(recognized.page_text)
+        } else {
+            Ok(embedded)
+        }
     }
 
     fn extract_page_links(&self, page: PageIndex) -> Result<Vec<PageLink>, EngineError> {
@@ -358,9 +669,19 @@ impl PdfDocumentSession for PdfiumDocumentSession {
     fn release_caches(&self) {
         let _guard = self.lib.api_lock.lock();
         self.open_pages.borrow_mut().close_all(&self.lib, self.form_handle);
+        self.ocr_cache.borrow_mut().clear();
     }
 
     fn apply_command(&mut self, cmd: &DocumentCommand) -> Result<MutationSummary, EngineError> {
+        if let DocumentCommand::ApplyOcrLayer {
+            pages,
+            mode,
+            only_scanned,
+        } = cmd
+        {
+            return self.apply_ocr_layer(pages, *mode, *only_scanned);
+        }
+
         let undone_with_previous = matches!(
             cmd,
             DocumentCommand::PlaceSignature { lifted: true, .. } | DocumentCommand::PutShape { lifted: true, .. }
@@ -372,18 +693,22 @@ impl PdfDocumentSession for PdfiumDocumentSession {
             None
         };
 
-        let (label, invalidated) = {
-            let _guard = self.lib.api_lock.lock();
-            self.open_pages.get_mut().close_all(&self.lib, self.form_handle);
-            edit::apply_command_to_doc(
-                &self.lib,
-                self.doc,
-                self.form_handle,
-                &mut self.page_sizes,
-                cmd,
-            )?
+        let (label, invalidated) = if let DocumentCommand::RedactRegions { regions } = cmd {
+            self.redact(regions)?
+        } else if let Some((page, area, replaces_text)) = cleared_area(cmd) {
+            self.edit_page(cmd, page, area, replaces_text, pre_snapshot.as_deref())?
+        } else {
+            self.run_command(cmd, Clearing::Delete)?
         };
         self.metadata.page_count = self.page_sizes.len() as u32;
+        match invalidated {
+            InvalidationScope::SinglePage(p) => {
+                self.ocr_cache.get_mut().remove(&p);
+            }
+            InvalidationScope::AllPages => {
+                self.ocr_cache.get_mut().clear();
+            }
+        }
 
         if let Some(bytes) = pre_snapshot {
             for old in self.redo_stack.drain(..) {
@@ -476,6 +801,7 @@ impl PdfDocumentSession for PdfiumDocumentSession {
                 Ok(SaveOutcome {
                     path: path.clone(),
                     cleared_dirty: true,
+                    reveal_in_finder: false,
                     message: format!("Saved {name}"),
                 })
             }
@@ -492,6 +818,7 @@ impl PdfDocumentSession for PdfiumDocumentSession {
                 Ok(SaveOutcome {
                     path: path.clone(),
                     cleared_dirty: false,
+                    reveal_in_finder: false,
                     message: format!("Saved copy to {name}"),
                 })
             }
@@ -507,7 +834,126 @@ impl PdfDocumentSession for PdfiumDocumentSession {
                 Ok(SaveOutcome {
                     path: dest_path.clone(),
                     cleared_dirty: false,
+                    reveal_in_finder: true,
                     message: format!("Extracted {} page(s) to {name}", pages.len()),
+                })
+            }
+            SaveMode::SplitIntoFiles {
+                groups,
+                dest_dir,
+                base_name,
+            } => {
+                let written = {
+                    let _guard = self.lib.api_lock.lock();
+                    edit::split_doc_into_files(&self.lib, self.doc, groups, dest_dir, base_name)?
+                };
+                Ok(SaveOutcome {
+                    path: dest_dir.clone(),
+                    cleared_dirty: false,
+                    reveal_in_finder: true,
+                    message: format!("Split into {} PDF file(s)", written.len()),
+                })
+            }
+            SaveMode::ExportDocx { dest_path, title } => {
+                let count = self.page_sizes.len() as u32;
+                let mut docx_pages = Vec::with_capacity(count as usize);
+                for p in 0..count {
+                    let page_idx = PageIndex::new(p);
+                    let page_size = self.page_sizes[p as usize];
+                    let page_text =
+                        self.extract_page_text_with_options(page_idx, true, OcrMode::Accurate)?;
+                    let form_layout = form::extract_page_form_layout(
+                        &self.lib,
+                        self.doc,
+                        self.form_handle,
+                        page_idx,
+                        page_size,
+                        Some(&page_text),
+                    )
+                    .ok();
+                    docx_pages.push(oxie_core::DocxPageInput {
+                        page_size,
+                        text: page_text,
+                        form_layout,
+                    });
+                }
+                let docx_bytes = oxie_core::build_docx(
+                    title,
+                    self.metadata.author.as_deref(),
+                    &docx_pages,
+                );
+                edit::atomic_write_bytes(&docx_bytes, dest_path)?;
+                let name = dest_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Document.docx".to_string());
+                Ok(SaveOutcome {
+                    path: dest_path.clone(),
+                    cleared_dirty: false,
+                    reveal_in_finder: true,
+                    message: format!("Converted to Word: {name}"),
+                })
+            }
+            SaveMode::ExportPlainText { dest_path } => {
+                let count = self.page_sizes.len() as u32;
+                let mut texts = Vec::with_capacity(count as usize);
+                for p in 0..count {
+                    let page_idx = PageIndex::new(p);
+                    texts.push(
+                        self.extract_page_text_with_options(page_idx, true, OcrMode::Accurate)?,
+                    );
+                }
+                let content = oxie_core::build_plain_text(&texts);
+                edit::atomic_write_bytes(content.as_bytes(), dest_path)?;
+                let name = dest_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Document.txt".to_string());
+                Ok(SaveOutcome {
+                    path: dest_path.clone(),
+                    cleared_dirty: false,
+                    reveal_in_finder: true,
+                    message: format!("Exported text: {name}"),
+                })
+            }
+            SaveMode::ScrubMetadata { dest_path, options } => {
+                let raw_bytes = {
+                    let _guard = self.lib.api_lock.lock();
+                    edit::save_doc_to_bytes(&self.lib, self.doc)?
+                };
+                let (clean_bytes, report) = crate::security::scrub_pdf_bytes(&raw_bytes, options)?;
+                edit::atomic_write_bytes(&clean_bytes, dest_path)?;
+                let total_removed = report.removed_info_entries
+                    + report.removed_xmp_streams
+                    + report.removed_annotations
+                    + report.removed_js_entries;
+                let name = dest_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Document.pdf".to_string());
+                Ok(SaveOutcome {
+                    path: dest_path.clone(),
+                    cleared_dirty: false,
+                    reveal_in_finder: true,
+                    message: format!("Scrubbed {total_removed} item(s) to {name}"),
+                })
+            }
+            SaveMode::EncryptPdf { dest_path, options } => {
+                let raw_bytes = {
+                    let _guard = self.lib.api_lock.lock();
+                    edit::save_doc_to_bytes(&self.lib, self.doc)?
+                };
+                let enc_bytes = crate::security::encrypt_pdf_bytes(&raw_bytes, options)?;
+                edit::atomic_write_bytes(&enc_bytes, dest_path)?;
+                let name = dest_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Protected.pdf".to_string());
+                Ok(SaveOutcome {
+                    path: dest_path.clone(),
+                    cleared_dirty: false,
+                    reveal_in_finder: true,
+                    message: format!("Protected with AES-256: {name}"),
                 })
             }
         }
@@ -616,4 +1062,24 @@ fn read_bookmark_page(lib: &PdfiumLib, doc: FPDF_DOCUMENT, bm: FPDF_BOOKMARK) ->
         }
     }
     None
+}
+
+/// The part of a page a command clears, and whether it does so to put new text there.
+fn cleared_area(cmd: &DocumentCommand) -> Option<(PageIndex, PageRect, bool)> {
+    match cmd {
+        DocumentCommand::EditCellText { page, rect, clear_existing: true, clear_rect, .. } => {
+            Some((*page, clear_rect.unwrap_or(*rect), true))
+        }
+        DocumentCommand::EditCombText { page, cell_rects, clear_existing: true, .. } => {
+            let area = cell_rects.iter().copied().reduce(PageRect::union)?;
+            Some((*page, area, true))
+        }
+        DocumentCommand::StampCheckmark { page, rect, .. } | DocumentCommand::ClearCheckmark { page, rect } => {
+            Some((*page, *rect, false))
+        }
+        DocumentCommand::RemoveAnnotationAt { page, point } => {
+            Some((*page, PageRect::new(point.x, point.y, 0.0, 0.0), false))
+        }
+        _ => None,
+    }
 }

@@ -1,40 +1,93 @@
-//! Persistent store of recently opened PDF paths in Application Support.
+//! Recently opened PDFs, with a small picture of each first page, in Application Support.
 
 use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_RECENT: usize = 12;
 
-fn store_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("Oxie")
-            .join("recent.txt"),
-    )
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecentFile {
+    pub path: PathBuf,
+    /// Seconds since 1970. Lists from older versions have no date.
+    pub opened: Option<u64>,
 }
 
-pub fn load_recent() -> Vec<PathBuf> {
-    let Some(file) = store_path() else {
-        return Vec::new();
-    };
-    load_recent_from(&file)
+pub fn support_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Library").join("Application Support").join("Oxie"))
+}
+
+fn store_path() -> Option<PathBuf> {
+    Some(support_dir()?.join("recent.txt"))
+}
+
+pub fn load_recent() -> Vec<RecentFile> {
+    store_path().map(|file| load_recent_from(&file)).unwrap_or_default()
 }
 
 pub fn record_recent(path: &Path) {
-    let Some(file) = store_path() else {
-        return;
-    };
-    record_recent_in(&file, path);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).ok();
+    if let Some(file) = store_path() {
+        record_recent_in(&file, path, now);
+        tidy_covers();
+    }
+}
+
+pub fn forget_recent(path: &Path) {
+    if let Some(file) = store_path() {
+        let mut list = load_recent_from(&file);
+        list.retain(|r| r.path != path);
+        write_recent(&file, &list);
+        tidy_covers();
+    }
 }
 
 pub fn clear_recent() {
-    let Some(file) = store_path() else {
-        return;
-    };
-    let _ = fs::remove_file(file);
+    if let Some(file) = store_path() {
+        let _ = fs::remove_file(file);
+        tidy_covers();
+    }
+}
+
+fn covers_dir() -> Option<PathBuf> {
+    Some(support_dir()?.join("covers"))
+}
+
+/// Where the picture of a file's first page is kept.
+pub fn cover_path(path: &Path) -> Option<PathBuf> {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(covers_dir()?.join(format!("{:016x}.png", path_hash(&path))))
+}
+
+/// FNV-1a, because file names made from it have to stay the same between versions of the app.
+pub fn path_hash(path: &Path) -> u64 {
+    path.to_string_lossy().bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Keep `png` as the picture for `path`. It shows what is in the document, so only this user
+/// may read it.
+pub fn save_cover(path: &Path, png: &[u8]) {
+    let (Some(dir), Some(file)) = (covers_dir(), cover_path(path)) else { return };
+    let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(dir);
+    if let Ok(mut out) = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(file) {
+        let _ = out.write_all(png);
+    }
+}
+
+/// Delete the pictures of files that are no longer listed.
+fn tidy_covers() {
+    let Some(entries) = covers_dir().and_then(|d| fs::read_dir(d).ok()) else { return };
+    let kept: Vec<_> = load_recent().iter().filter_map(|r| cover_path(&r.path)).collect();
+    for entry in entries.flatten() {
+        if !kept.contains(&entry.path()) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Format parent directory for UI display, replacing `$HOME` with `~`.
@@ -52,19 +105,20 @@ pub fn display_parent(path: &Path) -> String {
     raw.to_string()
 }
 
-pub fn load_recent_from(file: &Path) -> Vec<PathBuf> {
+/// One file per line: its path, then a tab and the time it was opened.
+pub fn load_recent_from(file: &Path) -> Vec<RecentFile> {
     let Ok(text) = fs::read_to_string(file) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut out: Vec<RecentFile> = Vec::new();
     for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let p = PathBuf::from(trimmed);
-        if p.exists() && !out.contains(&p) {
-            out.push(p);
+        let (path, opened) = match line.rsplit_once('\t') {
+            Some((path, time)) if time.parse::<u64>().is_ok() => (path, time.parse().ok()),
+            _ => (line, None),
+        };
+        let path = PathBuf::from(path.trim());
+        if path.exists() && !out.iter().any(|r| r.path == path) {
+            out.push(RecentFile { path, opened });
         }
         if out.len() >= MAX_RECENT {
             break;
@@ -73,22 +127,24 @@ pub fn load_recent_from(file: &Path) -> Vec<PathBuf> {
     out
 }
 
-pub fn record_recent_in(file: &Path, path: &Path) {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+pub fn record_recent_in(file: &Path, path: &Path, opened: Option<u64>) {
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let mut list = load_recent_from(file);
-    list.retain(|p| p != &canonical);
-    list.insert(0, canonical);
+    list.retain(|r| r.path != path);
+    list.insert(0, RecentFile { path, opened });
     list.truncate(MAX_RECENT);
+    write_recent(file, &list);
+}
 
+fn write_recent(file: &Path, list: &[RecentFile]) {
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    let body = list
-        .iter()
-        .map(|p| p.to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("\n");
-    let _ = fs::write(file, body);
+    let lines = list.iter().map(|r| match r.opened {
+        Some(time) => format!("{}\t{time}", r.path.display()),
+        None => r.path.display().to_string(),
+    });
+    let _ = fs::write(file, lines.collect::<Vec<_>>().join("\n"));
 }
 
 #[cfg(test)]
@@ -110,16 +166,17 @@ mod tests {
         }
 
         for f in &files {
-            record_recent_in(&store, f);
+            record_recent_in(&store, f, Some(7));
         }
         // Re-record an older file: it should move to index 0 without duplicating.
-        record_recent_in(&store, &files[5]);
+        record_recent_in(&store, &files[5], None);
         let list = load_recent_from(&store);
         assert_eq!(list.len(), MAX_RECENT);
-        assert_eq!(list[0], fs::canonicalize(&files[5]).unwrap());
+        assert_eq!(list[0].path, fs::canonicalize(&files[5]).unwrap());
+        assert_eq!((list[0].opened, list[1].opened), (None, Some(7)));
         assert_eq!(
             list.iter()
-                .filter(|p| **p == fs::canonicalize(&files[5]).unwrap())
+                .filter(|r| r.path == fs::canonicalize(&files[5]).unwrap())
                 .count(),
             1
         );
@@ -127,7 +184,7 @@ mod tests {
         // Removing a file filters it out on load.
         fs::remove_file(&files[5]).unwrap();
         let after = load_recent_from(&store);
-        assert!(!after.iter().any(|p| p.ends_with("doc_5.pdf")));
+        assert!(!after.iter().any(|r| r.path.ends_with("doc_5.pdf")));
 
         let _ = fs::remove_dir_all(&dir);
     }

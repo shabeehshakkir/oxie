@@ -155,10 +155,17 @@ fn build_match(
     }
 }
 
-fn normalize_query(q: &str, case_sensitive: bool) -> String {
+pub(crate) fn normalize_query(q: &str, case_sensitive: bool) -> String {
     let mut out = String::with_capacity(q.len());
     for raw in q.chars() {
         let ch = normalize_quote(raw);
+        if ch.is_whitespace() {
+            // The pages hold single spaces too.
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
         if let Some(exp) = expand_ligature(ch) {
             for c in exp.chars() {
                 if case_sensitive {

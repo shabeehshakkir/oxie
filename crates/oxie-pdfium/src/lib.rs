@@ -3,8 +3,11 @@ mod document;
 mod edit;
 mod form;
 mod markup;
+mod ocr;
 mod raster;
+mod redact_content;
 mod render;
+mod security;
 mod shape;
 mod signature;
 mod text;
@@ -16,6 +19,7 @@ use oxie_core::{EngineError, PdfDocumentSession, PdfEngine};
 
 pub use bindings::PdfiumLib;
 pub use document::PdfiumDocumentSession;
+pub use security::{encrypt_pdf_bytes, scrub_pdf_bytes};
 
 /// PDFium-backed implementation of [`PdfEngine`].
 /// Loads `libpdfium.dylib` dynamically and initializes it once per process.
@@ -42,6 +46,16 @@ impl PdfiumEngine {
 
     pub fn library(&self) -> &Arc<PdfiumLib> {
         &self.lib
+    }
+
+    /// Merge multiple PDF files in order into a single new PDF written atomically to `dest`.
+    pub fn merge_files(
+        &self,
+        sources: &[std::path::PathBuf],
+        dest: &Path,
+    ) -> Result<u32, EngineError> {
+        let _guard = self.lib.api_lock.lock();
+        edit::merge_pdf_files(&self.lib, sources, dest)
     }
 }
 

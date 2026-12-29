@@ -1,4 +1,6 @@
 use objc2::rc::Retained;
+use objc2::runtime::Sel;
+use crate::glass::sf_symbol_sized;
 use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSString};
@@ -51,6 +53,14 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
         "o",
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
+    add_item_mod(
+        mtm,
+        &file_menu,
+        "Library",
+        Some(sel!(showLibrary:)),
+        "l",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    );
     add_item(mtm, &file_menu, "New Tab", Some(sel!(newTab:)), "t");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file_menu, "Save", Some(sel!(saveDocument:)), "s");
@@ -63,14 +73,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item_mod(
-        mtm,
-        &file_menu,
-        "Export Notes as Markdown...",
-        Some(sel!(exportNotesMarkdown:)),
-        "e",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-    );
+    add_export_group(mtm, &file_menu);
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file_menu, "Close", Some(sel!(performClose:)), "w");
     file_item.setSubmenu(Some(&file_menu));
@@ -304,14 +307,14 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     add_item(
         mtm,
         &view_menu,
-        "Rotate Clockwise",
+        "Rotate View Right",
         Some(sel!(rotateClockwise:)),
         "r",
     );
     add_item_mod(
         mtm,
         &view_menu,
-        "Rotate Counter-Clockwise",
+        "Rotate View Left",
         Some(sel!(rotateCounterClockwise:)),
         "r",
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
@@ -366,69 +369,33 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     go_item.setSubmenu(Some(&go_menu));
     main_menu.addItem(&go_item);
 
-    // Document menu (permanent PDF edits & page organization)
-    let doc_item = NSMenuItem::new(mtm);
-    let doc_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Document"));
-    add_item(
-        mtm,
-        &doc_menu,
-        "Rotate Page Clockwise (Saveable)",
-        Some(sel!(docRotatePageCW:)),
-        "",
-    );
-    add_item(
-        mtm,
-        &doc_menu,
-        "Rotate Page Counter-Clockwise (Saveable)",
-        Some(sel!(docRotatePageCCW:)),
-        "",
-    );
-    doc_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item(
-        mtm,
-        &doc_menu,
-        "Insert Blank Page After",
-        Some(sel!(docInsertBlank:)),
-        "",
-    );
-    add_item(
-        mtm,
-        &doc_menu,
-        "Insert PDF Pages After...",
-        Some(sel!(docInsertPdf:)),
-        "",
-    );
-    add_item(
-        mtm,
-        &doc_menu,
-        "Move Page Up",
-        Some(sel!(docMovePageUp:)),
-        "",
-    );
-    add_item(
-        mtm,
-        &doc_menu,
-        "Move Page Down",
-        Some(sel!(docMovePageDown:)),
-        "",
-    );
-    add_item(
-        mtm,
-        &doc_menu,
-        "Extract Current Page...",
-        Some(sel!(docExtractPage:)),
-        "",
-    );
-    doc_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item(
-        mtm,
-        &doc_menu,
-        "Delete Current Page",
-        Some(sel!(docDeletePage:)),
-        "",
-    );
-    doc_item.setSubmenu(Some(&doc_menu));
-    main_menu.addItem(&doc_item);
+    // Page menu: changes to the pages themselves.
+    let page_item = NSMenuItem::new(mtm);
+    let page_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Page"));
+    let organize = add_icon_item(mtm, &page_menu, "Organize Pages", "square.grid.2x2", sel!(toolsOrganizePages:));
+    set_shortcut(&organize, "o", NSEventModifierFlags::Option);
+    add_pages_group(mtm, &page_menu);
+    page_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_icon_item(mtm, &page_menu, "Rotate Page Left", "rotate.left", sel!(docRotatePageCCW:));
+    add_icon_item(mtm, &page_menu, "Rotate Page Right", "rotate.right", sel!(docRotatePageCW:));
+    add_crop_item(mtm, &page_menu);
+    add_icon_item(mtm, &page_menu, "Move Page Up", "arrow.up", sel!(docMovePageUp:));
+    add_icon_item(mtm, &page_menu, "Move Page Down", "arrow.down", sel!(docMovePageDown:));
+    page_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_icon_item(mtm, &page_menu, "Extract Page...", "square.and.arrow.up", sel!(docExtractPage:));
+    add_icon_item(mtm, &page_menu, "Delete Page", "trash", sel!(docDeletePage:));
+    page_item.setSubmenu(Some(&page_menu));
+    main_menu.addItem(&page_item);
+
+    let tools_item = NSMenuItem::new(mtm);
+    let tools_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Tools"));
+    add_document_tools(mtm, &tools_menu);
+    tools_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (title, symbol, action) in protect_items() {
+        add_icon_item(mtm, &tools_menu, title, symbol, action);
+    }
+    tools_item.setSubmenu(Some(&tools_menu));
+    main_menu.addItem(&tools_item);
 
     // Window menu
     let win_item = NSMenuItem::new(mtm);
@@ -457,11 +424,88 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     app.setMainMenu(Some(&main_menu));
 }
 
+type Entry = (&'static str, &'static str, Sel);
+
+fn protect_items() -> [Entry; 3] {
+    [
+        ("Redact Text...", "eye.slash", sel!(toolsRedactText:)),
+        ("Remove Hidden Data...", "eraser", sel!(toolsScrubMetadata:)),
+        ("Protect with Password...", "lock", sel!(toolsEncryptPdf:)),
+    ]
+}
+
+/// The tools behind the toolbar's menu button. The menu bar has the same ones, each in one
+/// place: exports in File, page changes in Page, the rest in Tools.
+pub fn build_toolbar_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Tools"));
+    add_pages_group(mtm, &menu);
+    add_crop_item(mtm, &menu);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_document_tools(mtm, &menu);
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    for (title, symbol, action) in protect_items() {
+        add_icon_item(mtm, &menu, title, symbol, action);
+    }
+    menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add_export_group(mtm, &menu);
+    menu
+}
+
+fn add_document_tools(mtm: MainThreadMarker, menu: &NSMenu) {
+    let ocr = add_icon_item(mtm, menu, "Recognize Text...", "text.viewfinder", sel!(toolsRecognizeOcr:));
+    set_shortcut(&ocr, "o", NSEventModifierFlags::Shift);
+    let compare = add_icon_item(mtm, menu, "Compare PDFs...", "rectangle.split.2x1", sel!(toolsComparePdf:));
+    set_shortcut(&compare, "d", NSEventModifierFlags::Option);
+    add_icon_item(mtm, menu, "Merge PDFs...", "arrow.triangle.merge", sel!(toolsMergePdfs:));
+    add_icon_item(mtm, menu, "Split PDF...", "scissors", sel!(toolsSplitPdf:));
+}
+
+fn add_crop_item(mtm: MainThreadMarker, menu: &NSMenu) {
+    let crop = add_icon_item(mtm, menu, "Crop Margins...", "crop", sel!(toolsCropMargins:));
+    set_shortcut(&crop, "k", NSEventModifierFlags::Option);
+}
+
+fn add_pages_group(mtm: MainThreadMarker, menu: &NSMenu) {
+    let sub = add_group(mtm, menu, "Add Pages", "doc.badge.plus");
+    add_icon_item(mtm, &sub, "Blank Pages...", "doc", sel!(toolsAddBlankPages:));
+    add_icon_item(mtm, &sub, "Pages from PDF...", "doc.on.doc", sel!(toolsInsertPdfPages:));
+    add_icon_item(mtm, &sub, "Images...", "photo", sel!(toolsInsertImages:));
+    add_icon_item(mtm, &sub, "Whole PDFs at End...", "text.append", sel!(toolsAppendPdfs:));
+}
+
+fn add_export_group(mtm: MainThreadMarker, menu: &NSMenu) {
+    let sub = add_group(mtm, menu, "Export As", "square.and.arrow.up");
+    add_icon_item(mtm, &sub, "Word...", "doc.richtext", sel!(toolsConvertToWord:));
+    add_icon_item(mtm, &sub, "Plain Text...", "doc.plaintext", sel!(toolsExportPlainText:));
+    let notes = add_icon_item(mtm, &sub, "Notes (Markdown)...", "note.text", sel!(exportNotesMarkdown:));
+    set_shortcut(&notes, "e", NSEventModifierFlags::Shift);
+}
+
+fn add_group(mtm: MainThreadMarker, menu: &NSMenu, title: &str, symbol: &str) -> Retained<NSMenu> {
+    let item = add_item(mtm, menu, title, None, "");
+    item.setImage(sf_symbol_sized(symbol, title, 13.0, 0.0).as_deref());
+    let sub = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+    item.setSubmenu(Some(&sub));
+    sub
+}
+
+fn add_icon_item(mtm: MainThreadMarker, menu: &NSMenu, title: &str, symbol: &str, action: Sel) -> Retained<NSMenuItem> {
+    let item = add_item(mtm, menu, title, Some(action), "");
+    item.setImage(sf_symbol_sized(symbol, title, 13.0, 0.0).as_deref());
+    item
+}
+
+/// Command, `extra` and a key.
+fn set_shortcut(item: &NSMenuItem, key: &str, extra: NSEventModifierFlags) {
+    item.setKeyEquivalent(&NSString::from_str(key));
+    item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | extra);
+}
+
 fn add_item(
     mtm: MainThreadMarker,
     menu: &NSMenu,
     title: &str,
-    action: Option<objc2::runtime::Sel>,
+    action: Option<Sel>,
     key: &str,
 ) -> Retained<NSMenuItem> {
     let item = unsafe {
@@ -480,7 +524,7 @@ fn add_item_mod(
     mtm: MainThreadMarker,
     menu: &NSMenu,
     title: &str,
-    action: Option<objc2::runtime::Sel>,
+    action: Option<Sel>,
     key: &str,
     mods: NSEventModifierFlags,
 ) -> Retained<NSMenuItem> {

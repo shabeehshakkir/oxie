@@ -8,12 +8,7 @@ struct ViewportUniforms {
 
 struct PageCardInstance {
     float4 rect;          // x, y, w, h in logical viewport points (top-left origin)
-    float4 fill_color;    // RGBA background color for the page card
-    float4 shadow_color;  // RGBA soft drop shadow color
-    float shadow_radius;  // blur radius in points
-    float corner_radius;  // subtle page corner radius in points
-    float pad0;
-    float pad1;
+    float4 fill_color;    // color of the paper
 };
 
 struct TileInstance {
@@ -52,16 +47,11 @@ static inline float2 to_ndc(float2 pt, float2 viewport_size) {
     return float2(ndc.x, -ndc.y);
 }
 
-// ---------- Pass 1: Page cards & analytical rounded soft shadows ----------
+// ---------- Pass 1: Blank pages ----------
 
 struct CardOut {
     float4 position [[position]];
-    float2 local_pt;
-    float2 card_size;
-    float4 fill_color;
-    float4 shadow_color;
-    float shadow_radius;
-    float corner_radius;
+    float4 fill_color [[flat]];
 };
 
 vertex CardOut vs_page_card(
@@ -71,38 +61,16 @@ vertex CardOut vs_page_card(
     const device PageCardInstance* cards [[buffer(1)]]
 ) {
     PageCardInstance c = cards[iid];
-    float pad = c.shadow_radius * 2.0 + 4.0;
-    float2 uv = unit_quad_pos(vid);
-    float2 origin = c.rect.xy - float2(pad, pad - 2.0);
-    float2 size = c.rect.zw + float2(pad * 2.0);
-    float2 pt = origin + uv * size;
+    float2 pt = c.rect.xy + unit_quad_pos(vid) * c.rect.zw;
 
     CardOut out;
     out.position = float4(to_ndc(pt, vp.viewport_size), 0.0, 1.0);
-    out.local_pt = pt - c.rect.xy;
-    out.card_size = c.rect.zw;
     out.fill_color = c.fill_color;
-    out.shadow_color = c.shadow_color;
-    out.shadow_radius = c.shadow_radius;
-    out.corner_radius = c.corner_radius;
     return out;
 }
 
-static inline float sd_rounded_box(float2 p, float2 half_ext, float r) {
-    float2 q = abs(p) - half_ext + r;
-    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
-}
-
 fragment float4 fs_page_card(CardOut in [[stage_in]]) {
-    float2 half_ext = in.card_size * 0.5;
-    float2 p = in.local_pt - half_ext;
-    float d = sd_rounded_box(p, half_ext, in.corner_radius);
-    if (d <= 0.0) {
-        return in.fill_color;
-    }
-    float shadow_d = sd_rounded_box(p - float2(0.0, 3.0), half_ext, in.corner_radius);
-    float alpha = (1.0 - smoothstep(-1.0, in.shadow_radius, shadow_d)) * in.shadow_color.a;
-    return float4(in.shadow_color.rgb, alpha);
+    return in.fill_color;
 }
 
 // ---------- Pass 2: Instanced textured tiles from texture2d_array ----------
@@ -184,6 +152,11 @@ fragment float4 fs_tile(
 }
 
 // ---------- Pass 3: Selection and search highlight quads ----------
+
+static inline float sd_rounded_box(float2 p, float2 half_ext, float r) {
+    float2 q = abs(p) - half_ext + r;
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
 
 struct OverlayOut {
     float4 position [[position]];

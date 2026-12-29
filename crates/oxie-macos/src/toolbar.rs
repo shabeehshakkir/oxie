@@ -13,6 +13,7 @@ use objc2_app_kit::{
 use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSString};
 
 use crate::glass::{sf_symbol_sized, sf_symbol_tinted};
+use crate::menus::build_toolbar_menu;
 use crate::state::ToolGroup;
 use crate::window::OxieWindowController;
 
@@ -20,9 +21,10 @@ const ID_BACK: &str = "oxie.back";
 const ID_FORWARD: &str = "oxie.forward";
 const ID_MARKUP: &str = "oxie.markup";
 const ID_EDIT: &str = "oxie.edit";
+const ID_ORGANIZE: &str = "oxie.organize";
+const ID_TOOLS: &str = "oxie.tools";
 const ID_FIND: &str = "oxie.find";
 const ID_BOOKMARK: &str = "oxie.bookmark";
-const ID_MORE: &str = "oxie.more";
 const ID_OPEN: &str = "oxie.open";
 
 const MARKUP_SYMBOL: &str = "highlighter";
@@ -40,6 +42,7 @@ pub struct ToolbarDelegateIvars {
     on_open: Box<dyn Fn()>,
     markup_item: RefCell<Option<Retained<NSToolbarItem>>>,
     edit_item: RefCell<Option<Retained<NSToolbarItem>>>,
+    organize_item: RefCell<Option<Retained<NSToolbarItem>>>,
     bookmark_item: RefCell<Option<Retained<NSToolbarItem>>>,
 }
 
@@ -120,6 +123,38 @@ define_class!(
                     *self.ivars().edit_item.borrow_mut() = Some(item.clone());
                     Some(item)
                 }
+                ID_ORGANIZE => {
+                    let item = make_item(
+                        "square.grid.2x2",
+                        "Organize",
+                        "Organize Pages (Cmd+Option+O)",
+                        sel!(tbOrganize:),
+                        false,
+                    );
+                    *self.ivars().organize_item.borrow_mut() = Some(item.clone());
+                    Some(item)
+                }
+                ID_TOOLS => {
+                    let menu = build_toolbar_menu(mtm);
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                    for (title, symbol, action) in [
+                        ("Document Info", "info.circle", sel!(tbShowInfo:)),
+                        ("Show in Finder", "folder", sel!(tbReveal:)),
+                    ] {
+                        let mi = unsafe {
+                            NSMenuItem::initWithTitle_action_keyEquivalent(
+                                NSMenuItem::alloc(mtm),
+                                &NSString::from_str(title),
+                                Some(action),
+                                &NSString::from_str(""),
+                            )
+                        };
+                        mi.setImage(sf_symbol_sized(symbol, title, 13.0, 0.0).as_deref());
+                        unsafe { mi.setTarget(Some(self)) };
+                        menu.addItem(&mi);
+                    }
+                    Some(make_menu_item("ellipsis", "Tools", "Tools & Document Info", menu))
+                }
                 ID_FIND => Some(make_item(
                     "magnifyingglass",
                     "Find",
@@ -137,26 +172,6 @@ define_class!(
                     );
                     *self.ivars().bookmark_item.borrow_mut() = Some(item.clone());
                     Some(item)
-                }
-                ID_MORE => {
-                    let menu =
-                        NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("More"));
-                    for (title, action) in [
-                        ("Document Info", sel!(tbShowInfo:)),
-                        ("Show in Finder", sel!(tbReveal:)),
-                    ] {
-                        let mi = unsafe {
-                            NSMenuItem::initWithTitle_action_keyEquivalent(
-                                NSMenuItem::alloc(mtm),
-                                &NSString::from_str(title),
-                                Some(action),
-                                &NSString::from_str(""),
-                            )
-                        };
-                        unsafe { mi.setTarget(Some(self)) };
-                        menu.addItem(&mi);
-                    }
-                    Some(make_menu_item("ellipsis", "More", "More", menu))
                 }
                 ID_OPEN => Some(make_item(
                     "plus",
@@ -223,6 +238,15 @@ define_class!(
             }
         }
 
+        #[unsafe(method(tbOrganize:))]
+        fn tb_organize(&self, _sender: Option<&NSToolbarItem>) {
+            if let Some(rc) = self.ivars().controller.borrow().upgrade()
+                && let Ok(mut c) = rc.try_borrow_mut()
+            {
+                c.toggle_organizer();
+            }
+        }
+
         #[unsafe(method(tbToggleFind:))]
         fn tb_find(&self, _sender: Option<&NSToolbarItem>) {
             if let Some(rc) = self.ivars().controller.borrow().upgrade()
@@ -279,10 +303,11 @@ fn toolbar_item_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
         NSString::from_str(&flex.to_string()),
         NSString::from_str(ID_MARKUP),
         NSString::from_str(ID_EDIT),
+        NSString::from_str(ID_ORGANIZE),
         NSString::from_str(&space.to_string()),
         NSString::from_str(ID_BOOKMARK),
         NSString::from_str(ID_FIND),
-        NSString::from_str(ID_MORE),
+        NSString::from_str(ID_TOOLS),
         NSString::from_str(&space.to_string()),
         NSString::from_str(ID_OPEN),
     ];
@@ -296,6 +321,7 @@ impl OxieToolbarDelegate {
             on_open,
             markup_item: RefCell::new(None),
             edit_item: RefCell::new(None),
+            organize_item: RefCell::new(None),
             bookmark_item: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
@@ -313,6 +339,7 @@ impl OxieToolbarDelegate {
         &self,
         open_tools: Option<ToolGroup>,
         is_bookmarked: bool,
+        organizer_open: bool,
     ) {
         let iv = self.ivars();
         let accent = NSColor::controlAccentColor();
@@ -327,6 +354,17 @@ impl OxieToolbarDelegate {
             };
             if let (Some(item), Some(image)) = (item.borrow().as_ref(), image) {
                 item.setImage(Some(&image));
+            }
+        }
+
+        if let Some(org_item) = iv.organize_item.borrow().as_ref() {
+            let image = if organizer_open {
+                sf_symbol_tinted("square.grid.2x2.fill", "Organize", 14.0, 0.25, &accent)
+            } else {
+                sf_symbol("square.grid.2x2", "Organize")
+            };
+            if let Some(image) = image {
+                org_item.setImage(Some(&image));
             }
         }
 

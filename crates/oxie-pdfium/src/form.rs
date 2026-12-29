@@ -272,9 +272,14 @@ pub fn extract_page_form_layout(
         segments.extend(&scan.segments);
         boxes.extend(&scan.boxes);
         let text = text_with_ink(page_text, &scan);
+        let has_real_text = page_text.is_some_and(|t| {
+            t.chars
+                .iter()
+                .any(|c| !c.ch.is_whitespace() && c.ch != INK_CHAR)
+        });
         let mut layout =
             analyze_page_form(page_index, page_size, &segments, &boxes, Some(&text), acro_fields);
-        keep_blank_parts(&mut layout, &scan.ink);
+        keep_blank_parts(&mut layout, &scan.ink, has_real_text);
         layout
     } else {
         analyze_page_form(page_index, page_size, &segments, &boxes, page_text, acro_fields)
@@ -306,14 +311,16 @@ fn text_with_ink(page_text: Option<&PageText>, scan: &ScanGeometry) -> PageText 
 
 /// Fields found on a scan may have print in them that cannot be read. Keep the empty part
 /// of a writing line, and drop other fields that are not blank.
-fn keep_blank_parts(layout: &mut PageFormLayout, ink: &[TextChar]) {
+fn keep_blank_parts(layout: &mut PageFormLayout, ink: &[TextChar], has_real_text: bool) {
     layout.fields.retain_mut(|field| {
         if field.is_acro() || !field.kind.is_text_editable() {
             return true;
         }
         let r = field.rect;
-        // Columns guessed from text alignment alone; unread marks are too vague for that.
-        let is_table_guess = matches!(field.kind, FormFieldKind::TableCell { .. })
+        // Columns guessed from text alignment alone; unread marks are too vague for that,
+        // but OCR'd or embedded real text gives reliable column geometry.
+        let is_table_guess = !has_real_text
+            && matches!(field.kind, FormFieldKind::TableCell { .. })
             && field.name.starts_with("Col ");
         if !field.kind.current_text().contains(INK_CHAR) {
             return !is_table_guess;

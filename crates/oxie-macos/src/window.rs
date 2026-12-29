@@ -9,22 +9,25 @@ use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSModalResponseOK, NSOpenPanel, NSSavePanel, NSSplitViewController,
+    NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSSplitViewController,
     NSSplitViewItem, NSToolbar, NSToolbarDisplayMode, NSView, NSViewController,
     NSWindow, NSWindowStyleMask, NSWindowTabbingMode, NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use oxie_core::{
-    DocumentCommand, HighlightColor, LayoutMode, MarkupKind, PageIndex, PageSize,
+    DocumentCommand, EngineError, HighlightColor, LayoutMode, MarkupKind, PageIndex, PageSize,
     ReadingTheme, SaveMode,
 };
 
+use crate::diff_view::{DiffSessionData, PdfDiffView};
 use crate::highlight_bar::{
     FormSubBar, HighlightBar, HighlightBarCallbacks, TextSubBar, step_text_size,
 };
-use crate::hud::{FloatingHud, HudCallbacks};
+use crate::hud::{FloatingHud, HudCallbacks, NextVolume};
 use crate::inspector::InspectorPanel;
 use crate::notes::NoteRef;
+use crate::redact_panel::RedactPanel;
+use crate::organizer::{OrganizerCallbacks, PageOrganizerView};
 use crate::pdf_view::{OxiePdfView, PdfViewCallbacks, existing_note_target, write_pasteboard};
 use crate::search_bar::{SearchBar, SearchBarCallbacks, build_search_bar};
 use crate::sidebar::{
@@ -64,6 +67,11 @@ pub struct OxieWindowController {
     text_sub_bar: TextSubBar,
     shape_bar: ShapeBar,
     hud: FloatingHud,
+    next_volume: NextVolume,
+    organizer: PageOrganizerView,
+    organizer_hid_sidebar: bool,
+    redact: Option<RedactPanel>,
+    diff_view: PdfDiffView,
     inspector: InspectorPanel,
     understand: UnderstandPopover,
     /// Retained alive because `NSToolbar` holds a weak reference to its delegate.
@@ -124,8 +132,9 @@ impl OxieWindowController {
         mtm: MainThreadMarker,
         shared: SharedGraphicsHandle,
         path: &Path,
+        password: Option<&str>,
         callbacks: WindowCallbacks,
-    ) -> Result<Rc<RefCell<Self>>, String> {
+    ) -> Result<Rc<RefCell<Self>>, EngineError> {
         let wake_slot: Arc<parking_lot::Mutex<Option<usize>>> =
             Arc::new(parking_lot::Mutex::new(None));
         let wake_slot_cb = Arc::clone(&wake_slot);
@@ -134,8 +143,7 @@ impl OxieWindowController {
             schedule_drain(Arc::clone(&wake_slot_cb));
         });
 
-        let state = DocumentTabState::open(shared, path, None, wake)
-            .map_err(|e| format!("Could not open {}: {e}", path.display()))?;
+        let state = DocumentTabState::open(shared, path, password, wake)?;
         let doc_title = state.title.clone();
         let state_rc: TabStateRc = Rc::new(RefCell::new(state));
         {
@@ -144,8 +152,11 @@ impl OxieWindowController {
             st.viewport.bottom_inset_pt = BOTTOM_INSET_PT;
         }
 
-        let win_w = 1220.0;
-        let win_h = 820.0;
+        // Most of a laptop screen, without filling a large one.
+        let (win_w, win_h) = NSScreen::mainScreen(mtm).map_or((1220.0, 820.0), |s| {
+            let room = s.visibleFrame().size;
+            ((room.width * 0.86).clamp(640.0, 1440.0), (room.height * 0.92).clamp(440.0, 1100.0))
+        });
         let style = NSWindowStyleMask::Titled
             | NSWindowStyleMask::Closable
             | NSWindowStyleMask::Miniaturizable
@@ -481,6 +492,117 @@ impl OxieWindowController {
             },
         );
         main_container.addSubview(&hud.view);
+        let next_volume = NextVolume::new(mtm, right_w, callbacks.on_open_url.clone());
+        main_container.addSubview(&next_volume.view);
+
+        let wh_org_done = weak_holder.clone();
+        let wh_org_open = weak_holder.clone();
+        let wh_org_cmd = weak_holder.clone();
+        let wh_org_ext = weak_holder.clone();
+        let wh_org_crop = weak_holder.clone();
+        let wh_org_split = weak_holder.clone();
+        let wh_org_blank = weak_holder.clone();
+        let wh_org_pdf = weak_holder.clone();
+        let wh_org_img = weak_holder.clone();
+        let wh_org_undo = weak_holder.clone();
+        let wh_org_redo = weak_holder.clone();
+        let organizer = PageOrganizerView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(right_w, win_h)),
+            state_rc.clone(),
+            OrganizerCallbacks {
+                on_done: Rc::new(move || {
+                    if let Some(rc) = wh_org_done.borrow().upgrade()
+                        && let Ok(mut c) = rc.try_borrow_mut()
+                    {
+                        c.set_organizer_open(false);
+                    }
+                }),
+                on_open_page: Rc::new(move |page| {
+                    if let Some(rc) = wh_org_open.borrow().upgrade()
+                        && let Ok(mut c) = rc.try_borrow_mut()
+                    {
+                        c.set_organizer_open(false);
+                        c.jump_to_page(page);
+                    }
+                }),
+                on_command: Rc::new(move |cmd| {
+                    if let Some(rc) = wh_org_cmd.borrow().upgrade()
+                        && let Ok(c) = rc.try_borrow()
+                    {
+                        c.state.borrow_mut().submit_command(cmd);
+                    }
+                }),
+                on_extract: Rc::new(move |pages| {
+                    if let Some(rc) = wh_org_ext.borrow().upgrade() {
+                        crate::tools::prompt_extract_selected_pages(&rc, pages);
+                    }
+                }),
+                on_crop: Rc::new(move |pages| {
+                    if let Some(rc) = wh_org_crop.borrow().upgrade() {
+                        let pre = (!pages.is_empty()).then_some(pages);
+                        crate::tools::prompt_crop_margins(&rc, pre);
+                    }
+                }),
+                on_split: Rc::new(move |groups| {
+                    if let Some(rc) = wh_org_split.borrow().upgrade() {
+                        crate::tools::prompt_split_with_groups(&rc, groups);
+                    }
+                }),
+                on_insert_blank: Rc::new(move |at_index| {
+                    if let Some(rc) = wh_org_blank.borrow().upgrade()
+                        && let Ok(c) = rc.try_borrow()
+                    {
+                        let mut st = c.state.borrow_mut();
+                        let size = st
+                            .page_sizes
+                            .get(at_index.saturating_sub(1) as usize)
+                            .copied()
+                            .unwrap_or(PageSize::new(612.0, 792.0));
+                        st.submit_command(DocumentCommand::InsertBlankPage { at_index, size });
+                    }
+                }),
+                on_insert_pdf: Rc::new(move || {
+                    if let Some(rc) = wh_org_pdf.borrow().upgrade() {
+                        crate::tools::prompt_insert_pdf_pages(&rc);
+                    }
+                }),
+                on_insert_images: Rc::new(move || {
+                    if let Some(rc) = wh_org_img.borrow().upgrade() {
+                        crate::tools::prompt_insert_images(&rc);
+                    }
+                }),
+                on_undo: Rc::new(move || {
+                    if let Some(rc) = wh_org_undo.borrow().upgrade()
+                        && let Ok(mut c) = rc.try_borrow_mut()
+                    {
+                        c.undo();
+                    }
+                }),
+                on_redo: Rc::new(move || {
+                    if let Some(rc) = wh_org_redo.borrow().upgrade()
+                        && let Ok(mut c) = rc.try_borrow_mut()
+                    {
+                        c.redo();
+                    }
+                }),
+            },
+        );
+        main_container.addSubview(&organizer.view);
+
+        let wh_diff_done = weak_holder.clone();
+        let diff_view = PdfDiffView::new(
+            mtm,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(right_w, win_h)),
+            Rc::new(move || {
+                if let Some(rc) = wh_diff_done.borrow().upgrade()
+                    && let Ok(mut c) = rc.try_borrow_mut()
+                {
+                    c.close_diff_view();
+                }
+            }),
+        );
+        main_container.addSubview(&diff_view.view);
 
         let main_vc = NSViewController::new(mtm);
         main_vc.setView(&main_container);
@@ -585,6 +707,11 @@ impl OxieWindowController {
             text_sub_bar,
             shape_bar,
             hud,
+            next_volume,
+            organizer,
+            organizer_hid_sidebar: false,
+            redact: None,
+            diff_view,
             inspector,
             understand,
             toolbar_delegate: toolbar_delegate.clone(),
@@ -624,6 +751,7 @@ impl OxieWindowController {
 
     pub fn drain_worker(&mut self) -> Option<String> {
         let (
+            structure,
             visual,
             thumbs_dirty,
             outline_dirty,
@@ -647,13 +775,31 @@ impl OxieWindowController {
             st.search_results_dirty = false;
             st.bookmarks_dirty = false;
             st.status_dirty = false;
-            st.structure_changed = false;
-            (v, t, o, s, b, sd, rp, err)
+            let structure = std::mem::take(&mut st.structure_changed);
+            (structure, v, t, o, s, b, sd, rp, err)
         };
         if std::mem::take(&mut self.state.borrow_mut().sign_ready) {
             self.signing.soon(sel!(signFinish:));
         }
+        let reveal_path = self.state.borrow_mut().pending_reveal_path.take();
+        if let Some(path) = reveal_path {
+            let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+            if path.is_dir() {
+                NSWorkspace::sharedWorkspace().openURL(&url);
+            } else {
+                let urls = NSArray::from_retained_slice(&[url]);
+                NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
+            }
+        }
         self.finish_after_save(last_error.is_some());
+        if let Some(panel) = self.redact.as_ref().filter(|p| p.is_open()) {
+            if structure {
+                panel.handler.document_changed();
+            }
+            if !ready_pages.is_empty() {
+                panel.handler.pages_changed(&ready_pages);
+            }
+        }
         if !ready_pages.is_empty() {
             self.pdf_view.fulfill_pending_understand(&ready_pages);
         }
@@ -665,6 +811,9 @@ impl OxieWindowController {
         }
         if thumbs_dirty {
             self.sidebar.thumbs_table.reloadData();
+        }
+        if self.organizer.is_open() && (thumbs_dirty || visual || status_dirty) {
+            self.organizer.reload();
         }
         if outline_dirty {
             self.sidebar.reload_outline();
@@ -764,6 +913,7 @@ impl OxieWindowController {
 
         let active_num = active_page.0 + 1;
         self.hud.update(active_num, total, pct);
+        self.next_volume.sync(&self.state.borrow());
         {
             let st = self.state.borrow();
             self.hud.set_zoom_steps(
@@ -814,6 +964,7 @@ impl OxieWindowController {
         self.toolbar_delegate.sync_state(
             self.open_tools,
             is_bookmarked,
+            self.organizer.is_open(),
         );
     }
 
@@ -860,6 +1011,8 @@ impl OxieWindowController {
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.search_bar.reposition(sz.width, sz.height, top_margin);
         self.sidebar.sync_top_inset(top_chrome);
+        self.organizer.set_top_chrome(top_chrome);
+        self.diff_view.set_top_chrome(top_chrome);
 
         let prev = self.last_top_chrome.get();
         if (top_chrome - prev).abs() > 0.5 {
@@ -938,6 +1091,27 @@ impl OxieWindowController {
         self.refresh_status();
     }
 
+    /// Go to a place that was picked in the library, and mark what was searched for there.
+    pub fn show_place(&mut self, place: &crate::library_list::Place) {
+        self.jump_to_page(place.page);
+        if let Some(point) = place.point {
+            self.state.borrow_mut().reveal_point(place.page, point);
+            self.pdf_view.render_now();
+        }
+        let Some(query) = &place.find else { return };
+        let page = place.page;
+        self.find_visible = true;
+        self.search_bar.view.setHidden(false);
+        self.search_bar.field.setStringValue(&NSString::from_str(query));
+        self.sync_top_chrome();
+        self.sidebar.begin_search();
+        self.state.borrow_mut().search_from(query, page);
+        self.state.borrow_mut().bump_and_request();
+        self.sidebar.reload_search();
+        self.pdf_view.render_now();
+        self.refresh_status();
+    }
+
     pub fn set_search_options(&mut self, options: oxie_search::SearchOptions) {
         self.state.borrow_mut().set_search_options(options);
         self.state.borrow_mut().bump_and_request();
@@ -985,6 +1159,82 @@ impl OxieWindowController {
     pub fn toggle_bookmark(&mut self) {
         let page = self.state.borrow().active_page();
         self.toggle_bookmark_on(page);
+    }
+
+    pub fn open_redact_panel(&mut self) {
+        if self.organizer.is_open() {
+            self.set_organizer_open(false);
+        }
+        self.close_highlight_bar();
+        if self.redact.is_none() {
+            let mtm = MainThreadMarker::from(&*self.window);
+            self.redact = RedactPanel::new(mtm, self.state.clone(), self.pdf_view.clone());
+        }
+        if let Some(panel) = &self.redact {
+            panel.open(&self.window, self.top_chrome_height());
+        }
+    }
+
+    pub fn close_redact_panel(&self) {
+        if let Some(panel) = &self.redact {
+            panel.close();
+        }
+    }
+
+    pub fn toggle_organizer(&mut self) {
+        let next = !self.organizer.is_open();
+        self.set_organizer_open(next);
+    }
+
+    pub fn set_organizer_open(&mut self, open: bool) {
+        // The grid shows the same pages as the sidebar, larger: give it the room.
+        if let Some(sidebar) = self.split_vc.splitViewItems().firstObject() {
+            if open && !self.organizer.is_open() {
+                self.organizer_hid_sidebar = !sidebar.isCollapsed();
+                sidebar.setCollapsed(true);
+            } else if !open && std::mem::take(&mut self.organizer_hid_sidebar) {
+                sidebar.setCollapsed(false);
+            }
+        }
+        if open {
+            self.diff_view.hide();
+            self.close_highlight_bar();
+            self.find_visible = false;
+            self.search_bar.view.setHidden(true);
+            self.hud.view.setHidden(true);
+            self.organizer.prepare_open();
+            self.organizer.view.setHidden(false);
+            self.sync_top_chrome();
+            let _ = self.window.makeFirstResponder(Some(&self.organizer.grid));
+        } else {
+            self.organizer.view.setHidden(true);
+            self.hud.view.setHidden(false);
+            self.pdf_view.render_now();
+            let _ = self.window.makeFirstResponder(Some(&self.pdf_view));
+        }
+        self.refresh_status();
+    }
+
+    pub fn open_diff_view(&mut self, data: DiffSessionData) {
+        self.close_highlight_bar();
+        if self.organizer.is_open() {
+            self.set_organizer_open(false);
+        }
+        self.find_visible = false;
+        self.search_bar.view.setHidden(true);
+        self.hud.view.setHidden(true);
+        self.diff_view.show_diff(data);
+        self.sync_top_chrome();
+        let _ = self.window.makeFirstResponder(Some(&self.diff_view.canvas));
+        self.refresh_status();
+    }
+
+    pub fn close_diff_view(&mut self) {
+        self.diff_view.hide();
+        self.hud.view.setHidden(false);
+        self.pdf_view.render_now();
+        let _ = self.window.makeFirstResponder(Some(&self.pdf_view));
+        self.refresh_status();
     }
 
     fn toggle_bookmark_on(&self, page: PageIndex) {

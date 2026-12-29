@@ -33,6 +33,24 @@ impl IndexedPage {
                 continue;
             }
 
+            // Line breaks count as spaces, so that a phrase is found across them.
+            if tc.ch.is_whitespace() {
+                if !norm_text.ends_with(' ') {
+                    norm_char_map.push((norm_text.len(), i));
+                    norm_text.push(' ');
+                    folded_char_map.push((norm_folded.len(), i));
+                    norm_folded.push(' ');
+                }
+                i += 1;
+                continue;
+            }
+
+            // PDFium puts a control character where a word was split between lines.
+            if tc.ch.is_control() {
+                i += 1;
+                continue;
+            }
+
             let ch = normalize_quote(tc.ch);
             if let Some(exp) = expand_ligature(ch) {
                 for c in exp.chars() {

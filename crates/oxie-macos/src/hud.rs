@@ -1,11 +1,19 @@
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
-use objc2_app_kit::{NSAutoresizingMaskOptions, NSButton, NSColor, NSFont, NSView};
+use objc2_app_kit::{
+    NSAutoresizingMaskOptions, NSButton, NSCellImagePosition, NSColor, NSFont, NSLineBreakMode, NSView,
+};
 use objc2_foundation::{
     MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
 use crate::glass::{make_glass_surface, sf_symbol_sized};
+use crate::library;
+use crate::state::DocumentTabState;
 
 pub const HUD_WIDTH: f64 = 404.0;
 pub const HUD_HEIGHT: f64 = 40.0;
@@ -216,5 +224,98 @@ impl FloatingHud {
             .setTitle(&NSString::from_str(&format!("{active_page} / {total_pages}")));
         self.zoom_btn
             .setTitle(&NSString::from_str(&format!("{zoom_pct}%")));
+    }
+}
+
+pub struct NextTargetIvars {
+    next: RefCell<Option<PathBuf>>,
+    on_open: Rc<dyn Fn(PathBuf)>,
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "OxieNextVolumeTarget"]
+    #[ivars = NextTargetIvars]
+    pub struct NextTarget;
+
+    unsafe impl NSObjectProtocol for NextTarget {}
+
+    impl NextTarget {
+        #[unsafe(method(openNextVolume:))]
+        fn open(&self, _sender: Option<&NSButton>) {
+            let next = self.ivars().next.borrow().clone();
+            if let Some(path) = next {
+                (self.ivars().on_open)(path);
+            }
+        }
+    }
+);
+
+/// Offers the next volume of a series at the end of this one.
+pub struct NextVolume {
+    pub view: Retained<NSView>,
+    button: Retained<NSButton>,
+    target: Retained<NextTarget>,
+}
+
+impl NextVolume {
+    pub fn new(mtm: MainThreadMarker, container_width: f64, on_open: Rc<dyn Fn(PathBuf)>) -> Self {
+        let width = 340.0;
+        let frame = NSRect::new(
+            NSPoint::new((container_width - width) * 0.5, HUD_BOTTOM_MARGIN + HUD_HEIGHT + 10.0),
+            NSSize::new(width, 36.0),
+        );
+        let glass = make_glass_surface(mtm, frame, 18.0, true, None);
+        glass.outer.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinXMargin
+                | NSAutoresizingMaskOptions::ViewMaxXMargin
+                | NSAutoresizingMaskOptions::ViewMaxYMargin,
+        );
+        glass.outer.setHidden(true);
+        let target: Retained<NextTarget> = unsafe {
+            let this = mtm.alloc().set_ivars(NextTargetIvars { next: RefCell::new(None), on_open });
+            msg_send![super(this), init]
+        };
+        let button = unsafe {
+            NSButton::buttonWithTitle_target_action(
+                &NSString::from_str(""),
+                Some(&target),
+                Some(sel!(openNextVolume:)),
+                mtm,
+            )
+        };
+        button.setBordered(false);
+        button.setFont(Some(&NSFont::systemFontOfSize_weight(12.5, 0.25)));
+        button.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        button.setImage(sf_symbol_sized("arrow.right.circle.fill", "", 14.0, 0.0).as_deref());
+        button.setImagePosition(NSCellImagePosition::ImageTrailing);
+        button.setImageHugsTitle(true);
+        button.setFrame(NSRect::new(NSPoint::new(14.0, 5.0), NSSize::new(width - 28.0, 26.0)));
+        glass.content.addSubview(&button);
+        Self { view: glass.outer, button, target }
+    }
+
+    pub fn sync(&self, doc: &DocumentTabState) {
+        let shown = doc.layout.visible_pages(doc.viewport.visible_doc_rect());
+        let at_end = shown.end >= doc.page_count() as usize;
+        if at_end == !self.view.isHidden() {
+            return;
+        }
+        let next = at_end
+            .then(|| {
+                let path = std::fs::canonicalize(&doc.path).ok()?;
+                library::read(|l| {
+                    let next = l.next_in_series(&path)?;
+                    let title = l.titles.get(&next).cloned().unwrap_or_else(|| library::stem(&next));
+                    Some((next, title))
+                })
+            })
+            .flatten();
+        self.view.setHidden(next.is_none());
+        if let Some((path, title)) = next {
+            self.button.setTitle(&NSString::from_str(&format!("Next: {title}")));
+            *self.target.ivars().next.borrow_mut() = Some(path);
+        }
     }
 }

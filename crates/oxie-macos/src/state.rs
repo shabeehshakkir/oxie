@@ -7,8 +7,8 @@ use std::sync::atomic::AtomicU64;
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage};
-use objc2_foundation::NSSize;
+use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep, NSDeviceRGBColorSpace, NSImage};
+use objc2_foundation::{NSDictionary, NSSize};
 use oxie_cache::{
     DualTierCache, JobKey, JobPriority, RenderScheduler, SchedulerEvent, SchedulerRequest, TileBufferPool,
 };
@@ -34,7 +34,7 @@ use crate::reading_state::{self, SavedDocState};
 use crate::recent;
 use crate::signing::SignJob;
 
-const MAX_THUMBNAIL_CACHE: usize = 40;
+const MAX_THUMBNAIL_CACHE: usize = 128;
 const OVERVIEW_TARGET_WIDTH_PX: u32 = 384;
 const THUMBNAIL_TARGET_WIDTH_PX: u32 = 280;
 
@@ -271,6 +271,8 @@ pub enum AfterSave {
 pub struct DocumentTabState {
     pub doc_id: DocumentId,
     pub path: PathBuf,
+    /// It was opened with a password, so no picture of it is kept.
+    locked: bool,
     pub file_size_bytes: u64,
     pub metadata: DocumentMetadata,
     pub title: String,
@@ -286,6 +288,8 @@ pub struct DocumentTabState {
     pub markups: HashMap<PageIndex, Vec<PageMarkup>>,
     /// Next page to read markups from.
     markup_scan: u32,
+    /// Where to look for the first match of a search that began in the library.
+    match_page: Option<PageIndex>,
     pub active_highlight_color: HighlightColor,
     pub active_edit_color: [u8; 4],
     pub edit_tool: EditTool,
@@ -319,6 +323,8 @@ pub struct DocumentTabState {
     pub after_save: AfterSave,
     pub form_requested: HashSet<PageIndex>,
     pub form_has_text: HashSet<PageIndex>,
+    pub ocr_pages: HashSet<PageIndex>,
+    ocr_notified: bool,
     pub pending_text_refresh: HashSet<PageIndex>,
     pub form_mode: FormFillMode,
     /// Size of new text placed with the Text tool.
@@ -339,6 +345,8 @@ pub struct DocumentTabState {
     pub bookmarks_dirty: bool,
     pub status_dirty: bool,
     pub needs_redraw: bool,
+    /// Places marked for redaction, but not removed yet.
+    pub redact_marks: Vec<oxie_core::RedactionRegion>,
     pub text_pages_ready: Vec<PageIndex>,
     pub shared: SharedGraphicsHandle,
     pub initial_saved_page: Option<PageIndex>,
@@ -349,6 +357,7 @@ pub struct DocumentTabState {
     /// A certificate signature waiting for the edited document to be written out.
     pub sign_job: Option<SignJob>,
     pub sign_ready: bool,
+    pub pending_reveal_path: Option<PathBuf>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -429,6 +438,7 @@ impl DocumentTabState {
         let mut state = Self {
             doc_id,
             path: path.to_path_buf(),
+            locked: password.is_some(),
             file_size_bytes,
             metadata: meta,
             title,
@@ -441,6 +451,7 @@ impl DocumentTabState {
             annotations,
             markups: HashMap::new(),
             markup_scan: 0,
+            match_page: None,
             active_highlight_color: HighlightColor::Yellow,
             active_edit_color: EDIT_SWATCHES[0].rgba,
             edit_tool: EditTool::Browse,
@@ -472,6 +483,8 @@ impl DocumentTabState {
             after_save: AfterSave::Stay,
             form_requested: HashSet::new(),
             form_has_text: HashSet::new(),
+            ocr_pages: HashSet::new(),
+            ocr_notified: false,
             pending_text_refresh: HashSet::new(),
             form_mode: FormFillMode::Auto,
             text_size_pt: 12.0,
@@ -489,7 +502,9 @@ impl DocumentTabState {
             bookmarks_dirty: true,
             status_dirty: true,
             needs_redraw: true,
+            redact_marks: Vec::new(),
             text_pages_ready: Vec::new(),
+            pending_reveal_path: None,
             shared,
             initial_saved_page,
             next_index_page: 0,
@@ -504,6 +519,8 @@ impl DocumentTabState {
         // Start indexing text in the background right away for instant selection & smart outline.
         state.schedule_background_indexing(12);
         state.request_markups(PageIndex::new(0));
+        // The opening screen shows it.
+        state.request_thumbnail(PageIndex::new(0));
         Ok(state)
     }
 
@@ -780,10 +797,9 @@ impl DocumentTabState {
         if self.rotation == rotation {
             return;
         }
-        let anchor = self.active_page();
         self.rotation = rotation;
         self.viewport.rotation = rotation;
-        self.layout = LayoutEngine::build_with_rotation(
+        let layout = LayoutEngine::build_with_rotation(
             &self.page_sizes,
             self.viewport.layout_mode,
             rotation,
@@ -796,7 +812,8 @@ impl DocumentTabState {
                 g.renderer.overview_pool.release_slice(s);
             }
         }
-        self.viewport.jump_to_page(anchor, &self.layout, false);
+        self.viewport.change_layout(&self.layout, &layout);
+        self.layout = layout;
         self.bump_and_request();
         self.save_reading_state();
     }
@@ -1081,6 +1098,12 @@ impl DocumentTabState {
                     page, size, bytes, ..
                 } => {
                     if let Some(img) = bgra_to_nsimage(size, &bytes) {
+                        if page.0 == 0
+                            && !self.locked
+                            && let Some(png) = png_data(size, &bytes)
+                        {
+                            recent::save_cover(&self.path, &png);
+                        }
                         self.thumbnails.insert(page, img);
                         self.thumbnail_order.push_back(page);
                         while self.thumbnail_order.len() > MAX_THUMBNAIL_CACHE {
@@ -1097,6 +1120,17 @@ impl DocumentTabState {
                         .visible_pages(self.viewport.visible_doc_rect())
                         .contains(&page.as_usize());
                     self.pending_text_refresh.remove(&page);
+                    if text.from_ocr {
+                        self.ocr_pages.insert(page);
+                        if !self.ocr_notified {
+                            self.ocr_notified = true;
+                            self.status_flash =
+                                Some("Scanned page detected: live OCR active".to_string());
+                            self.status_dirty = true;
+                        }
+                    } else {
+                        self.ocr_pages.remove(&page);
+                    }
                     self.search_index.insert_page(page, text);
                     self.text_pages_ready.push(page);
                     // Its first heading names the bookmark.
@@ -1179,6 +1213,9 @@ impl DocumentTabState {
                             self.shared.borrow_mut().cache.mark_stale(self.doc_id, Some(page));
                             self.thumbnails.remove(&page);
                             self.thumbnail_order.retain(|p| *p != page);
+                            if page.0 == 0 {
+                                self.request_thumbnail(page);
+                            }
                             // While filling a form, keep the current layout until its
                             // replacement arrives so Tab and clicks keep working.
                             if !matches!(self.edit_tool, EditTool::FormFill | EditTool::Browse) {
@@ -1186,6 +1223,7 @@ impl DocumentTabState {
                             }
                             self.form_requested.remove(&page);
                             self.form_has_text.remove(&page);
+                            self.ocr_pages.remove(&page);
                             self.pending_text_refresh.insert(page);
                             self.request_markups(page);
                             self.thumbnails_dirty = true;
@@ -1207,12 +1245,14 @@ impl DocumentTabState {
 
                             self.thumbnails.clear();
                             self.thumbnail_order.clear();
+                            self.request_thumbnail(PageIndex::new(0));
                             self.links.clear();
                             self.scan_resolution.clear();
                             self.links_requested.clear();
                             self.form_layouts.clear();
                             self.form_requested.clear();
                             self.form_has_text.clear();
+                            self.ocr_pages.clear();
                             self.pending_text_refresh.clear();
                             self.hover_page_pt = None;
                             self.hovered_field = None;
@@ -1258,6 +1298,9 @@ impl DocumentTabState {
                     if for_signing {
                         self.sign_ready = true;
                     } else {
+                        if outcome.reveal_in_finder {
+                            self.pending_reveal_path = Some(outcome.path);
+                        }
                         self.status_flash = Some(outcome.message);
                     }
                     self.status_dirty = true;
@@ -1284,13 +1327,34 @@ impl DocumentTabState {
 
     pub fn set_search_query(&mut self, query: &str) {
         self.search_query = query.to_string();
+        self.match_page = None;
         if !query.is_empty() {
-            let remaining = self.page_count().saturating_sub(self.next_index_page);
-            if remaining > 0 {
-                self.schedule_background_indexing(remaining);
-            }
+            self.index_all_pages();
         }
         self.recompute_search(true);
+    }
+
+    /// Search for `query`, beginning on `page` rather than at the first match.
+    pub fn search_from(&mut self, query: &str, page: PageIndex) {
+        self.set_search_query("");
+        self.search_query = query.to_string();
+        self.match_page = Some(page);
+        self.index_all_pages();
+        self.recompute_search(false);
+    }
+
+    /// Notes in the form the library lists them, once every page has been read.
+    pub fn notes_for_library(&self) -> Option<Vec<crate::library_text::Note>> {
+        (self.markup_scan >= self.page_count())
+            .then(|| self.all_notes().iter().map(|n| n.for_library()).collect())
+    }
+
+    /// Read the text of every page that has not been read yet.
+    pub fn index_all_pages(&mut self) {
+        let remaining = self.page_count().saturating_sub(self.next_index_page);
+        if remaining > 0 {
+            self.schedule_background_indexing(remaining);
+        }
     }
 
     pub fn set_search_options(&mut self, options: SearchOptions) {
@@ -1314,6 +1378,13 @@ impl DocumentTabState {
 
         if self.search_matches.is_empty() {
             self.active_match = None;
+        } else if let Some(page) = self.match_page {
+            // The page itself is on screen already, and its words may not have been read yet.
+            self.active_match = self.search_matches.iter().position(|m| m.page == page);
+            if self.active_match.is_some() {
+                self.match_page = None;
+                self.reveal_active_match();
+            }
         } else if jump_to_first || self.active_match.is_none() {
             self.active_match = Some(0);
             self.reveal_active_match();
@@ -1356,15 +1427,17 @@ impl DocumentTabState {
         if let Some(idx) = self.active_match
             && let Some(m) = self.search_matches.get(idx)
             && let Some(r) = m.rects.first()
-            && let Some(orig) = self.page_sizes.get(m.page.as_usize()).copied()
         {
-            let rr = rotate_page_rect(*r, orig, self.rotation);
-            self.viewport.reveal_page_point(
-                m.page,
-                PagePoint::new(rr.x + rr.width * 0.5, rr.y + rr.height * 0.5),
-                &self.layout,
-            );
+            self.reveal_point(m.page, PagePoint::new(r.x + r.width * 0.5, r.y + r.height * 0.5));
         }
+    }
+
+    /// Scroll so that a point on an upright page is in view.
+    pub fn reveal_point(&mut self, page: PageIndex, pt: PagePoint) {
+        let Some(orig) = self.page_sizes.get(page.as_usize()).copied() else { return };
+        let r = rotate_page_rect(PageRect::new(pt.x, pt.y, 0.0, 0.0), orig, self.rotation);
+        self.viewport.reveal_page_point(page, PagePoint::new(r.x, r.y), &self.layout);
+        self.bump_and_request();
     }
 
     /// Map a screen point into `(page, unrotated_page_point)`.
@@ -1523,7 +1596,7 @@ impl DocumentTabState {
 
         let mut g = self.shared.borrow_mut();
         for page_layout in &self.layout.pages()[visible_range.clone()] {
-            let screen_rect = vp.doc_rect_to_screen(page_layout.rect);
+            let screen_rect = vp.doc_rect_to_pixels(page_layout.rect);
             scene.cards.push(PageCard::for_theme(screen_rect, theme));
 
             if let Some(ov) = g.cache.get_overview(self.doc_id, page_layout.page) {
@@ -1546,7 +1619,7 @@ impl DocumentTabState {
         for spec in &tile_specs {
             if let Some(entry) = g.cache.get_tile(&spec.key) {
                 scene.tiles.push(TileDraw {
-                    rect: vp.doc_rect_to_screen(spec.doc_rect),
+                    rect: vp.doc_rect_to_pixels(spec.doc_rect),
                     uv_rect: [
                         0.0,
                         0.0,
@@ -1622,6 +1695,16 @@ impl DocumentTabState {
             for r in &m.rects {
                 let rr = rotate_page_rect(*r, orig, self.rotation);
                 push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, color, 2.0);
+            }
+        }
+
+        for mark in &self.redact_marks {
+            if let Some(page_layout) = self.layout.page(mark.page)
+                && page_layout.rect.intersects(vp_doc)
+                && let Some(orig) = self.page_sizes.get(mark.page.as_usize()).copied()
+            {
+                let rr = rotate_page_rect(mark.rect, orig, self.rotation);
+                push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, [0.93, 0.16, 0.14, 0.5], 2.0);
             }
         }
 
@@ -1889,7 +1972,21 @@ fn push_page_overlay(
     out.push(OverlayQuad::new(screen, color, corner_radius));
 }
 
-fn bgra_to_nsimage(size: PixelSize, bgra: &[u8]) -> Option<Retained<NSImage>> {
+fn png_data(size: PixelSize, bgra: &[u8]) -> Option<Vec<u8>> {
+    let png = unsafe {
+        bitmap(size, bgra)?.representationUsingType_properties(NSBitmapImageFileType::PNG, &NSDictionary::new())
+    }?;
+    Some(png.to_vec())
+}
+
+pub(crate) fn jpeg_data(size: PixelSize, bgra: &[u8]) -> Option<Vec<u8>> {
+    let jpeg = unsafe {
+        bitmap(size, bgra)?.representationUsingType_properties(NSBitmapImageFileType::JPEG, &NSDictionary::new())
+    }?;
+    Some(jpeg.to_vec())
+}
+
+fn bitmap(size: PixelSize, bgra: &[u8]) -> Option<Retained<NSBitmapImageRep>> {
     let w = size.width as usize;
     let h = size.height as usize;
     let expected = w * h * 4;
@@ -1929,10 +2026,14 @@ fn bgra_to_nsimage(size: PixelSize, bgra: &[u8]) -> Option<Retained<NSImage>> {
     unsafe {
         std::ptr::copy_nonoverlapping(rgba.as_ptr(), dst_ptr, expected);
     }
+    Some(rep)
+}
 
+pub(crate) fn bgra_to_nsimage(size: PixelSize, bgra: &[u8]) -> Option<Retained<NSImage>> {
+    let rep = bitmap(size, bgra)?;
     let img = NSImage::initWithSize(
         NSImage::alloc(),
-        NSSize::new(w as f64 / 2.0, h as f64 / 2.0),
+        NSSize::new(f64::from(size.width) / 2.0, f64::from(size.height) / 2.0),
     );
     img.addRepresentation(&rep);
     Some(img)

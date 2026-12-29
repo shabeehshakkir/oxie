@@ -4,6 +4,8 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::annotations::{NoteKind, PageMarkup};
+use crate::crop::{AutoCropMode, PageMargins};
+use crate::redact::{EncryptOptions, RedactionRegion, ScrubOptions};
 use crate::document::{
     DocumentMetadata, OutlineItem, PageIndex, PageLink, PageRotation, PageSize, PageText,
 };
@@ -73,6 +75,13 @@ impl MarkupKind {
     }
 }
 
+/// Recognition quality preset for hardware-accelerated OCR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OcrMode {
+    Fast,
+    Accurate,
+}
+
 /// Scope of cache/UI invalidation after a document mutation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InvalidationScope {
@@ -93,6 +102,14 @@ pub struct MutationSummary {
     pub redo_label: Option<String>,
 }
 
+/// Raw BGRA8 bitmap payload for inserting an image as a PDF page.
+#[derive(Debug, Clone)]
+pub struct ImagePageData {
+    pub width_px: u32,
+    pub height_px: u32,
+    pub bgra: Vec<u8>,
+}
+
 /// Target mode for saving or exporting pages from the active PDF session.
 #[derive(Debug, Clone)]
 pub enum SaveMode {
@@ -106,6 +123,26 @@ pub enum SaveMode {
         pages: Vec<PageIndex>,
         dest_path: PathBuf,
     },
+    SplitIntoFiles {
+        groups: Vec<Vec<PageIndex>>,
+        dest_dir: PathBuf,
+        base_name: String,
+    },
+    ExportDocx {
+        dest_path: PathBuf,
+        title: String,
+    },
+    ExportPlainText {
+        dest_path: PathBuf,
+    },
+    ScrubMetadata {
+        dest_path: PathBuf,
+        options: ScrubOptions,
+    },
+    EncryptPdf {
+        dest_path: PathBuf,
+        options: EncryptOptions,
+    },
 }
 
 /// Result returned after a save or page-extract operation completes.
@@ -113,6 +150,7 @@ pub enum SaveMode {
 pub struct SaveOutcome {
     pub path: PathBuf,
     pub cleared_dirty: bool,
+    pub reveal_in_finder: bool,
     pub message: String,
 }
 
@@ -196,6 +234,11 @@ pub enum DocumentCommand {
         at_index: u32,
         size: PageSize,
     },
+    InsertBlankPages {
+        at_index: u32,
+        count: u32,
+        size: PageSize,
+    },
     DeletePage {
         page: PageIndex,
     },
@@ -205,6 +248,19 @@ pub enum DocumentCommand {
     },
     InsertPdfPages {
         source_path: PathBuf,
+        at_index: u32,
+    },
+    InsertPdfPagesRange {
+        source_path: PathBuf,
+        page_indices: Option<Vec<u32>>,
+        at_index: u32,
+    },
+    InsertMultiplePdfs {
+        source_paths: Vec<PathBuf>,
+        at_index: u32,
+    },
+    InsertImagePages {
+        images: Vec<ImagePageData>,
         at_index: u32,
     },
     ToggleFormCheckbox {
@@ -249,6 +305,40 @@ pub enum DocumentCommand {
         color: [u8; 4],
         clear_existing: bool,
     },
+    ApplyOcrLayer {
+        pages: Vec<PageIndex>,
+        mode: OcrMode,
+        only_scanned: bool,
+    },
+    MovePages {
+        pages: Vec<PageIndex>,
+        drop_slot: u32,
+    },
+    RotatePages {
+        pages: Vec<PageIndex>,
+        quarter_turns_cw: i8,
+    },
+    DeletePages {
+        pages: Vec<PageIndex>,
+    },
+    DuplicatePages {
+        pages: Vec<PageIndex>,
+    },
+    AutoCropPages {
+        pages: Vec<PageIndex>,
+        mode: AutoCropMode,
+        padding_pt: f32,
+    },
+    CropPagesMargins {
+        pages: Vec<PageIndex>,
+        margins: PageMargins,
+    },
+    ResetCropPages {
+        pages: Vec<PageIndex>,
+    },
+    RedactRegions {
+        regions: Vec<RedactionRegion>,
+    },
 }
 
 /// Abstract PDF engine factory.
@@ -288,6 +378,16 @@ pub trait PdfDocumentSession: Send {
 
     /// Extract text and top-down character bounding boxes for a page.
     fn extract_page_text(&self, page: PageIndex) -> Result<PageText, EngineError>;
+
+    /// Extract text with explicit control over automatic OCR on scanned pages.
+    fn extract_page_text_with_options(
+        &self,
+        page: PageIndex,
+        _allow_ocr: bool,
+        _ocr_mode: OcrMode,
+    ) -> Result<PageText, EngineError> {
+        self.extract_page_text(page)
+    }
 
     /// Extract internal and external link annotations on a page.
     fn extract_page_links(&self, page: PageIndex) -> Result<Vec<PageLink>, EngineError>;

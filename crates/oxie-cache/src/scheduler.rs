@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use oxie_core::{
-    DocumentCommand, DocumentId, MutationSummary, PageFormLayout, PageIndex, PageLink, PageMarkup,
-    PageRotation, PageText, PdfDocumentSession, PixelSize, RenderOutcome, SaveMode, SaveOutcome,
-    TileKey, TileRenderRequest,
+    DocumentCommand, DocumentId, MutationSummary, OcrMode, PageFormLayout, PageIndex, PageLink,
+    PageMarkup, PageRotation, PageText, PdfDocumentSession, PixelSize, RenderOutcome, SaveMode,
+    SaveOutcome, TileKey, TileRenderRequest,
 };
 use parking_lot::{Condvar, Mutex};
 
@@ -482,8 +482,18 @@ fn worker_loop(
                     }),
                 }
             }
-            SchedulerRequest::ExtractText { doc_id, page, .. } => {
-                match session.extract_page_text(page) {
+            SchedulerRequest::ExtractText {
+                doc_id,
+                page,
+                priority,
+            } => {
+                let allow_ocr = priority == JobPriority::VisibleText || session.page_count() <= 30;
+                let ocr_mode = if priority == JobPriority::VisibleText {
+                    OcrMode::Accurate
+                } else {
+                    OcrMode::Fast
+                };
+                match session.extract_page_text_with_options(page, allow_ocr, ocr_mode) {
                     Ok(text) => Some(SchedulerEvent::TextReady { doc_id, page, text }),
                     Err(e) => Some(SchedulerEvent::Error {
                         job: key,

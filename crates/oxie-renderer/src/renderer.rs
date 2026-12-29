@@ -42,30 +42,18 @@ struct ViewportUniforms {
 pub struct PageCard {
     pub rect: [f32; 4], // x, y, w, h in logical viewport points
     pub fill_color: [f32; 4],
-    pub shadow_color: [f32; 4],
-    pub shadow_radius: f32,
-    pub corner_radius: f32,
-    pub _pad0: f32,
-    pub _pad1: f32,
 }
 
 impl PageCard {
+    /// Blank paper, in the color that white has on the page once it is drawn.
     pub fn for_theme(rect: [f32; 4], theme: ReadingTheme) -> Self {
-        let (fill_color, shadow_color, shadow_radius) = match theme {
-            ReadingTheme::Normal => ([1.0, 1.0, 1.0, 1.0], [0.05, 0.08, 0.14, 0.14], 18.0),
-            ReadingTheme::SmartDark => ([0.11, 0.114, 0.125, 1.0], [0.0, 0.0, 0.0, 0.55], 16.0),
-            ReadingTheme::Sepia => ([0.96, 0.93, 0.86, 1.0], [0.22, 0.16, 0.08, 0.22], 16.0),
-            ReadingTheme::HighContrast => ([0.05, 0.05, 0.05, 1.0], [0.0, 0.0, 0.0, 0.65], 16.0),
+        let fill_color = match theme {
+            ReadingTheme::Normal => [1.0, 1.0, 1.0, 1.0],
+            ReadingTheme::SmartDark => [0.11, 0.11, 0.11, 1.0],
+            ReadingTheme::Sepia => [0.967, 0.937, 0.867, 1.0],
+            ReadingTheme::HighContrast => [0.05, 0.05, 0.05, 1.0],
         };
-        Self {
-            rect,
-            fill_color,
-            shadow_color,
-            shadow_radius,
-            corner_radius: 3.0,
-            _pad0: 0.0,
-            _pad1: 0.0,
-        }
+        Self { rect, fill_color }
     }
 }
 
@@ -143,7 +131,7 @@ impl MetalRenderer {
             .newLibraryWithSource_options_error(&source, None)
             .map_err(|e| RenderError::Shader(e.localizedDescription().to_string()))?;
 
-        let card_pipeline = make_pipeline(&device, &library, "vs_page_card", "fs_page_card", true)?;
+        let card_pipeline = make_pipeline(&device, &library, "vs_page_card", "fs_page_card", false)?;
         let tile_pipeline = make_pipeline(&device, &library, "vs_tile", "fs_tile", true)?;
         let overlay_pipeline = make_pipeline(&device, &library, "vs_overlay", "fs_overlay", true)?;
 
@@ -266,7 +254,7 @@ impl MetalRenderer {
             pad: [0.0, 0.0],
         };
 
-        // Pass 1: Page cards & shadows.
+        // Pass 1: Blank pages.
         if !scene.cards.is_empty() {
             encoder.setRenderPipelineState(&self.card_pipeline);
             set_bytes(&encoder, 0, &[uniforms]);
@@ -319,34 +307,15 @@ impl MetalRenderer {
     }
 }
 
+/// The plain surface behind the pages.
 fn canvas_clear_color(theme: ReadingTheme) -> MTLClearColor {
-    match theme {
-        // Airy cool light workspace background inspired by Dropbox Preview.
-        ReadingTheme::Normal => MTLClearColor {
-            red: 0.961,
-            green: 0.965,
-            blue: 0.973,
-            alpha: 1.0,
-        },
-        ReadingTheme::SmartDark => MTLClearColor {
-            red: 0.08,
-            green: 0.085,
-            blue: 0.095,
-            alpha: 1.0,
-        },
-        ReadingTheme::Sepia => MTLClearColor {
-            red: 0.87,
-            green: 0.83,
-            blue: 0.75,
-            alpha: 1.0,
-        },
-        ReadingTheme::HighContrast => MTLClearColor {
-            red: 0.02,
-            green: 0.02,
-            blue: 0.02,
-            alpha: 1.0,
-        },
-    }
+    let [red, green, blue] = match theme {
+        ReadingTheme::Normal => [0.925, 0.925, 0.93],
+        ReadingTheme::SmartDark => [0.055, 0.055, 0.06],
+        ReadingTheme::Sepia => [0.885, 0.85, 0.775],
+        ReadingTheme::HighContrast => [0.16, 0.16, 0.16],
+    };
+    MTLClearColor { red, green, blue, alpha: 1.0 }
 }
 
 fn make_pipeline(

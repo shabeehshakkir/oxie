@@ -229,6 +229,78 @@ define_class!(
             self.apply_context_mark(None);
         }
 
+        #[unsafe(method(copyTableCsv:))]
+        fn copy_table_csv(&self, _sender: Option<&NSMenuItem>) {
+            self.copy_table_at_last_click(oxie_core::TableFormat::Csv, "Copied table as CSV");
+        }
+
+        #[unsafe(method(copyTableTsv:))]
+        fn copy_table_tsv(&self, _sender: Option<&NSMenuItem>) {
+            self.copy_table_at_last_click(oxie_core::TableFormat::Tsv, "Copied table for Excel (TSV)");
+        }
+
+        #[unsafe(method(copyTableMarkdown:))]
+        fn copy_table_markdown(&self, _sender: Option<&NSMenuItem>) {
+            self.copy_table_at_last_click(oxie_core::TableFormat::Markdown, "Copied table as Markdown");
+        }
+
+        #[unsafe(method(redactSelection:))]
+        fn redact_selection(&self, _sender: Option<&NSMenuItem>) {
+            let Some(rc) = self.ivars().state.borrow().clone() else {
+                return;
+            };
+            let regions: Vec<oxie_core::RedactionRegion> = {
+                let st = rc.borrow();
+                let Some(sel) = st.selection else {
+                    return;
+                };
+                let ((p_start, c_start), (p_end, c_end)) = sel.ordered();
+                let mut out = Vec::new();
+                for p in p_start.0..=p_end.0 {
+                    let page = PageIndex::new(p);
+                    let Some(text) = st.search_index.page_text(page) else {
+                        continue;
+                    };
+                    let lo = if p == p_start.0 { c_start } else { 0 };
+                    let hi = if p == p_end.0 {
+                        c_end.min(text.chars.len())
+                    } else {
+                        text.chars.len()
+                    };
+                    if lo >= hi {
+                        continue;
+                    }
+                    let rects: Vec<PageRect> = text.chars[lo..hi]
+                        .iter()
+                        .filter(|c| !c.ch.is_control() && c.rect.width > 0.0 && c.rect.height > 0.0)
+                        .map(|c| c.rect)
+                        .collect();
+                    for rect in oxie_core::coalesce_line_rects(&rects) {
+                        out.push(oxie_core::RedactionRegion { page, rect });
+                    }
+                }
+                out
+            };
+            if regions.is_empty() {
+                return;
+            }
+            let mtm = MainThreadMarker::from(self);
+            let alert = objc2_app_kit::NSAlert::new(mtm);
+            alert.setAlertStyle(objc2_app_kit::NSAlertStyle::Critical);
+            alert.setMessageText(&NSString::from_str("Redact Selection?"));
+            alert.setInformativeText(&NSString::from_str(
+                "The selected text is blacked out and removed from the file. Saving makes this permanent. Until then you can undo it.",
+            ));
+            alert.addButtonWithTitle(&NSString::from_str("Redact"));
+            alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+            if alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
+                && let Ok(mut st) = rc.try_borrow_mut()
+            {
+                st.selection = None;
+                st.submit_command(DocumentCommand::RedactRegions { regions });
+            }
+        }
+
         #[unsafe(method(wantsLayer))]
         fn wants_layer(&self) -> bool {
             true
@@ -269,15 +341,26 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
             self.sync_drawable_size();
             if let Some(rc) = self.ivars().state.borrow().as_ref() {
-                let mut st = rc.borrow_mut();
-                st.viewport.viewport_width = new_size.width as f32;
-                st.viewport.viewport_height = new_size.height as f32;
-                let layout = st.layout.clone();
-                st.viewport.clamp_scroll(&layout);
-                st.bump_and_request();
+                rc.borrow_mut().bump_and_request();
             }
             self.render_now();
             self.notify_change();
+        }
+
+        /// Moved to a screen with finer or coarser pixels.
+        #[unsafe(method(viewDidChangeBackingProperties))]
+        fn did_change_backing(&self) {
+            let _: () = unsafe { msg_send![super(self), viewDidChangeBackingProperties] };
+            let scale = self.window().map(|w| w.backingScaleFactor() as f32);
+            let Some(rc) = self.ivars().state.borrow().clone() else {
+                return;
+            };
+            if scale.is_none_or(|s| rc.borrow().viewport.backing_scale == s) {
+                return;
+            }
+            self.sync_drawable_size();
+            rc.borrow_mut().bump_and_request();
+            self.render_now();
         }
 
         #[unsafe(method(scrollWheel:))]
@@ -1073,6 +1156,26 @@ define_class!(
                     menu.addItem(&NSMenuItem::separatorItem(mtm));
                 }
 
+                let on_table = {
+                    let st = rc.borrow();
+                    st.screen_to_page_point(loc).is_some_and(|(page, ppt)| {
+                        st.form_layouts.get(&page).is_some_and(|fl| {
+                            oxie_core::extract_table_at_point(
+                                fl,
+                                st.search_index.page_text(page),
+                                ppt,
+                            )
+                            .is_some()
+                        })
+                    })
+                };
+                if on_table {
+                    add_self("Copy Table as CSV", sel!(copyTableCsv:));
+                    add_self("Copy Table for Excel (TSV)", sel!(copyTableTsv:));
+                    add_self("Copy Table as Markdown", sel!(copyTableMarkdown:));
+                    menu.addItem(&NSMenuItem::separatorItem(mtm));
+                }
+
                 if let Some(ref txt) = selected {
                     let active_color = rc.borrow().active_highlight_color;
                     let short: String = txt.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
@@ -1127,6 +1230,7 @@ define_class!(
                     add("Copy Clean Text", sel!(copySelection:));
                     add("Copy Exact Text", sel!(copyExactSelection:));
                     add("Search in Document", sel!(useSelectionForFind:));
+                    add_self("Redact Selection...", sel!(redactSelection:));
                     menu.addItem(&NSMenuItem::separatorItem(mtm));
                 }
 
@@ -1134,8 +1238,8 @@ define_class!(
                 add("Toggle Reading Ruler", sel!(toggleReadingRuler:));
                 add("Toggle Hand Tool", sel!(toggleHandTool:));
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
-                add("Rotate Clockwise", sel!(rotateClockwise:));
-                add("Rotate Counter-Clockwise", sel!(rotateCounterClockwise:));
+                add("Rotate View Right", sel!(rotateClockwise:));
+                add("Rotate View Left", sel!(rotateCounterClockwise:));
                 menu.addItem(&NSMenuItem::separatorItem(mtm));
                 add("Fit Width", sel!(fitWidth:));
                 add("Fit Page", sel!(fitPage:));
@@ -1258,6 +1362,34 @@ impl OxiePdfView {
 
         view.sync_drawable_size();
         view
+    }
+
+    fn copy_table_at_last_click(&self, format: oxie_core::TableFormat, flash: &str) {
+        let Some(rc) = self.ivars().state.borrow().clone() else {
+            return;
+        };
+        let loc = self.ivars().last_click_pt.get();
+        let formatted = {
+            let st = rc.borrow();
+            let Some((page, ppt)) = st.screen_to_page_point(loc) else {
+                return;
+            };
+            let Some(fl) = st.form_layouts.get(&page) else {
+                return;
+            };
+            oxie_core::extract_table_at_point(fl, st.search_index.page_text(page), ppt)
+                .map(|tbl| oxie_core::format_table(&tbl, format))
+        };
+        if let Some(text) = formatted {
+            write_pasteboard(&text);
+            if let Ok(mut st) = rc.try_borrow_mut() {
+                st.status_flash = Some(flash.to_string());
+                st.status_dirty = true;
+            }
+            if let Some(cb) = self.ivars().on_state_change.borrow().as_ref() {
+                cb();
+            }
+        }
     }
 
     fn apply_context_mark(&self, style: Option<CheckStyle>) {
@@ -2260,10 +2392,9 @@ impl OxiePdfView {
             ));
         }
         if let Some(rc) = self.ivars().state.borrow().as_ref() {
-            let mut st = rc.borrow_mut();
+            let st = &mut *rc.borrow_mut();
             st.viewport.backing_scale = scale as f32;
-            st.viewport.viewport_width = bounds.size.width.max(1.0) as f32;
-            st.viewport.viewport_height = bounds.size.height.max(1.0) as f32;
+            st.viewport.resize(bounds.size.width.max(1.0) as f32, bounds.size.height.max(1.0) as f32, &st.layout);
         }
     }
 

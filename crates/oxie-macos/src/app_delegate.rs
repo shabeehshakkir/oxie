@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use block2::RcBlock;
@@ -9,15 +9,16 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSMenuItem, NSWindowOcclusionState,
-    NSModalResponseOK, NSOpenPanel, NSTextField, NSTextView, NSWindow, NSWindowDelegate,
+    NSModalResponseOK, NSOpenPanel, NSSecureTextField, NSTextField, NSTextView, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSRect, NSString, NSURL,
 };
-use oxie_core::{LayoutMode, PageIndex, ReadingTheme};
+use oxie_core::{EngineError, LayoutMode, PageIndex, ReadingTheme};
 use tracing::info;
 
 use crate::menus::build_main_menu;
+use crate::library_window;
 use crate::recent;
 use crate::state::{AfterSave, ToolGroup, SharedGraphics, SharedGraphicsHandle};
 use crate::welcome::WelcomeWindow;
@@ -130,6 +131,8 @@ define_class!(
 
         #[unsafe(method(applicationShouldTerminate:))]
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            // Quitting does not close the windows one by one.
+            self.save_reading_states();
             self.confirm_quit()
         }
 
@@ -160,6 +163,11 @@ define_class!(
             self.show_welcome(MainThreadMarker::from(self));
         }
 
+        #[unsafe(method(showLibrary:))]
+        fn action_show_library(&self, _sender: Option<&AnyObject>) {
+            self.show_library(MainThreadMarker::from(self));
+        }
+
         #[unsafe(method(showAbout:))]
         fn action_about(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
@@ -181,6 +189,10 @@ define_class!(
         fn action_copy(&self, _sender: Option<&AnyObject>) {
             if let Some(tv) = self.focused_text() {
                 unsafe { tv.copy(None) };
+                return;
+            }
+            if let Some(library) = library_window::focused() {
+                library.copy_selection();
                 return;
             }
             if let Some(c) = self.active_controller() {
@@ -404,6 +416,120 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toolsAddBlankPages:))]
+        fn action_tools_add_blank(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_add_blank_pages(&c);
+            }
+        }
+
+        #[unsafe(method(toolsOrganizePages:))]
+        fn action_tools_organize(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller()
+                && let Ok(mut ctrl) = c.try_borrow_mut()
+            {
+                ctrl.toggle_organizer();
+            }
+        }
+
+        #[unsafe(method(toolsCropMargins:))]
+        fn action_tools_crop(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_crop_margins(&c, None);
+            }
+        }
+
+        #[unsafe(method(toolsRecognizeOcr:))]
+        fn action_tools_ocr(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_recognize_text_ocr(&c);
+            }
+        }
+
+        #[unsafe(method(toolsComparePdf:))]
+        fn action_tools_compare(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_compare_pdf(&c);
+            }
+        }
+
+        #[unsafe(method(toolsRedactText:))]
+        fn action_tools_redact(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                c.borrow_mut().open_redact_panel();
+            }
+        }
+
+        #[unsafe(method(toolsScrubMetadata:))]
+        fn action_tools_scrub(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_scrub_metadata(&c);
+            }
+        }
+
+        #[unsafe(method(toolsEncryptPdf:))]
+        fn action_tools_encrypt(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_encrypt_pdf(&c);
+            }
+        }
+
+        #[unsafe(method(toolsInsertPdfPages:))]
+        fn action_tools_insert_pdf(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_insert_pdf_pages(&c);
+            }
+        }
+
+        #[unsafe(method(toolsInsertImages:))]
+        fn action_tools_insert_images(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_insert_images(&c);
+            }
+        }
+
+        #[unsafe(method(toolsAppendPdfs:))]
+        fn action_tools_append_pdfs(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_append_pdfs(&c);
+            }
+        }
+
+        #[unsafe(method(toolsMergePdfs:))]
+        fn action_tools_merge_pdfs(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            let Some(shared) = self.ivars().shared.borrow().clone() else {
+                return;
+            };
+            let self_ptr = self as *const Self as usize;
+            crate::tools::prompt_merge_pdfs_new_file(mtm, &shared, move |merged_path| {
+                // SAFETY: Runs on main thread while delegate lives for the app lifetime.
+                let delegate = unsafe { &*(self_ptr as *const Self) };
+                delegate.open_file_path(MainThreadMarker::from(delegate), merged_path);
+            });
+        }
+
+        #[unsafe(method(toolsSplitPdf:))]
+        fn action_tools_split_pdf(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_split_pdf(&c);
+            }
+        }
+
+        #[unsafe(method(toolsConvertToWord:))]
+        fn action_tools_convert_word(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_convert_to_word(&c);
+            }
+        }
+
+        #[unsafe(method(toolsExportPlainText:))]
+        fn action_tools_export_txt(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::tools::prompt_export_plain_text(&c);
+            }
+        }
+
         #[unsafe(method(exportNotesMarkdown:))]
         fn action_export_notes(&self, _sender: Option<&AnyObject>) {
             let mtm = MainThreadMarker::from(self);
@@ -474,6 +600,10 @@ define_class!(
                 unsafe { tv.selectAll(None) };
                 return;
             }
+            if let Some(library) = library_window::focused() {
+                library.select_all();
+                return;
+            }
             if let Some(c) = self.active_controller() {
                 c.borrow_mut().select_all();
             }
@@ -481,6 +611,10 @@ define_class!(
 
         #[unsafe(method(toggleFind:))]
         fn action_toggle_find(&self, _sender: Option<&AnyObject>) {
+            if let Some(library) = library_window::focused() {
+                library.focus_search();
+                return;
+            }
             if let Some(c) = self.active_controller() {
                 c.borrow_mut().toggle_find();
             }
@@ -727,6 +861,13 @@ define_class!(
                 return;
             };
             let closing_ptr = Retained::as_ptr(&obj) as usize;
+            for c in self.ivars().windows.borrow().iter() {
+                if let Ok(c) = c.try_borrow()
+                    && Retained::as_ptr(&c.window) as usize == closing_ptr
+                {
+                    c.close_redact_panel();
+                }
+            }
             let removed = {
                 let mut list = self.ivars().windows.borrow_mut();
                 let before = list.len();
@@ -878,21 +1019,84 @@ impl OxieAppDelegate {
         let self_ptr = self as *const Self as usize;
         let w = WelcomeWindow::new(
             mtm,
-            Box::new(move |p| {
-                let delegate = unsafe { &*(self_ptr as *const Self) };
-                delegate.open_file_path(MainThreadMarker::from(delegate), p);
-            }),
-            Box::new(move || {
-                let delegate = unsafe { &*(self_ptr as *const Self) };
-                delegate.open_panel(MainThreadMarker::from(delegate));
-            }),
-            Box::new(move |p| {
+            Rc::new(move |p| {
                 let delegate = unsafe { &*(self_ptr as *const Self) };
                 delegate.open_file_path(MainThreadMarker::from(delegate), p);
             }),
         );
         w.show();
         *slot = Some(w);
+    }
+
+    fn show_library(&self, mtm: MainThreadMarker) {
+        let Some(shared) = self.ivars().shared.borrow().clone() else {
+            return;
+        };
+        let self_ptr = self as *const Self as usize;
+        // SAFETY: The delegate lives as long as the app, and these run on the main thread.
+        let delegate = move || unsafe { &*(self_ptr as *const Self) };
+        let engine = shared.borrow().pdf_engine.clone();
+        library_window::show(
+            mtm,
+            engine,
+            Rc::new(move |p, place| {
+                delegate().open_file_path(MainThreadMarker::from(delegate()), p.clone());
+                if let (Some(place), Some(c)) = (place, delegate().window_showing(&p)) {
+                    c.borrow_mut().show_place(&place);
+                }
+            }),
+            Box::new(move || delegate().save_reading_states()),
+            Box::new(move || delegate().open_notes()),
+        );
+        if let Some(w) = self.ivars().welcome.borrow().as_ref() {
+            w.hide();
+        }
+    }
+
+    fn save_reading_states(&self) {
+        // The one in front goes last, which makes it the most recent.
+        let order = NSApplication::sharedApplication(MainThreadMarker::from(self)).orderedWindows();
+        let mut windows = self.ivars().windows.borrow().clone();
+        windows.sort_by_key(|c| {
+            let place = c.try_borrow().ok().and_then(|c| order.iter().position(|w| w == c.window));
+            std::cmp::Reverse(place.unwrap_or(usize::MAX))
+        });
+        for c in &windows {
+            if let Ok(c) = c.try_borrow()
+                && let Ok(state) = c.state.try_borrow()
+            {
+                state.save_reading_state();
+            }
+        }
+    }
+
+    /// Bring forward the window that already shows `path`.
+    fn show_if_open(&self, path: &Path) -> bool {
+        let window = self.window_showing(path).map(|c| c.borrow().window.clone());
+        if let Some(window) = &window {
+            window.makeKeyAndOrderFront(None);
+        }
+        window.is_some()
+    }
+
+    fn window_showing(&self, path: &Path) -> Option<Rc<RefCell<OxieWindowController>>> {
+        let same = |p: &Path| std::fs::canonicalize(p).ok();
+        let wanted = same(path)?;
+        let windows = self.ivars().windows.borrow();
+        let shows = |c: &&Rc<RefCell<OxieWindowController>>| {
+            let shown = c.try_borrow().ok().and_then(|c| Some(c.state.try_borrow().ok()?.path.clone()));
+            shown.and_then(|p| same(&p)).is_some_and(|p| p == wanted)
+        };
+        windows.iter().find(shows).cloned()
+    }
+
+    fn open_notes(&self) -> Vec<(PathBuf, Vec<crate::library_text::Note>)> {
+        let notes = |c: &Rc<RefCell<OxieWindowController>>| {
+            let c = c.try_borrow().ok()?;
+            let state = c.state.try_borrow().ok()?;
+            Some((state.path.clone(), state.notes_for_library()?))
+        };
+        self.ivars().windows.borrow().iter().filter_map(notes).collect()
     }
 
     fn show_goto_dialog(&self, mtm: MainThreadMarker) {
@@ -973,10 +1177,16 @@ impl OxieAppDelegate {
     }
 
     fn active_controller(&self) -> Option<Rc<RefCell<OxieWindowController>>> {
+        // Commands for a document must not reach one behind the library.
+        if library_window::focused().is_some() {
+            return None;
+        }
         let mtm = MainThreadMarker::from(self);
         let app = NSApplication::sharedApplication(mtm);
         let key = app.keyWindow();
         let list = self.ivars().windows.borrow();
+        // A panel acts for the window it belongs to.
+        let key = key.map(|w| w.parentWindow().unwrap_or(w));
         if let Some(ref kw) = key
             && let Some(found) = list
                 .iter()
@@ -1009,8 +1219,14 @@ impl OxieAppDelegate {
         let Some(shared) = self.ivars().shared.borrow().clone() else {
             return;
         };
+        if self.show_if_open(&path) {
+            if let Some(w) = self.ivars().welcome.borrow().as_ref() {
+                w.hide();
+            }
+            return;
+        }
         let self_ptr = self as *const Self as usize;
-        let callbacks = WindowCallbacks {
+        let callbacks = || WindowCallbacks {
             on_open_url: Rc::new(move |p| {
                 let delegate = unsafe { &*(self_ptr as *const Self) };
                 delegate.open_file_path(MainThreadMarker::from(delegate), p);
@@ -1025,7 +1241,17 @@ impl OxieAppDelegate {
             }),
         };
 
-        match OxieWindowController::open(mtm, shared, &path, callbacks) {
+        let mut password: Option<String> = None;
+        let opened = loop {
+            match OxieWindowController::open(mtm, shared.clone(), &path, password.as_deref(), callbacks()) {
+                Err(EngineError::PasswordRequired) => match ask_for_password(mtm, &path, password.is_some()) {
+                    Some(typed) => password = Some(typed),
+                    None => return,
+                },
+                result => break result,
+            }
+        };
+        match opened {
             Ok(ctrl) => {
                 recent::record_recent(&path);
                 if let Some(w) = self.ivars().welcome.borrow().as_ref() {
@@ -1051,10 +1277,33 @@ impl OxieAppDelegate {
                 self.sync_all_windows_chrome_soon();
             }
             Err(err) => {
-                show_error_alert(mtm, "Could Not Open PDF", &err);
+                show_error_alert(mtm, "Could Not Open PDF", &format!("Could not open {}: {err}", path.display()));
             }
         }
     }
+}
+
+fn ask_for_password(mtm: MainThreadMarker, path: &Path, again: bool) -> Option<String> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(&format!("“{name}” is protected")));
+    alert.setInformativeText(&NSString::from_str(if again {
+        "That password didn’t work. Try again."
+    } else {
+        "Enter its password to open it."
+    }));
+    alert.addButtonWithTitle(&NSString::from_str("Open"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    let field = NSSecureTextField::initWithFrame(
+        mtm.alloc(),
+        NSRect::new(
+            objc2_foundation::NSPoint::new(0.0, 0.0),
+            objc2_foundation::NSSize::new(240.0, 24.0),
+        ),
+    );
+    alert.setAccessoryView(Some(&field));
+    alert.window().setInitialFirstResponder(Some(&field));
+    (alert.runModal() == NSAlertFirstButtonReturn).then(|| field.stringValue().to_string())
 }
 
 fn show_error_alert(mtm: MainThreadMarker, title: &str, detail: &str) {
