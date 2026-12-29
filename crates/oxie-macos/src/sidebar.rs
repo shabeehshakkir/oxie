@@ -615,7 +615,7 @@ impl SidebarHandler {
             (TAB_SEARCH, &iv.search_scroll),
         ] {
             if let Some(v) = slot.borrow().as_ref() {
-                v.setHidden(sel != tab);
+                crate::motion::set_shown(v, sel == tab);
             }
         }
         self.update_empty_state();
@@ -646,7 +646,7 @@ impl SidebarHandler {
             }),
             _ => None,
         };
-        empty.view.setHidden(message.is_none());
+        crate::motion::set_shown(&empty.view, message.is_some());
         if let Some((symbol, title, body)) = message {
             empty.icon.setImage(sf_symbol_sized(symbol, title, 26.0, 0.0).as_deref());
             empty.title.setStringValue(&NSString::from_str(title));

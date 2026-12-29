@@ -65,13 +65,17 @@ jobs:
           rustup default stable
       - run: ./scripts/bundle-macos.sh --universal
       - run: ./scripts/make-dmg.sh
+      - name: Sign the update
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: ./scripts/make-appcast.sh
       - name: Publish
         run: |
           cat > notes.md <<'EOF'
           Runs on macOS 13 or later, on Apple silicon and Intel Macs.
 
-          Open the disk image and drag Oxie to Applications. This build is not notarized by Apple, so macOS stops it the first time: open System Settings › Privacy & Security, scroll down and choose Open Anyway.
+          Open the disk image and drag Oxie to Applications. This build is not notarized by Apple, so macOS stops it the first time: open System Settings › Privacy & Security, scroll down and choose Open Anyway. After that, Oxie updates itself.
 
           EOF
-          gh release create "v$VERSION" "dist/Oxie-$VERSION.dmg" "dist/Oxie-$VERSION.dmg.sha256" \
+          gh release create "v$VERSION" "dist/Oxie-$VERSION.dmg" "dist/Oxie-$VERSION.dmg.sha256" dist/appcast.xml \
             --target "$GITHUB_SHA" --title "Oxie $VERSION" --notes-file notes.md --generate-notes

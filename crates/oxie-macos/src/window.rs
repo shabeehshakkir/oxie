@@ -8,6 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel};
 use objc2_app_kit::{
+    NSAnimatablePropertyContainer,
     NSAlert, NSAlertStyle, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
     NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSSplitViewController,
     NSSplitViewItem, NSToolbar, NSToolbarDisplayMode, NSView, NSViewController,
@@ -25,6 +26,7 @@ use crate::highlight_bar::{
 };
 use crate::hud::{FloatingHud, HudCallbacks, NextVolume};
 use crate::inspector::InspectorPanel;
+use crate::motion::set_shown;
 use crate::notes::NoteRef;
 use crate::redact_panel::RedactPanel;
 use crate::organizer::{OrganizerCallbacks, PageOrganizerView};
@@ -678,7 +680,7 @@ impl OxieWindowController {
                     if let Some(rc) = wh_srch_n.borrow().upgrade() {
                         let mut c = rc.borrow_mut();
                         c.find_visible = true;
-                        c.search_bar.view.setHidden(false);
+                        set_shown(&c.search_bar.view, true);
                         c.sync_top_chrome();
                         c.search_bar.field.setStringValue(&NSString::from_str(&term));
                         c.set_search_query(&term);
@@ -1059,7 +1061,7 @@ impl OxieWindowController {
     /// Open the find bar and put the cursor in it, picking up the last search.
     pub fn show_find(&mut self) {
         self.find_visible = true;
-        self.search_bar.view.setHidden(false);
+        set_shown(&self.search_bar.view, true);
         self.sync_top_chrome();
         let last = self.search_bar.field.stringValue().to_string();
         if !last.is_empty() && self.state.borrow().search_query != last {
@@ -1070,7 +1072,7 @@ impl OxieWindowController {
 
     pub fn hide_find(&mut self) {
         self.find_visible = false;
-        self.search_bar.view.setHidden(true);
+        set_shown(&self.search_bar.view, false);
         self.sync_top_chrome();
         self.state.borrow_mut().set_search_query("");
         self.sidebar.reload_search();
@@ -1091,6 +1093,41 @@ impl OxieWindowController {
         self.refresh_status();
     }
 
+    /// Let the name be edited where it is shown.
+    pub fn ask_for_name(this: &Rc<RefCell<Self>>) {
+        let c = this.borrow();
+        let (name, original) = {
+            let st = c.state.borrow();
+            (st.title.clone(), st.original_title())
+        };
+        let weak = Rc::downgrade(this);
+        let done = move |name: String| {
+            if let Some(c) = weak.upgrade() {
+                c.borrow().rename(name);
+            }
+        };
+        crate::rename::ask(&c.window, &name, &original, Box::new(done));
+    }
+
+    fn rename(&self, name: String) {
+        let title = {
+            let mut st = self.state.borrow_mut();
+            let original = st.original_title();
+            let own = !name.is_empty() && name != original;
+            st.title = if own { name } else { original };
+            crate::library::edit(|l| {
+                if own {
+                    l.titles.insert(st.path.clone(), st.title.clone());
+                } else {
+                    l.titles.remove(&st.path);
+                }
+            });
+            st.title.clone()
+        };
+        self.window.setTitle(&NSString::from_str(&title));
+        crate::library_window::refresh();
+    }
+
     /// Go to a place that was picked in the library, and mark what was searched for there.
     pub fn show_place(&mut self, place: &crate::library_list::Place) {
         self.jump_to_page(place.page);
@@ -1101,7 +1138,7 @@ impl OxieWindowController {
         let Some(query) = &place.find else { return };
         let page = place.page;
         self.find_visible = true;
-        self.search_bar.view.setHidden(false);
+        set_shown(&self.search_bar.view, true);
         self.search_bar.field.setStringValue(&NSString::from_str(query));
         self.sync_top_chrome();
         self.sidebar.begin_search();
@@ -1129,7 +1166,7 @@ impl OxieWindowController {
             return;
         }
         self.find_visible = true;
-        self.search_bar.view.setHidden(false);
+        set_shown(&self.search_bar.view, true);
         self.sync_top_chrome();
         self.search_bar.field.setStringValue(&NSString::from_str(&query));
         self.set_search_query(&query);
@@ -1191,24 +1228,24 @@ impl OxieWindowController {
         if let Some(sidebar) = self.split_vc.splitViewItems().firstObject() {
             if open && !self.organizer.is_open() {
                 self.organizer_hid_sidebar = !sidebar.isCollapsed();
-                sidebar.setCollapsed(true);
+                sidebar.animator().setCollapsed(true);
             } else if !open && std::mem::take(&mut self.organizer_hid_sidebar) {
-                sidebar.setCollapsed(false);
+                sidebar.animator().setCollapsed(false);
             }
         }
         if open {
             self.diff_view.hide();
             self.close_highlight_bar();
             self.find_visible = false;
-            self.search_bar.view.setHidden(true);
-            self.hud.view.setHidden(true);
+            set_shown(&self.search_bar.view, false);
+            set_shown(&self.hud.view, false);
             self.organizer.prepare_open();
-            self.organizer.view.setHidden(false);
+            set_shown(&self.organizer.view, true);
             self.sync_top_chrome();
             let _ = self.window.makeFirstResponder(Some(&self.organizer.grid));
         } else {
-            self.organizer.view.setHidden(true);
-            self.hud.view.setHidden(false);
+            set_shown(&self.organizer.view, false);
+            set_shown(&self.hud.view, true);
             self.pdf_view.render_now();
             let _ = self.window.makeFirstResponder(Some(&self.pdf_view));
         }
@@ -1221,8 +1258,8 @@ impl OxieWindowController {
             self.set_organizer_open(false);
         }
         self.find_visible = false;
-        self.search_bar.view.setHidden(true);
-        self.hud.view.setHidden(true);
+        set_shown(&self.search_bar.view, false);
+        set_shown(&self.hud.view, false);
         self.diff_view.show_diff(data);
         self.sync_top_chrome();
         let _ = self.window.makeFirstResponder(Some(&self.diff_view.canvas));
@@ -1231,7 +1268,7 @@ impl OxieWindowController {
 
     pub fn close_diff_view(&mut self) {
         self.diff_view.hide();
-        self.hud.view.setHidden(false);
+        set_shown(&self.hud.view, true);
         self.pdf_view.render_now();
         let _ = self.window.makeFirstResponder(Some(&self.pdf_view));
         self.refresh_status();

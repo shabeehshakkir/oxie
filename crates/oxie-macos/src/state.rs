@@ -381,15 +381,8 @@ impl DocumentTabState {
         };
 
         let meta = session.metadata().clone();
-        let title = meta
-            .title
-            .clone()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                path.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "Untitled.pdf".to_string())
-            });
+        let title = crate::library::read(|l| l.titles.get(path).cloned())
+            .unwrap_or_else(|| original_title(&meta, path));
         let page_sizes = session.page_sizes().to_vec();
         let outline = session.outline().to_vec();
 
@@ -631,6 +624,10 @@ impl DocumentTabState {
 
     pub fn submit_redo(&mut self) {
         self.scheduler.submit(SchedulerRequest::Redo);
+    }
+
+    pub fn original_title(&self) -> String {
+        original_title(&self.metadata, &self.path)
     }
 
     pub fn submit_save(&mut self, mode: SaveMode) {
@@ -2037,4 +2034,11 @@ pub(crate) fn bgra_to_nsimage(size: PixelSize, bgra: &[u8]) -> Option<Retained<N
     );
     img.addRepresentation(&rep);
     Some(img)
+}
+
+/// The title stored in the PDF, or else the name of the file.
+fn original_title(meta: &DocumentMetadata, path: &Path) -> String {
+    meta.title.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        path.file_name().map_or_else(|| "Untitled.pdf".to_string(), |n| n.to_string_lossy().to_string())
+    })
 }

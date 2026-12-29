@@ -21,6 +21,8 @@ elif [[ ! -f "${PDFIUM_DYLIB}" ]]; then
   "${ROOT_DIR}/scripts/fetch-pdfium.sh"
 fi
 
+"${ROOT_DIR}/scripts/fetch-sparkle.sh"
+
 echo "Building oxie-macos ${VERSION} (release)..."
 BUILD=(cargo build --release --locked -p oxie-macos --manifest-path "${ROOT_DIR}/Cargo.toml")
 BINARIES=("${ROOT_DIR}/target/release/oxie")
@@ -46,10 +48,20 @@ cp -R "${ROOT_DIR}/vendor/pdfium/licenses/." "${CONTENTS}/Resources/Licenses/"
 echo "Generating Oxie.icns..."
 python3 "${ROOT_DIR}/scripts/make-icon.py" "${CONTENTS}/Resources/Oxie.icns"
 
+# Sparkle's services are only for sandboxed apps.
+SPARKLE="${CONTENTS}/Frameworks/Sparkle.framework"
+ditto "${ROOT_DIR}/vendor/sparkle/Sparkle.framework" "${SPARKLE}"
+rm -rf "${SPARKLE}/XPCServices" "${SPARKLE}/Versions/B/"{XPCServices,Headers,PrivateHeaders,Modules} \
+  "${SPARKLE}/"{Headers,PrivateHeaders,Modules}
+cp "${ROOT_DIR}/vendor/sparkle/LICENSE" "${CONTENTS}/Resources/Licenses/Sparkle.txt"
+
 install_name_tool -id @rpath/libpdfium.dylib "${CONTENTS}/Frameworks/libpdfium.dylib"
 
 echo "Ad-hoc signing Oxie.app..."
-codesign --force --deep --sign - "${APP_DIR}"
+for part in "${SPARKLE}/Versions/B/Autoupdate" "${SPARKLE}/Versions/B/Updater.app" "${SPARKLE}" \
+  "${CONTENTS}/Frameworks/libpdfium.dylib" "${APP_DIR}"; do
+  codesign --force --sign - "${part}"
+done
 
 echo "Verifying binary links..."
 otool -L "${CONTENTS}/MacOS/oxie"

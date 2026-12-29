@@ -59,6 +59,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSToolbar",
     "NSToolbarItem",
     "NSSearchToolbarItem",
+    "NSTitlebarAccessoryViewController",
     "NSPathControl",
     "NSPathControlItem",
     "NSPathCell",
@@ -101,6 +102,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSPanel",
     "NSAlert",
     "NSWorkspace",
+    "NSAnimation",
     "NSDragging",
     "NSGraphics",
     "NSGraphicsContext",
@@ -134,7 +136,7 @@ objc2-app-kit = { workspace = true, features = [
     "NSText",
     "NSTextView",
 ] }
-objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer"] }
+objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer", "CAAnimation", "CAMediaTiming"] }
 objc2-metal = { workspace = true, features = ["MTLDevice", "MTLPixelFormat", "MTLTexture"] }
 objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFBase", "CFString", "CFArray", "CFDictionary", "CFAttributedString"] }
 objc2-core-graphics = { workspace = true, features = ["CGGeometry", "CGColor", "CGPath", "CGAffineTransform", "CGFont"] }

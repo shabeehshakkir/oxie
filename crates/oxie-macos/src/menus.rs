@@ -12,6 +12,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     let app_item = NSMenuItem::new(mtm);
     let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Oxie"));
     add_item(mtm, &app_menu, "About Oxie", Some(sel!(showAbout:)), "");
+    crate::updates::start(mtm, &app_menu, 1);
     add_item(
         mtm,
         &app_menu,
@@ -72,6 +73,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
         "s",
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
+    add_item(mtm, &file_menu, "Rename...", Some(sel!(renameDocument:)), "");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_export_group(mtm, &file_menu);
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));

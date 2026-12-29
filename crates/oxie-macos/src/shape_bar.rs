@@ -172,7 +172,7 @@ impl ShapeBar {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        self.view.setHidden(!visible);
+        crate::motion::set_shown(&self.view, visible);
     }
 
     pub fn reposition(&self, container_width: f64, container_height: f64, top_margin: f64, find_visible: bool) {

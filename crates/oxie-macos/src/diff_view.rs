@@ -570,7 +570,7 @@ impl PdfDiffView {
             st.mode = DiffDisplayMode::SideBySide;
             st.select_initial_page();
         }
-        self.view.setHidden(false);
+        crate::motion::set_shown(&self.view, true);
         self.set_top_chrome(self.top_chrome.get());
         self.scroll.contentView().scrollToPoint(NSPoint::new(0.0, 0.0));
         self.scroll.reflectScrolledClipView(&self.scroll.contentView());
@@ -584,7 +584,7 @@ impl PdfDiffView {
     }
 
     pub fn hide(&self) {
-        self.view.setHidden(true);
+        crate::motion::set_shown(&self.view, false);
     }
 
     #[allow(dead_code)]

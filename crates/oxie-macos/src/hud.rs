@@ -312,7 +312,7 @@ impl NextVolume {
                 })
             })
             .flatten();
-        self.view.setHidden(next.is_none());
+        crate::motion::set_shown(&self.view, next.is_some());
         if let Some((path, title)) = next {
             self.button.setTitle(&NSString::from_str(&format!("Next: {title}")));
             *self.target.ivars().next.borrow_mut() = Some(path);

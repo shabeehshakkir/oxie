@@ -104,6 +104,22 @@ vertex TileOut vs_tile(
     return out;
 }
 
+// How much a pixel looks like paper under a highlighter: colored, and too light to be text.
+static inline float highlighter(float3 rgb) {
+    float low = min(rgb.r, min(rgb.g, rgb.b));
+    float high = max(rgb.r, max(rgb.g, rgb.b));
+    float y = dot(rgb, float3(0.299, 0.587, 0.114));
+    float light = max(smoothstep(0.30, 0.48, low), smoothstep(0.70, 0.85, y));
+    return light * smoothstep(0.08, 0.17, high - low);
+}
+
+// The pure color of a pixel, without the white and black in it.
+static inline float3 pure_hue(float3 rgb) {
+    float low = min(rgb.r, min(rgb.g, rgb.b));
+    float high = max(rgb.r, max(rgb.g, rgb.b));
+    return (rgb - low) / max(high - low, 0.001);
+}
+
 static inline float3 apply_reading_theme(float3 rgb, uint mode) {
     if (mode == 0u) {
         return rgb; // Normal
@@ -122,19 +138,29 @@ static inline float3 apply_reading_theme(float3 rgb, uint mode) {
         float r = inv_y + 1.402 * cr;
         float g = inv_y - 0.344136 * cb - 0.714136 * cr;
         float b = inv_y + 1.772 * cb;
-        return clamp(float3(r, g, b), 0.0, 1.0);
+        float3 dark = clamp(float3(r, g, b), 0.0, 1.0);
+        // A highlight stays a clear color, deep enough for the light text on it.
+        return mix(dark, 0.06 + 0.38 * pure_hue(rgb), highlighter(rgb));
     } else if (mode == 2u) {
         // Sepia: warm paper tint with rich dark brown ink.
         float3 paper = float3(0.96, 0.93, 0.86);
         float3 ink = float3(0.17, 0.14, 0.11);
         float luma = dot(rgb, float3(0.299, 0.587, 0.114));
         float3 tinted = mix(ink, paper, luma);
-        return clamp(mix(tinted, rgb * float3(0.98, 0.95, 0.88), 0.35), 0.0, 1.0);
+        float3 on_paper = rgb * float3(0.98, 0.95, 0.88);
+        return clamp(mix(tinted, on_paper, mix(0.35, 1.0, highlighter(rgb))), 0.0, 1.0);
     } else {
         // High Contrast dark mode.
         float y = dot(rgb, float3(0.299, 0.587, 0.114));
         float inv = smoothstep(0.15, 0.85, 1.0 - y);
-        return float3(mix(0.05, 1.0, inv));
+        float marked = highlighter(rgb);
+        float3 plain = float3(mix(0.05, 1.0, inv));
+        // Colored lines and text keep a light shade of their color.
+        float high = max(rgb.r, max(rgb.g, rgb.b));
+        float low = min(rgb.r, min(rgb.g, rgb.b));
+        float colored = smoothstep(0.35, 0.65, high - low) * (1.0 - marked);
+        plain = mix(plain, 0.45 + 0.55 * pure_hue(rgb), colored);
+        return mix(plain, 0.04 + 0.40 * pure_hue(rgb), marked);
     }
 }
 

@@ -4,7 +4,7 @@ use std::time::Duration;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{ClassType, AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSFocusRingType, NSForegroundColorAttributeName, NSKernAttributeName,
@@ -340,11 +340,17 @@ define_class!(
         fn set_frame_size(&self, new_size: NSSize) {
             let _: () = unsafe { msg_send![super(self), setFrameSize: new_size] };
             self.sync_drawable_size();
+            self.render_now();
+            self.notify_change();
+            self.sharpen_soon();
+        }
+
+        #[unsafe(method(sharpen))]
+        fn sharpen(&self) {
             if let Some(rc) = self.ivars().state.borrow().as_ref() {
                 rc.borrow_mut().bump_and_request();
             }
             self.render_now();
-            self.notify_change();
         }
 
         /// Moved to a screen with finer or coarser pixels.
@@ -2375,6 +2381,22 @@ impl OxiePdfView {
                 .clamp(b.origin.y + 12.0, (b.origin.y + b.size.height - 4.0).max(b.origin.y + 12.0)),
         );
         self.showDefinitionForAttributedString_atPoint(Some(&attr), baseline);
+    }
+
+    /// While the sidebar slides or the window is resized, the size changes with every frame. What
+    /// is already drawn is good enough for that. Draw the pages sharp when it stops.
+    fn sharpen_soon(&self) {
+        let none: Option<&AnyObject> = None;
+        unsafe {
+            let class = NSObject::class();
+            let _: () = msg_send![
+                class,
+                cancelPreviousPerformRequestsWithTarget: self,
+                selector: sel!(sharpen),
+                object: none
+            ];
+            let _: () = msg_send![self, performSelector: sel!(sharpen), withObject: none, afterDelay: 0.06_f64];
+        }
     }
 
     pub fn sync_drawable_size(&self) {

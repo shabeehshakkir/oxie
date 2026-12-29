@@ -94,3 +94,83 @@ fn the_texture_pool_holds_memory_only_for_slices_in_use() {
     pool.release_slice(1);
     assert_eq!(pool.resident_slices(), 0);
 }
+
+/// What a page pixel of this color looks like in a theme.
+fn themed(renderer: &mut MetalRenderer, [r, g, b]: [u8; 3], theme: ReadingTheme) -> [u8; 3] {
+    let slice = renderer.tile_pool.alloc_slice().expect("alloc slice");
+    renderer.tile_pool.upload(slice, 64, 64, &[b, g, r, 255].repeat(64 * 64));
+    let desc = MTLTextureDescriptor::new();
+    desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    unsafe {
+        desc.setWidth(32);
+        desc.setHeight(32);
+    }
+    desc.setStorageMode(MTLStorageMode::Shared);
+    desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    let target = renderer.device().newTextureWithDescriptor(&desc).expect("offscreen target");
+    let scene = FrameScene {
+        viewport_width: 32.0,
+        viewport_height: 32.0,
+        theme,
+        tiles: vec![TileDraw {
+            rect: [0.0, 0.0, 32.0, 32.0],
+            uv_rect: [0.0, 0.0, 64.0 / 512.0, 64.0 / 512.0],
+            slice_index: slice,
+            theme_mode: theme as u32,
+            opacity: 1.0,
+            _pad0: 0.0,
+        }],
+        ..Default::default()
+    };
+    renderer.render_to_texture(&target, &scene).expect("render");
+    let mut out = [0u8; 4];
+    let region = MTLRegion {
+        origin: MTLOrigin { x: 16, y: 16, z: 0 },
+        size: MTLSize { width: 1, height: 1, depth: 1 },
+    };
+    unsafe {
+        target.getBytes_bytesPerRow_fromRegion_mipmapLevel(
+            NonNull::new(out.as_mut_ptr().cast()).unwrap(),
+            4,
+            region,
+            0,
+        );
+    }
+    renderer.tile_pool.release_slice(slice);
+    [out[2], out[1], out[0]]
+}
+
+fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let light = |c: [u8; 3]| {
+        let [r, g, b] = c.map(|v| (f32::from(v) / 255.0).powf(2.2));
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    };
+    let (a, b) = (light(a), light(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+#[test]
+fn highlights_show_in_every_theme_and_text_on_them_can_be_read() {
+    let mut renderer = MetalRenderer::with_pool_sizes(4, 2).expect("init metal renderer");
+    let colorful = |c: [u8; 3]| c.iter().max().unwrap() - c.iter().min().unwrap();
+    // The highlighters, at half strength on white paper as they are saved.
+    let marks = [[250, 204, 26], [51, 199, 97], [36, 133, 255], [245, 87, 143], [235, 56, 56]];
+    for theme in [ReadingTheme::Normal, ReadingTheme::SmartDark, ReadingTheme::Sepia, ReadingTheme::HighContrast] {
+        let paper = themed(&mut renderer, [255; 3], theme);
+        let ink = themed(&mut renderer, [0; 3], theme);
+        for mark in marks {
+            let on_paper = mark.map(|v: u8| 127 + v / 2);
+            let seen = themed(&mut renderer, on_paper, theme);
+            assert!(colorful(seen) >= 60, "{theme:?} {mark:?} is dull: {seen:?}");
+            assert!(contrast(seen, ink) >= 4.5, "{theme:?} {mark:?} hides its text: {seen:?} {ink:?}");
+        }
+        // Links and red text are not highlights.
+        for text in [[0, 0, 238], [6, 69, 173], [200, 30, 30]] {
+            let seen = themed(&mut renderer, text, theme);
+            assert!(contrast(seen, paper) >= 3.0, "{theme:?} {text:?} is hard to read: {seen:?}");
+        }
+        // Paper that is only a little cream stays paper.
+        let cream = themed(&mut renderer, [250, 246, 234], theme);
+        assert!(contrast(cream, paper) < 1.2, "{theme:?} cream paper: {cream:?}");
+    }
+}

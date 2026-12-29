@@ -368,7 +368,7 @@ impl HighlightBar {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        self.view.setHidden(!visible);
+        crate::motion::set_shown(&self.view, visible);
     }
 
     pub fn reposition(
@@ -516,7 +516,7 @@ impl FormSubBar {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        self.view.setHidden(!visible);
+        crate::motion::set_shown(&self.view, visible);
     }
 
     pub fn reposition(
@@ -640,7 +640,7 @@ impl TextSubBar {
     }
 
     pub fn set_visible(&self, visible: bool) {
-        self.view.setHidden(!visible);
+        crate::motion::set_shown(&self.view, visible);
     }
 
     pub fn reposition(

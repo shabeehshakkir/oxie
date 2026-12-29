@@ -35,6 +35,7 @@ use objc2_foundation::{
 use oxie_core::NotesSection;
 use oxie_pdfium::PdfiumEngine;
 
+use crate::motion;
 use crate::glass::sf_symbol_sized;
 use crate::library::{
     self, GroupKind, Progress, ReadingLog, file_name, natural_order, progress, stem, up_next,
@@ -233,6 +234,13 @@ pub fn show(
         c.refresh();
     }
     v.window.makeKeyAndOrderFront(None);
+}
+
+/// Show what changed in the library, if it is open.
+pub fn refresh() {
+    if let Some(c) = current() {
+        c.update();
+    }
 }
 
 /// The library, if it is the window being used.
@@ -545,6 +553,7 @@ define_class!(
                 self.views().layout.selectedSegment() == 1,
                 &NSString::from_str("LibraryRows"),
             );
+            motion::fade(&self.views().scroll);
             self.update_grid();
         }
 
@@ -1172,6 +1181,7 @@ impl LibraryController {
     }
 
     fn arrive(&self) {
+        motion::fade(&self.views().scroll);
         self.update_grid();
         let v = self.views();
         unsafe { v.grid.deselectAll(None) };
@@ -1347,8 +1357,8 @@ impl LibraryController {
             self.enable_item(ID_FORWARD, !d.forward.is_empty());
         }
         self.update_path(&source);
-        v.scroll.setHidden(mode != Mode::Files);
-        v.list.scroll.setHidden(mode == Mode::Files);
+        motion::set_shown(&v.scroll, mode == Mode::Files);
+        motion::set_shown(&v.list.scroll, mode != Mode::Files);
         self.update_strip(&source, shown);
         match mode {
             Mode::Files => self.update_empty(&source, tiles, whole),
@@ -1401,7 +1411,7 @@ impl LibraryController {
         let searching = *source != Source::Notes && !self.ivars().data.borrow().search.trim().is_empty();
         let next = if searching || mode != Mode::Files { None } else { self.up_next() };
         let grouped = matches!(source, Source::Folder(_) | Source::Group(_)) && shown > 1;
-        v.scope.setHidden(!searching);
+        motion::set_shown(&v.scope, searching);
         v.scope.setSelectedSegment(isize::from(mode == Mode::Files));
         v.strip.setHidden(!searching && next.is_none());
         let card: [&NSView; 5] = [&v.strip_back, &v.strip_cover, &v.strip_kicker, &v.strip_text, &v.resume];

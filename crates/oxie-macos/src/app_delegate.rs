@@ -80,6 +80,7 @@ define_class!(
             let mtm = MainThreadMarker::from(self);
             let app = NSApplication::sharedApplication(mtm);
             build_main_menu(mtm, &app);
+            crate::rename::watch_titles();
             NSWindow::setAllowsAutomaticWindowTabbing(true, mtm);
 
             match SharedGraphics::init() {
@@ -268,6 +269,13 @@ define_class!(
         fn action_save_doc_as(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {
                 OxieWindowController::save_document_as(&c);
+            }
+        }
+
+        #[unsafe(method(renameDocument:))]
+        fn action_rename(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                OxieWindowController::ask_for_name(&c);
             }
         }
 
