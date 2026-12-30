@@ -8,7 +8,7 @@ use std::rc::Rc;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse, NSModalResponseOK, NSSavePanel, NSView, NSWindow,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse, NSModalResponseOK, NSSavePanel, NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSString, NSURL};
 use oxie_core::{DocumentCommand, SaveMode};
@@ -87,16 +87,6 @@ impl<'a> Destination<'a> {
 
 /// Ask where to save on a sheet of `window`. `done` gets nothing if the user changes their mind.
 pub fn ask_where(window: &NSWindow, to: &Destination, done: impl FnOnce(Option<PathBuf>) + 'static) {
-    ask_where_and(window, to, None, done);
-}
-
-/// The same, with something more to choose.
-pub fn ask_where_and(
-    window: &NSWindow,
-    to: &Destination,
-    more: Option<&NSView>,
-    done: impl FnOnce(Option<PathBuf>) + 'static,
-) {
     if window.attachedSheet().is_some() {
         return done(None);
     }
@@ -105,7 +95,6 @@ pub fn ask_where_and(
     #[allow(deprecated)]
     panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str(to.extension)])));
     panel.setCanCreateDirectories(true);
-    panel.setAccessoryView(more);
     if !to.message.is_empty() {
         panel.setMessage(Some(&NSString::from_str(to.message)));
     }

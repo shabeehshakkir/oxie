@@ -10,12 +10,12 @@ use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel
 use objc2_app_kit::{
     NSUserInterfaceItemIdentification,
     NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
-    NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSControlSize,
+    NSBezierPath, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControlSize,
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
     NSFont, NSImage, NSImageScaling, NSImageView, NSLineBreakMode, NSMenu, NSMenuItem,
     NSPasteboardTypeFileURL, NSScrollView, NSTableColumn, NSTableRowView, NSTableView,
     NSTableViewDataSource, NSTableViewDelegate, NSTableViewSelectionHighlightStyle,
-    NSTableViewStyle, NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSTableViewStyle, NSTextAlignment, NSTextField, NSToolbarItem, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
     NSWindow, NSWindowStyleMask, NSWindowTitleVisibility, NSWorkspace,
 };
@@ -74,6 +74,21 @@ pub fn dragged_files(info: &ProtocolObject<dyn NSDraggingInfo>) -> Vec<PathBuf> 
             Some(PathBuf::from(NSURL::URLWithString(&raw)?.path()?.to_string()))
         })
         .collect()
+}
+
+/// The button in the library that leads back here.
+pub const HOME_ID: &str = "oxie.home";
+
+pub fn home_item(mtm: MainThreadMarker) -> Retained<NSToolbarItem> {
+    let item = NSToolbarItem::initWithItemIdentifier(mtm.alloc(), &NSString::from_str(HOME_ID));
+    item.setLabel(&NSString::from_str("Home"));
+    item.setToolTip(Some(&NSString::from_str("Back to the welcome screen")));
+    item.setImage(sf_symbol_sized("house", "Home", 14.0, 0.0).as_deref());
+    item.setBordered(true);
+    item.setAutovalidates(false);
+    // Without a target it goes to the app.
+    unsafe { item.setAction(Some(sel!(goHome:))) };
+    item
 }
 
 pub struct WelcomeViewIvars {
@@ -503,7 +518,7 @@ fn add_start_side(mtm: MainThreadMarker, root: &NSView) {
     let icon_size = 112.0;
     let icon = NSImageView::initWithFrame(
         mtm.alloc(),
-        rect((LEFT - icon_size) / 2.0, 292.0, icon_size, icon_size),
+        rect((LEFT - icon_size) / 2.0, 262.0, icon_size, icon_size),
     );
     icon.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
     icon.setImage(NSApplication::sharedApplication(mtm).applicationIconImage().as_deref());
@@ -515,27 +530,29 @@ fn add_start_side(mtm: MainThreadMarker, root: &NSView) {
         root.addSubview(&l);
         l
     };
-    centered("Oxie", (28.0, 0.4), &NSColor::labelColor(), 248.0, 36.0);
-    centered("Read, mark up and edit PDFs", (12.5, 0.0), &NSColor::secondaryLabelColor(), 228.0, 17.0);
+    centered("Oxie", (28.0, 0.4), &NSColor::labelColor(), 218.0, 36.0);
+    centered("Read, mark up and edit PDFs", (12.5, 0.0), &NSColor::secondaryLabelColor(), 198.0, 17.0);
 
     // Without a target these go to the app, like the menu commands they match.
-    let button = |title: &str, action: Sel, y: f64| {
+    let button = |title: &str, symbol: &str, action: Sel, y: f64| {
         let b = unsafe {
             NSButton::buttonWithTitle_target_action(&NSString::from_str(title), None, Some(action), mtm)
         };
         b.setBezelStyle(NSBezelStyle::Push);
         b.setControlSize(NSControlSize::Large);
         apply_capsule_shape(&b);
+        // One below the other at the edge, whatever the length of the words.
+        b.setImage(sf_symbol_sized(symbol, "", 14.0, 0.23).as_deref());
+        b.setImagePosition(NSCellImagePosition::ImageLeading);
+        b.setImageHugsTitle(false);
         b.setFrame(rect((LEFT - BUTTON_WIDTH) / 2.0, y, BUTTON_WIDTH, 32.0));
         root.addSubview(&b);
         b
     };
-    let open = button("Open PDF…", sel!(openDocument:), 172.0);
+    let open = button("Open PDF…", "doc.text", sel!(openDocument:), 140.0);
     open.setBezelColor(Some(&NSColor::controlAccentColor()));
-    button("Open Library", sel!(showLibrary:), 134.0);
-    button("Open PDF Studio", sel!(openStudio:), 96.0);
-    button("Merge PDFs…", sel!(toolsMergePdfs:), 58.0);
-    let hint = centered("Or drop a PDF anywhere here", (11.0, 0.0), &NSColor::tertiaryLabelColor(), 34.0, 15.0);
+    button("Open Library", "books.vertical", sel!(showLibrary:), 102.0);
+    let hint = centered("Or drop a PDF anywhere here", (11.0, 0.0), &NSColor::tertiaryLabelColor(), 70.0, 15.0);
     hint.setIdentifier(Some(&NSString::from_str(crate::updates::HINT_ID)));
 }
 

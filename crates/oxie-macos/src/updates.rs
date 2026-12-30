@@ -1,8 +1,9 @@
 //! Keeps the app up to date with Sparkle, which is loaded from inside the app bundle.
 //!
 //! Updates are fetched in the background and installed when the app quits. A button beside the one
-//! for the sidebar installs one right away, after which the PDFs that were open come back. Without the framework or a signing key, as when the app is run with
-//! cargo, there are no updates and nothing is shown.
+//! for the sidebar installs one right away, after which the PDFs that were open come back. Without
+//! the framework or a signing key, as when the app is run with cargo, there are no updates and
+//! nothing is shown.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
@@ -158,6 +159,15 @@ pub fn start(mtm: MainThreadMarker, menu: &NSMenu, at: isize) {
     let Some(controller) = controller else { return };
     let iv = updates.ivars();
     let _ = iv.controller.set(controller);
+    if let Some(updater) = updates.updater() {
+        // Every time, not only when the last look was long ago: if the app was quit while it fetched
+        // an update, that would otherwise have to wait. Sparkle asks for this to be done right here.
+        unsafe {
+            if msg_send![&*updater, automaticallyChecksForUpdates] {
+                let _: () = msg_send![&*updater, checkForUpdatesInBackground];
+            }
+        }
+    }
 
     let item = |title: &str, action| {
         let item = unsafe {

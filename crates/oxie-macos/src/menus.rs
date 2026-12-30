@@ -72,14 +72,6 @@ pub fn build_main_menu(
         "l",
         NSEventModifierFlags::Command | NSEventModifierFlags::Option,
     );
-    add_item_mod(
-        mtm,
-        &file_menu,
-        "PDF Studio",
-        Some(sel!(openStudio:)),
-        "n",
-        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
-    );
     add_item(mtm, &file_menu, "New Tab", Some(sel!(newTab:)), "t");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file_menu, "Save", Some(sel!(saveDocument:)), "s");

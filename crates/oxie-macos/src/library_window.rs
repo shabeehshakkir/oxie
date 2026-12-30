@@ -50,12 +50,13 @@ use crate::library_grid::{
 use crate::library_list::{Place, ResultsList, Row};
 use crate::library_scan::{self, FileState, Found, Update};
 use crate::library_text::{self, FileHits, Note};
-use crate::welcome::dragged_files;
+use crate::welcome::{HOME_ID, dragged_files, home_item};
 
 const PUT_OFF: &str = "Reading paused to save power";
 const WIDTH: f64 = 1080.0;
 const HEIGHT: f64 = 700.0;
-const SIDE: f64 = 240.0;
+/// Room for Home, the button of the sidebar and the one for updates beside each other.
+const SIDE: f64 = 264.0;
 const SCOPE_BAR: f64 = 40.0;
 const CONTINUE_CARD: f64 = 60.0;
 const PATH_BAR: f64 = 28.0;
@@ -910,7 +911,7 @@ fn toolbar_ids() -> Vec<Retained<NSToolbarItemIdentifier>> {
     };
     let [toggle, separator, flexible, space] = system.map(|id| id.to_string());
     let ids = [
-        &toggle, &separator, ID_BACK, ID_FORWARD, &flexible, ID_LAYOUT, ID_SORT, ID_NOTES_IN, ID_EXPORT, ID_ADD,
+        HOME_ID, &toggle, &separator, ID_BACK, ID_FORWARD, &flexible, ID_LAYOUT, ID_SORT, ID_NOTES_IN, ID_EXPORT, ID_ADD,
         &space, ID_SEARCH,
     ];
     ids.map(NSString::from_str).to_vec()
@@ -2558,6 +2559,7 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
         item(ID_FORWARD, "chevron.right", "Forward", sel!(libraryForward:)),
     ];
     items.iter().for_each(|(_, i)| i.setNavigational(true));
+    items.push((HOME_ID, home_item(mtm)));
 
     let images: Vec<Retained<NSImage>> = [("square.grid.2x2", "Covers"), ("list.bullet", "List")]
         .iter()
@@ -2760,7 +2762,7 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     side_vc.setView(&side);
     let side_item = NSSplitViewItem::sidebarWithViewController(&side_vc);
     side_item.setAllowsFullHeightLayout(true);
-    side_item.setMinimumThickness(224.0);
+    side_item.setMinimumThickness(SIDE);
     side_item.setMaximumThickness(340.0);
     split.addSplitViewItem(&side_item);
     let main_vc = NSViewController::new(mtm);

@@ -227,22 +227,6 @@ define_class!(
             }
         }
 
-        #[unsafe(method(openStudio:))]
-        fn action_open_studio(&self, _sender: Option<&AnyObject>) {
-            let this = self as *const Self as usize;
-            crate::designer::show(
-                MainThreadMarker::from(self),
-                Box::new(move |path| {
-                    // SAFETY: The delegate lives as long as the app, and this runs on the main thread.
-                    let this = unsafe { &*(this as *const Self) };
-                    this.open_file_path(MainThreadMarker::from(this), path);
-                }),
-            );
-            if let Some(w) = self.ivars().welcome.borrow().as_ref() {
-                w.hide();
-            }
-        }
-
         #[unsafe(method(newPdfFromPictures:))]
         fn action_new_from_pictures(&self, _sender: Option<&AnyObject>) {
             if let Some(images) = crate::tools::choose_images(MainThreadMarker::from(self)) {
@@ -269,6 +253,18 @@ define_class!(
         #[unsafe(method(showWelcome:))]
         fn action_show_welcome(&self, _sender: Option<&AnyObject>) {
             self.show_welcome(MainThreadMarker::from(self));
+        }
+
+        /// From the library, which makes room for the welcome screen.
+        #[unsafe(method(goHome:))]
+        fn action_go_home(&self, sender: Option<&objc2_app_kit::NSToolbarItem>) {
+            let mtm = MainThreadMarker::from(self);
+            self.show_welcome(mtm);
+            let Some(bar) = sender.and_then(|s| s.toolbar()) else { return };
+            let windows = NSApplication::sharedApplication(mtm).windows();
+            if let Some(window) = windows.iter().find(|w| w.toolbar().is_some_and(|t| t == bar)) {
+                window.close();
+            }
         }
 
         #[unsafe(method(showLibrary:))]
@@ -1184,7 +1180,6 @@ impl OxieAppDelegate {
     }
 
     fn confirm_quit(&self) -> NSApplicationTerminateReply {
-        crate::designer::settle();
         let unsaved: Vec<_> = self
             .ivars()
             .windows
@@ -1482,8 +1477,8 @@ impl OxieAppDelegate {
     }
 
     fn active_controller(&self) -> Option<Rc<RefCell<OxieWindowController>>> {
-        // Commands for a document must not reach one behind the library or a design.
-        if library_window::focused().is_some() || crate::designer::is_focused() {
+        // Commands for a document must not reach one behind the library.
+        if library_window::focused().is_some() {
             return None;
         }
         let mtm = MainThreadMarker::from(self);
