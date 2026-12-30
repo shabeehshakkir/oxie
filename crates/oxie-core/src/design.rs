@@ -4,6 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::control::{ControlAction, web_address};
+use crate::design_table::Table;
 use crate::document::PageIndex;
 
 /// Dark, main, accent and light. White is always there as well.
@@ -74,6 +75,8 @@ pub enum Part {
     Contents { size: f64, tone: Tone },
     /// A QR code. As tall as it is wide.
     Code { address: String },
+    /// As tall as its rows need.
+    Table(Table),
 }
 
 impl Part {
@@ -190,13 +193,14 @@ impl Item {
             | Part::Shape { tone, .. }
             | Part::Button { tone, .. }
             | Part::Contents { tone, .. } => Some(tone),
+            Part::Table(t) => t.header.then_some(&mut t.tone),
             Part::Picture { .. } | Part::Code { .. } => None,
         }
     }
 
     /// Its height follows from what is in it.
     pub fn has_own_height(&self) -> bool {
-        matches!(self.part, Part::Text { .. } | Part::Contents { .. } | Part::Code { .. })
+        matches!(self.part, Part::Text { .. } | Part::Contents { .. } | Part::Code { .. } | Part::Table(_))
     }
 
     pub fn words(&self) -> Option<&str> {
@@ -541,6 +545,7 @@ impl Design {
                     json!({"picture": file, "sample": sample, "zoom": (short(*zoom)), "focus": (focus.map(short))})
                 }
                 Part::Code { address } => json!({"code": address}),
+                Part::Table(t) => t.value(),
                 Part::Shape { tone, round } => json!({"shape": round, "tone": *tone as u8}),
                 Part::Contents { size, tone } => json!({"contents": size, "tone": *tone as u8}),
                 Part::Button { title, tone, action } => {
@@ -589,6 +594,8 @@ impl Design {
                     list: p["list"].as_bool().unwrap_or(false),
                     spacing: number(&p["spacing"]).unwrap_or(1.0).clamp(0.5, 3.0),
                 }
+            } else if let Some(table) = Table::of(p) {
+                Part::Table(table)
             } else if let Some(address) = p["code"].as_str() {
                 Part::Code { address: web_address(address).unwrap_or_default() }
             } else if let Some(title) = p["button"].as_str() {

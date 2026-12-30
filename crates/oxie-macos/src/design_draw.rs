@@ -21,6 +21,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSArray, NSAttributedStringKey, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
 use oxie_core::design::{Design, FontChoice, Item, NUMBER_UP, Part, TextAlign, Tone, contrast, qr_code};
+use oxie_core::design_table::{Spot, Table};
 use oxie_core::{ControlAction, PageIndex};
 
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
@@ -147,6 +148,79 @@ fn height_of(text: &str, attributes: &Attributes, width: f64) -> f64 {
 /// The height of a line of contents, in sizes of its text.
 const ROW: f64 = 2.0;
 
+/// Room around the words of a cell, across and down, in sizes of its text.
+const CELL: (f64, f64) = (0.65, 0.5);
+
+/// How the words of a cell look.
+pub fn cell_look(design: &Design, table: &Table, (row, column): Spot, k: f64) -> Attributes {
+    let header = table.header && row == 0;
+    let color = if header { design.ink_on(table.tone) } else { design.color(Tone::Dark) };
+    look(&font_of(design, header, table.size * k), table.aligns[column], color, 1.0)
+}
+
+/// Where the rows of a table begin, and where the last one ends, from its top.
+fn row_tops(design: &Design, table: &Table, width: f64) -> Vec<f64> {
+    let borders = table.borders();
+    let mut top = 0.0;
+    let mut tops = vec![0.0];
+    for (r, row) in table.rows.iter().enumerate() {
+        let empty = height_of("", &cell_look(design, table, (r, 0), 1.0), 1000.0);
+        let tall = row.iter().enumerate().filter(|(_, words)| !words.is_empty()).map(|(c, words)| {
+            let room = (borders[c + 1] - borders[c]) * width - table.size * CELL.0 * 2.0;
+            height_of(words, &cell_look(design, table, (r, c), 1.0), room.max(1.0))
+        });
+        top += tall.fold(empty, f64::max) + table.size * CELL.1 * 2.0;
+        tops.push(top);
+    }
+    tops
+}
+
+/// The place of a cell, with the room around its words.
+pub fn cell_box(design: &Design, item: &Item, table: &Table, spot: Spot) -> NSRect {
+    let (row, column) = table.within(spot);
+    let (tops, borders) = (row_tops(design, table, item.w), table.borders());
+    let (left, right) = (borders[column] * item.w, borders[column + 1] * item.w);
+    rect(item.x + left, item.y + tops[row], right - left, tops[row + 1] - tops[row])
+}
+
+/// The place of the words in a cell.
+pub fn cell_words(table: &Table, cell: NSRect) -> NSRect {
+    let (x, y) = (table.size * CELL.0, table.size * CELL.1);
+    let wide = (cell.size.width - x * 2.0).max(1.0);
+    rect(cell.origin.x + x, cell.origin.y + y, wide, (cell.size.height - y * 2.0).max(1.0))
+}
+
+/// The cell at a point of the page.
+pub fn cell_at(design: &Design, item: &Item, table: &Table, x: f64, y: f64) -> Spot {
+    let before = |lines: &[f64], at: f64| lines[1..].iter().filter(|l| **l <= at).count();
+    let row = before(&row_tops(design, table, item.w), y - item.y);
+    table.within((row, before(&table.borders(), (x - item.x) / item.w)))
+}
+
+/// `without` is a cell that is being typed in.
+fn draw_table(design: &Design, item: &Item, table: &Table, without: Option<Spot>) {
+    let (tops, borders) = (row_tops(design, table, item.w), table.borders());
+    let line = rgb(design.color(Tone::Dark)).colorWithAlphaComponent(0.2);
+    for (r, row) in table.rows.iter().enumerate() {
+        let (y, tall) = (item.y + tops[r], tops[r + 1] - tops[r]);
+        let band = rect(item.x, y, item.w, tall);
+        if table.header && r == 0 {
+            rgb(design.color(table.tone)).setFill();
+            NSBezierPath::fillRect(band);
+        } else if table.stripes && (r + usize::from(table.header)) % 2 == 1 {
+            rgb(design.color(Tone::Light)).setFill();
+            NSBezierPath::fillRect(band);
+        }
+        for (c, words) in row.iter().enumerate().filter(|(c, w)| !w.is_empty() && without != Some((r, *c))) {
+            let (left, right) = (borders[c] * item.w, borders[c + 1] * item.w);
+            let place = cell_words(table, rect(item.x + left, y, right - left, tall));
+            draw_words(words, rect(place.origin.x, place.origin.y, place.size.width, tall + 1000.0), &cell_look(design, table, (r, c), 1.0));
+        }
+        line.setFill();
+        NSBezierPath::fillRect(rect(item.x, y + tall - 0.5, item.w, 0.5));
+    }
+}
+
 /// Make every text as tall as its words need.
 pub fn fit_texts(design: &mut Design) {
     for page in 0..design.pages.len() {
@@ -155,6 +229,7 @@ pub fn fit_texts(design: &mut Design) {
             let height = match &item.part {
                 Part::Text { text, list, .. } => height_of(&drawn_words(text, *list), &attributes(design, item, 1.0), item.w),
                 Part::Code { .. } => item.w,
+                Part::Table(t) => row_tops(design, t, item.w).last().copied().unwrap_or(1.0),
                 Part::Contents { size, .. } => design.contents(page).len().max(1) as f64 * size * ROW,
                 _ => continue,
             };
@@ -164,12 +239,13 @@ pub fn fit_texts(design: &mut Design) {
 }
 
 /// Draw a page in points, from the top left, in the current context.
-pub fn draw_page(design: &Design, page: usize, pictures: &Pictures, without: Option<usize>) {
+/// `without` is an item whose words are being typed, and which cell of it if it is a table.
+pub fn draw_page(design: &Design, page: usize, pictures: &Pictures, without: Option<(usize, Spot)>) {
     draw_with_bleed(design, page, pictures, without, 0.0);
 }
 
 /// The same, with what is at the edge drawn `bleed` beyond it.
-fn draw_with_bleed(design: &Design, page: usize, pictures: &Pictures, without: Option<usize>, bleed: f64) {
+fn draw_with_bleed(design: &Design, page: usize, pictures: &Pictures, without: Option<(usize, Spot)>, bleed: f64) {
     let all = rect(-bleed, -bleed, design.width + bleed * 2.0, design.height + bleed * 2.0);
     NSGraphicsContext::saveGraphicsState_class();
     NSBezierPath::clipRect(all);
@@ -179,7 +255,7 @@ fn draw_with_bleed(design: &Design, page: usize, pictures: &Pictures, without: O
         if matches!(item.part, Part::Contents { .. }) {
             draw_contents(design, page, item);
         } else {
-            draw_item(design, &design.bled(item, bleed), pictures, without.is_some() && without == i);
+            draw_item(design, &design.bled(item, bleed), pictures, without.filter(|w| Some(w.0) == i).map(|w| w.1));
         }
     }
     if let Some((number, color)) = design.number_on(page) {
@@ -237,7 +313,7 @@ fn links(design: &Design, page: usize) -> Vec<(NSRect, ControlAction)> {
     found
 }
 
-fn draw_item(design: &Design, item: &Item, pictures: &Pictures, wordless: bool) {
+fn draw_item(design: &Design, item: &Item, pictures: &Pictures, without: Option<Spot>) {
     let context = NSGraphicsContext::currentContext().filter(|_| item.opacity < 1.0).map(|c| c.CGContext());
     if let Some(context) = &context {
         // As one, so that what overlaps within it does not show.
@@ -246,14 +322,15 @@ fn draw_item(design: &Design, item: &Item, pictures: &Pictures, wordless: bool) 
         // SAFETY: There is nothing more to say about the layer.
         unsafe { CGContext::begin_transparency_layer(Some(context), None) };
     }
-    draw_solid(design, item, pictures, wordless);
+    draw_solid(design, item, pictures, without);
     if let Some(context) = &context {
         CGContext::end_transparency_layer(Some(context));
         CGContext::restore_g_state(Some(context));
     }
 }
 
-fn draw_solid(design: &Design, item: &Item, pictures: &Pictures, wordless: bool) {
+fn draw_solid(design: &Design, item: &Item, pictures: &Pictures, without: Option<Spot>) {
+    let wordless = without.is_some();
     let frame = rect(item.x, item.y, item.w, item.h);
     let corner = item.corner.min(item.w * 0.5).min(item.h * 0.5);
     let outline = || NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, corner, corner);
@@ -282,6 +359,7 @@ fn draw_solid(design: &Design, item: &Item, pictures: &Pictures, wordless: bool)
             NSGraphicsContext::restoreGraphicsState_class();
         }
         Part::Code { address } => draw_code(design, address, frame),
+        Part::Table(table) => draw_table(design, item, table, without),
         Part::Text { text, list, .. } => {
             if !wordless {
                 draw_words(&drawn_words(text, *list), rect(item.x, item.y, item.w, item.h + 1000.0), &attributes(design, item, 1.0));
@@ -365,7 +443,7 @@ pub fn draw_ghost(design: &Design, item: &Item, pictures: &Pictures) {
     let Part::Picture { file: Some(file), .. } = &item.part else { return };
     if let (Some(image), Some(place)) = (pictures.get(file), whole_picture(item, pictures)) {
         draw_picture(&image, place, 0.35);
-        draw_item(design, item, pictures, false);
+        draw_item(design, item, pictures, None);
     }
 }
 
@@ -638,6 +716,33 @@ mod tests {
         assert!(headings.concat().contains("A longer summer"), "{headings:?}");
         let print = open(true).page_sizes()[0];
         assert!((f64::from(print.width_pt) - design.width - MARGIN * 2.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn tables_grow_with_their_words_and_stay_text() {
+        let engine = PdfiumEngine::load_default().unwrap();
+        let mut design = layouts(false).remove(5).0;
+        let cells = [["Tour", "Price"], ["The short loop", "25"], ["Evening", "35"]];
+        let table = Table::new(cells.iter().map(|r| r.map(String::from).to_vec()).collect());
+        design.pages[0].items.push(Item::new(60.0, 60.0, 300.0, 1.0, Part::Table(table)));
+        fit_texts(&mut design);
+        let item = design.pages[0].items[0].clone();
+        let Part::Table(table) = &item.part else { unreachable!() };
+        let last = cell_box(&design, &item, table, (2, 1));
+        assert!((last.origin.y + last.size.height - item.y - item.h).abs() < 0.01);
+        assert_eq!(cell_at(&design, &item, table, last.origin.x + 5.0, last.origin.y + 5.0), (2, 1));
+        assert_eq!(cell_at(&design, &item, table, 0.0, 9999.0), (2, 0));
+        let mut longer = design.clone();
+        if let Part::Table(t) = &mut longer.pages[0].items[0].part {
+            t.rows[1][0] = "Many more words than fit on one line of this column".into();
+        }
+        fit_texts(&mut longer);
+        assert!(longer.pages[0].items[0].h > item.h + 10.0);
+        let file = std::env::temp_dir().join(format!("oxie-table-{}.pdf", std::process::id()));
+        std::fs::write(&file, pdf_of(&design, &Pictures::default(), false).unwrap()).unwrap();
+        let words = engine.open_file(&file, None).unwrap().extract_page_text(PageIndex::new(0)).unwrap().full_text;
+        std::fs::remove_file(file).unwrap();
+        assert!(cells.iter().flatten().all(|w| words.contains(w)), "{words}");
     }
 
     #[test]

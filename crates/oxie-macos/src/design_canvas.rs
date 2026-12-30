@@ -18,9 +18,12 @@ use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSDictionary, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 use oxie_core::design::{Design, Item, Part, Tone, bounds, snap};
+use oxie_core::design_table::{Spot, Table, cells_of};
 use oxie_core::ControlAction;
 
-use crate::design_draw::{Pictures, attributes, draw_ghost, draw_page, fit_texts, rect, title_frame, whole_picture};
+use crate::design_draw::{
+    Pictures, attributes, cell_at, cell_box, cell_look, cell_words, draw_ghost, draw_page, fit_texts, rect, title_frame, whole_picture,
+};
 use crate::design_store;
 
 /// Space around the page when all of it is shown.
@@ -45,6 +48,8 @@ pub struct Desk {
     chosen: RefCell<Vec<usize>>,
     /// Changes to a text go to all that look like it.
     pub alike: Cell<bool>,
+    /// The cell of the selected table that is being worked on.
+    cell: Cell<Option<Spot>>,
     /// Shows it as it will be, without letting it be changed.
     pub preview: Cell<bool>,
     pub pictures: Pictures,
@@ -63,6 +68,7 @@ impl Desk {
             page: Cell::new(0),
             chosen: RefCell::default(),
             alike: Cell::new(false),
+            cell: Cell::new(None),
             preview: Cell::new(false),
             pictures: Pictures::in_folder(folder),
             undo: RefCell::default(),
@@ -192,6 +198,7 @@ impl Desk {
     pub fn put(&self, item: Option<usize>) {
         self.chosen.replace(item.into_iter().collect());
         self.alike.set(false);
+        self.cell.set(None);
         self.along.set(None);
     }
 
@@ -207,6 +214,35 @@ impl Desk {
             self.chosen.replace(items);
             (self.told)(Changed::Selection);
         }
+    }
+
+    /// The cell that is being worked on, if a table is selected.
+    pub fn cell(&self) -> Option<Spot> {
+        let Some(Item { part: Part::Table(table), .. }) = self.item() else { return None };
+        self.cell.get().map(|c| table.within(c))
+    }
+
+    pub fn use_cell(&self, cell: Option<Spot>) {
+        if self.cell.replace(cell) != cell {
+            (self.told)(Changed::Selection);
+        }
+    }
+
+    pub fn edit_table(&self, change: impl FnOnce(&mut Table)) {
+        self.edit_item(|item| {
+            if let Part::Table(table) = &mut item.part {
+                change(table);
+            }
+        });
+    }
+
+    /// The cell after the one that is being worked on, or before it.
+    fn next_cell(&self, back: bool) -> Option<Spot> {
+        let (Some(Item { part: Part::Table(table), .. }), Some((r, c))) = (self.item(), self.cell()) else { return None };
+        let wide = table.columns();
+        let at = r * wide + c;
+        let next = if back { at.checked_sub(1)? } else { at + 1 };
+        (next < table.rows.len() * wide).then_some((next / wide, next % wide))
     }
 
     /// Go to an item, wherever it is.
@@ -255,8 +291,24 @@ impl Desk {
         self.add(Item::new(x, y, w, h, part));
     }
 
+    /// Put a table on the page, as wide as most text is.
+    pub fn add_table(&self, table: Table) {
+        let (width, height) = {
+            let d = self.design.borrow();
+            (d.width, d.height)
+        };
+        // On a folded sheet it is for one panel.
+        let folded = !self.design.borrow().folds.is_empty();
+        let w = if folded { width * 0.25 } else { width * 0.78 };
+        self.add(Item::new((width - w) * 0.5, height * 0.2, w, 1.0, Part::Table(table)));
+    }
+
     /// Remove what is selected, except what is locked.
     pub fn delete(&self) {
+        if let Some((r, c)) = self.cell() {
+            // Only what is in it.
+            return self.edit_table(|t| t.rows[r][c].clear());
+        }
         let (page, chosen) = (self.page.get(), self.chosen());
         self.put(None);
         self.edit(|d| {
@@ -328,7 +380,10 @@ struct Drag {
 /// What is dragged, with the items as they were.
 enum Held {
     /// Without a drag, only what was clicked is selected in the end.
-    Items(Vec<(usize, Item)>, Vec<usize>),
+    /// The cell is one of a table that was selected before.
+    Items(Vec<(usize, Item)>, Vec<usize>, Option<Spot>),
+    /// The line after a column.
+    Border(Item, usize),
     Edges(Item, Edges),
     /// A picture within its frame.
     Inside(Item),
@@ -350,7 +405,7 @@ pub struct CanvasIvars {
     lines: Cell<(Option<f64>, Option<f64>)>,
     /// The picture that is being moved within its frame.
     inside: Cell<Option<usize>>,
-    editor: RefCell<Option<(usize, Retained<NSTextView>)>>,
+    editor: RefCell<Option<(usize, Spot, Retained<NSTextView>)>>,
     on_replace: Box<dyn Fn()>,
 }
 
@@ -368,18 +423,25 @@ define_class!(
         fn ended(&self, _n: &NSNotification) {
             self.end_typing();
         }
+
+        #[unsafe(method(textDidChange:))]
+        fn typed(&self, _n: &NSNotification) {
+            self.fit_editor();
+        }
     }
 
     unsafe impl NSTextViewDelegate for Canvas {
         #[unsafe(method(textView:doCommandBySelector:))]
         fn command(&self, _tv: &NSTextView, command: Sel) -> bool {
-            let in_button = matches!(self.typing_in(), Some(Item { part: Part::Button { .. }, .. }));
-            let ends = command == sel!(cancelOperation:) || (in_button && command == sel!(insertNewline:));
+            let part = self.typing_in().map(|i| i.part);
+            let in_button = matches!(part, Some(Part::Button { .. }));
+            let left = matches!(part, Some(Part::Table(_))) && self.leave_cell(command);
+            let ends = !left && (command == sel!(cancelOperation:) || (in_button && command == sel!(insertNewline:)));
             if ends {
                 self.end_typing();
                 self.take_focus();
             }
-            ends
+            left || ends
         }
     }
 
@@ -435,6 +497,10 @@ define_class!(
                 let cursor = if edges[2] || edges[3] { NSCursor::crosshairCursor() } else { NSCursor::resizeLeftRightCursor() };
                 self.addCursorRect_cursor(rect(p.x - NEAR, p.y - NEAR, NEAR * 2.0, NEAR * 2.0), &cursor);
             }
+            for (_, line) in self.borders() {
+                #[allow(deprecated)]
+                self.addCursorRect_cursor(line, &NSCursor::resizeLeftRightCursor());
+            }
         }
 
         #[unsafe(method(mouseDown:))]
@@ -453,7 +519,10 @@ define_class!(
             if let (Some(desk), Some(drag)) = (self.desk(), self.ivars().drag.take()) {
                 match (drag.before, drag.what) {
                     (Some(before), _) => desk.finish(before),
-                    (None, Held::Items(_, clicked)) => desk.choose(clicked),
+                    (None, Held::Items(_, clicked, cell)) => {
+                        desk.choose(clicked);
+                        desk.use_cell(cell);
+                    }
                     _ => {}
                 }
             }
@@ -716,21 +785,65 @@ impl Canvas {
         ]
     }
 
+    /// The lines between the columns of the selected table, where they can be taken hold of.
+    fn borders(&self) -> Vec<(usize, NSRect)> {
+        let Some(item) = self.desk().filter(|d| !d.preview.get()).and_then(|d| d.item()) else { return Vec::new() };
+        let Part::Table(table) = &item.part else { return Vec::new() };
+        if item.locked || self.ivars().editor.borrow().is_some() {
+            return Vec::new();
+        }
+        let r = self.on_screen(rect(item.x, item.y, item.w, item.h));
+        let borders = table.borders();
+        let inner = borders[1..table.columns()].iter().enumerate();
+        inner.map(|(i, b)| (i, rect(r.origin.x + b * r.size.width - 4.0, r.origin.y, 8.0, r.size.height))).collect()
+    }
+
+    /// Make room for all that is being typed.
+    fn fit_editor(&self) {
+        let Some((desk, tv)) = self.desk().zip(self.editor_view()) else { return };
+        let Some((i, spot)) = self.ivars().editor.borrow().as_ref().map(|e| (e.0, e.1)) else { return };
+        let Some(d) = self.with_typed(&desk) else { return };
+        let item = &d.pages[desk.page.get()].items[i];
+        let place = match &item.part {
+            Part::Table(table) => cell_words(table, cell_box(&d, item, table, spot)),
+            _ => rect(item.x, item.y, item.w, item.h),
+        };
+        tv.setFrame(self.on_screen(place));
+        self.refresh();
+    }
+
+    /// The design with what is being typed, which can make a text or a row of a table taller.
+    fn with_typed(&self, desk: &Desk) -> Option<Design> {
+        let editor = self.ivars().editor.borrow();
+        let (i, (row, column), tv) = editor.as_ref()?;
+        let mut design = desk.design.borrow().clone();
+        let typed = tv.string().to_string();
+        match &mut design.pages[desk.page.get()].items.get_mut(*i)?.part {
+            Part::Table(table) => table.rows[*row][*column] = typed,
+            Part::Text { text, .. } => *text = typed,
+            _ => return None,
+        }
+        fit_texts(&mut design);
+        Some(design)
+    }
+
     fn paint(&self) {
         NSColor::underPageBackgroundColor().setFill();
         NSBezierPath::fillRect(self.bounds());
         let (Some(desk), Some(context)) = (self.desk(), NSGraphicsContext::currentContext()) else { return };
-        let d = desk.design.borrow();
         let page = desk.page.get();
         let (k, o) = self.place();
-        let typing = self.ivars().editor.borrow().as_ref().map(|e| e.0);
+        let typing = self.ivars().editor.borrow().as_ref().map(|e| (e.0, e.1));
+        let with_typed = self.with_typed(&desk);
+        let kept = desk.design.borrow();
+        let d = with_typed.as_ref().unwrap_or(&kept);
         NSGraphicsContext::saveGraphicsState_class();
         let cg = context.CGContext();
         CGContext::translate_ctm(Some(&cg), o.x, o.y);
         CGContext::scale_ctm(Some(&cg), k, k);
-        draw_page(&d, page, &desk.pictures, typing);
+        draw_page(d, page, &desk.pictures, typing);
         if let Some(item) = self.ivars().inside.get().and_then(|i| d.pages[page].items.get(i)) {
-            draw_ghost(&d, item, &desk.pictures);
+            draw_ghost(d, item, &desk.pictures);
         }
         NSGraphicsContext::restoreGraphicsState_class();
         if desk.preview.get() {
@@ -791,6 +904,15 @@ impl Canvas {
             border.setLineWidth(1.5);
             border.stroke();
         }
+        if let (Some(i), Some(cell)) = (desk.selected(), desk.cell())
+            && let Some(item) = d.pages[page].items.get(i)
+            && let Part::Table(table) = &item.part
+        {
+            let r = self.on_screen(cell_box(d, item, table, cell));
+            let border = NSBezierPath::bezierPathWithRect(r);
+            border.setLineWidth(2.5);
+            border.stroke();
+        }
         for (p, _) in self.handles() {
             let dot = NSBezierPath::bezierPathWithOvalInRect(rect(p.x - 4.5, p.y - 4.5, 9.0, 9.0));
             NSColor::whiteColor().setFill();
@@ -813,6 +935,18 @@ impl Canvas {
         {
             return grab(Held::Edges(item, edges));
         }
+        let over = |r: &NSRect| {
+            from.x >= r.origin.x
+                && from.x <= r.origin.x + r.size.width
+                && from.y >= r.origin.y
+                && from.y <= r.origin.y + r.size.height
+        };
+        if e.clickCount() == 1
+            && let Some((column, _)) = self.borders().into_iter().find(|b| over(&b.1))
+            && let Some(item) = desk.item()
+        {
+            return grab(Held::Border(item, column));
+        }
         let p = self.on_page(from);
         let page = desk.page.get();
         let hit = desk.design.borrow().item_at(page, p.x, p.y, NEAR / self.place().0);
@@ -827,6 +961,11 @@ impl Canvas {
             return grab(Held::Area(p));
         };
         let was = desk.chosen();
+        let cell = {
+            let d = desk.design.borrow();
+            let item = &d.pages[page].items[hit];
+            if let Part::Table(table) = &item.part { Some(cell_at(&d, item, table, p.x, p.y)) } else { None }
+        };
         let unit = desk.design.borrow().group_of(page, hit);
         if e.modifierFlags().contains(NSEventModifierFlags::Shift) {
             let (mut all, had) = (was.clone(), was.contains(&hit));
@@ -839,6 +978,7 @@ impl Canvas {
         if e.clickCount() == 2 {
             // This one, also if it is in a group.
             desk.select(Some(hit));
+            desk.use_cell(cell);
             self.open_item();
             return;
         }
@@ -855,7 +995,7 @@ impl Canvas {
             }
             desk.chosen().into_iter().filter(|i| !items[*i].locked).map(|i| (i, items[i].clone())).collect()
         };
-        grab(Held::Items(items, unit));
+        grab(Held::Items(items, unit, cell.filter(|_| was == [hit])));
     }
 
     /// Type in the selected item, or move its picture within the frame.
@@ -893,7 +1033,7 @@ impl Canvas {
                 return;
             }
             drag.before = Some(desk.design.borrow().clone());
-            if let Held::Items(items, _) = &mut drag.what
+            if let Held::Items(items, ..) = &mut drag.what
                 && flags.contains(NSEventModifierFlags::Option)
             {
                 // Leave those where they were, and move copies.
@@ -920,7 +1060,16 @@ impl Canvas {
                 }
                 lines
             }
-            Held::Items(items, _) => {
+            Held::Border(item, column) => {
+                let Some(i) = desk.selected() else { return };
+                if let (Part::Table(was), Part::Table(table)) = (&item.part, &mut design.pages[page].items[i].part) {
+                    table.clone_from(was);
+                    table.move_border(*column, dx / item.w);
+                }
+                fit_texts(&mut design);
+                (None, None)
+            }
+            Held::Items(items, ..) => {
                 let Some([l, t, r, b]) = bounds(items.iter().map(|i| &i.1)) else { return };
                 let (l, t, r, b) = (l + dx, t + dy, r + dx, b + dy);
                 let x = snap(&xs, &[l, (l + r) * 0.5, r], reach);
@@ -976,6 +1125,9 @@ impl Canvas {
         let by = if e.modifierFlags().contains(NSEventModifierFlags::Shift) { 10.0 } else { 1.0 };
         let nudge = |x: f64, y: f64| desk.move_chosen(x, y);
         let has = !desk.chosen.borrow().is_empty();
+        if desk.cell().is_some() {
+            return self.key_in_table(&desk, e);
+        }
         match e.keyCode() {
             48 => {
                 let count = desk.design.borrow().pages[desk.page.get()].items.len();
@@ -997,6 +1149,78 @@ impl Canvas {
             125 => nudge(0.0, by),
             126 => nudge(0.0, -by),
             _ => return false,
+        }
+        true
+    }
+
+    /// A key while a cell is selected, but not typed in.
+    fn key_in_table(&self, desk: &Rc<Desk>, e: &NSEvent) -> bool {
+        let Some((r, c)) = desk.cell() else { return false };
+        let flags = e.modifierFlags();
+        match e.keyCode() {
+            48 => {
+                if let Some(next) = desk.next_cell(flags.contains(NSEventModifierFlags::Shift)) {
+                    desk.use_cell(Some(next));
+                }
+            }
+            51 | 117 => desk.delete(),
+            53 => desk.use_cell(None),
+            36 | 76 => self.type_in(),
+            123 => desk.use_cell(Some((r, c.saturating_sub(1)))),
+            124 => self.go_to_cell(desk, (r, c + 1)),
+            125 => self.go_to_cell(desk, (r + 1, c)),
+            126 => desk.use_cell(Some((r.saturating_sub(1), c))),
+            _ => {
+                let types = !flags.intersects(NSEventModifierFlags::Command | NSEventModifierFlags::Control)
+                    && e.characters().is_some_and(|t| {
+                        // Function keys have characters of their own.
+                        t.to_string().chars().next().is_some_and(|c| !c.is_control() && !('\u{f700}'..='\u{f8ff}').contains(&c))
+                    });
+                if !types {
+                    return false;
+                }
+                // It takes the place of what was there, which is selected.
+                self.type_in();
+                if let Some(tv) = self.editor_view() {
+                    tv.keyDown(e);
+                }
+            }
+        }
+        true
+    }
+
+    fn go_to_cell(&self, desk: &Rc<Desk>, cell: Spot) {
+        if let Some(Item { part: Part::Table(table), .. }) = desk.item() {
+            desk.use_cell(Some(table.within(cell)));
+        }
+    }
+
+    /// Tab and Return go on in another cell.
+    fn leave_cell(&self, command: Sel) -> bool {
+        let Some(desk) = self.desk() else { return false };
+        if command == sel!(insertTab:) || command == sel!(insertBacktab:) {
+            let back = command == sel!(insertBacktab:);
+            self.end_typing();
+            match desk.next_cell(back) {
+                Some(next) => desk.use_cell(Some(next)),
+                // After the last cell comes another row.
+                None if !back => {
+                    let row = desk.cell().map_or(0, |c| c.0);
+                    desk.edit_table(|t| t.add_row(row));
+                    self.go_to_cell(&desk, (row + 1, 0));
+                }
+                None => return true,
+            }
+            self.type_in();
+        } else if command == sel!(insertNewline:) {
+            self.end_typing();
+            let Some((row, column)) = desk.cell() else { return true };
+            self.go_to_cell(&desk, (row + 1, column));
+            if desk.cell() != Some((row, column)) {
+                self.type_in();
+            }
+        } else {
+            return false;
         }
         true
     }
@@ -1028,17 +1252,30 @@ impl Canvas {
         }
         let board = NSPasteboard::generalPasteboard();
         board.clearContents();
-        let words = items.iter().filter_map(Item::words).collect::<Vec<_>>().join("\n");
+        let cell = desk.cell();
+        let words = |item: &Item| match (&item.part, cell) {
+            (Part::Table(t), Some((r, c))) => Some(t.rows[r][c].clone()),
+            (Part::Table(t), None) => Some(t.text()),
+            _ => item.words().map(String::from),
+        };
+        let words = items.iter().filter_map(words).collect::<Vec<_>>().join("\n");
         let words = if words.is_empty() { " " } else { &words };
         // SAFETY: A constant of AppKit.
         board.setString_forType(&NSString::from_str(words), unsafe { NSPasteboardTypeString });
-        COPIED.set(Some((items, desk.folder(), board.changeCount())));
+        // Of a cell only the words were copied.
+        COPIED.set(cell.is_none().then(|| (items, desk.folder(), board.changeCount())));
         true
     }
 
     fn paste_item(&self) {
         let Some(desk) = self.desk() else { return };
         let board = NSPasteboard::generalPasteboard();
+        // SAFETY: A constant of AppKit.
+        let text = board.stringForType(unsafe { NSPasteboardTypeString }).map(|t| t.to_string());
+        if let (Some(cell), Some(text)) = (desk.cell(), &text) {
+            let cells = cells_of(text).unwrap_or_else(|| vec![vec![text.trim().to_string()]]);
+            return desk.edit_table(|t| t.fill(cell, &cells));
+        }
         let ours = COPIED.with_borrow(|c| c.clone().filter(|c| c.2 == board.changeCount()));
         if let Some((items, folder, _)) = ours {
             for item in &items {
@@ -1053,16 +1290,19 @@ impl Canvas {
             }
             // On another page a button that leads there would make little sense, but it is kept.
             desk.add_all(set_off(items));
+        } else if let Some(cells) = text.as_deref().and_then(cells_of) {
+            // Before pictures, as spreadsheets copy one of the cells as well.
+            desk.add_table(Table::new(cells));
         } else if let Some(image) = picture_on(&board) {
             desk.use_picture(&image, None);
-        } else if let Some(text) = board.stringForType(unsafe { NSPasteboardTypeString }) {
+        } else if let Some(text) = text {
             let w = desk.design.borrow().width * 0.4;
-            desk.add_part(text_part(text.to_string().trim(), Tone::Dark), w, 20.0);
+            desk.add_part(text_part(text.trim(), Tone::Dark), w, 20.0);
         }
     }
 
     fn editor_view(&self) -> Option<Retained<NSTextView>> {
-        self.ivars().editor.borrow().as_ref().map(|e| e.1.clone())
+        self.ivars().editor.borrow().as_ref().map(|e| e.2.clone())
     }
 
     fn typing_in(&self) -> Option<Item> {
@@ -1076,14 +1316,24 @@ impl Canvas {
     pub fn type_in(&self) {
         self.end_typing();
         let Some((desk, item)) = self.desk().and_then(|d| Some((d.clone(), d.item()?))) else { return };
-        let (Some(i), Some(words)) = (desk.selected(), item.words()) else { return };
+        let Some(i) = desk.selected() else { return };
+        let spot = desk.cell().unwrap_or((0, 0));
+        if matches!(item.part, Part::Table(_)) {
+            desk.use_cell(Some(spot));
+        }
         let d = desk.design.borrow();
         let k = self.place().0;
-        let frame = match item.part {
-            Part::Button { .. } => title_frame(&d, &item),
-            _ => rect(item.x, item.y, item.w, item.h),
+        let (words, frame, look) = match &item.part {
+            Part::Table(t) => {
+                let place = cell_words(t, cell_box(&d, &item, t, spot));
+                (t.rows[spot.0][spot.1].as_str(), place, cell_look(&d, t, spot, k))
+            }
+            Part::Button { title, .. } => (title.as_str(), title_frame(&d, &item), attributes(&d, &item, k)),
+            Part::Text { text, .. } => {
+                (text.as_str(), rect(item.x, item.y, item.w, item.h), attributes(&d, &item, k))
+            }
+            _ => return,
         };
-        let look = attributes(&d, &item, k);
         let frame = self.on_screen(frame);
         let tv = NSTextView::initWithFrame(self.mtm().alloc(), frame);
         tv.setDrawsBackground(false);
@@ -1108,9 +1358,11 @@ impl Canvas {
         if let Some(storage) = unsafe { tv.textStorage() } {
             storage.setAttributedString(&text);
         }
-        let ink = match item.part {
-            Part::Button { tone, .. } => d.ink_on(tone),
-            Part::Text { tone, .. } => d.color(tone),
+        let ink = match &item.part {
+            Part::Table(t) if t.header && spot.0 == 0 => d.ink_on(t.tone),
+            Part::Table(_) => d.color(Tone::Dark),
+            Part::Button { tone, .. } => d.ink_on(*tone),
+            Part::Text { tone, .. } => d.color(*tone),
             _ => [0; 3],
         };
         unsafe { tv.setTypingAttributes(&look) };
@@ -1119,7 +1371,7 @@ impl Canvas {
         tv.setDelegate(Some(ProtocolObject::from_ref(self)));
         drop(d);
         self.addSubview(&tv);
-        self.ivars().editor.replace(Some((i, tv.clone())));
+        self.ivars().editor.replace(Some((i, spot, tv.clone())));
         if let Some(w) = self.window() {
             w.makeFirstResponder(Some(&tv));
         }
@@ -1129,7 +1381,7 @@ impl Canvas {
     /// Keep what was typed.
     pub fn end_typing(&self) {
         // Taken first, because removing the view ends it again.
-        let Some((i, tv)) = self.ivars().editor.take() else { return };
+        let Some((i, (row, column), tv)) = self.ivars().editor.take() else { return };
         let typed = tv.string().to_string();
         tv.setDelegate(None);
         let had_focus = tv.window().and_then(|w| w.firstResponder()).is_some_and(|f| {
@@ -1147,6 +1399,10 @@ impl Canvas {
                     // A text without words could not be seen or found again.
                     Part::Text { .. } if typed.trim().is_empty() => drop(items.remove(i)),
                     Part::Text { text, .. } => *text = typed,
+                    Part::Table(t) => match cells_of(&typed) {
+                        Some(cells) => t.fill((row, column), &cells),
+                        None => t.rows[row][column] = typed.trim().to_string(),
+                    },
                     Part::Button { title, .. } => *title = typed.split_whitespace().collect::<Vec<_>>().join(" "),
                     _ => {}
                 }
@@ -1251,6 +1507,26 @@ mod tests {
         desk.alike.set(true);
         desk.edit_look(|i| *i.tone_mut().unwrap() = Tone::Main);
         assert_eq!(desk.design.borrow().alike(0, 0).len(), 3);
+    }
+
+    #[test]
+    fn cells_are_worked_on_one_after_the_other() {
+        let d = oxie_core::design::layouts(false).remove(5).0;
+        let desk = Desk::new(d, PathBuf::new(), Box::new(|_| {}));
+        desk.add_table(Table::empty(2, 2));
+        assert_eq!((desk.cell(), desk.next_cell(false)), (None, None));
+        desk.use_cell(Some((0, 1)));
+        assert_eq!((desk.next_cell(false), desk.next_cell(true)), (Some((1, 0)), Some((0, 0))));
+        desk.edit_table(|t| t.rows[0][1] = "x".into());
+        desk.delete();
+        assert!(matches!(desk.item().unwrap().part, Part::Table(t) if t.rows[0][1].is_empty()));
+        desk.use_cell(Some((1, 1)));
+        assert_eq!(desk.next_cell(false), None);
+        desk.edit_table(|t| t.remove_row(1));
+        assert_eq!(desk.cell(), Some((0, 1)), "a row that is there");
+        desk.use_cell(None);
+        desk.delete();
+        assert!(desk.design.borrow().pages[0].items.is_empty());
     }
 
     #[test]

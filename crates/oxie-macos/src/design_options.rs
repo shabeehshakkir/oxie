@@ -15,6 +15,7 @@ use oxie_core::ControlAction;
 use oxie_core::control::web_address;
 use oxie_core::design::{Design, FONTS, Item, LARGEST_ZOOM, PALETTES, Part, TextAlign, Tone};
 use oxie_core::design_check::check;
+use oxie_core::design_table::Table;
 
 use crate::design_canvas::Desk;
 use crate::design_draw::{rect, rgb};
@@ -374,6 +375,48 @@ fn show_check(b: &mut Builder, desk: &Rc<Desk>, design: &Design) {
     }
 }
 
+fn show_table(b: &mut Builder, desk: &Rc<Desk>, table: &Table) {
+    b.section("Text Size");
+    let d = desk.clone();
+    b.choice(&["A−", &format!("{} pt", table.size.round()), "A+"], None, move |i| {
+        d.edit_table(|t| t.size = (t.size + i as f64 - 1.0).clamp(5.0, 60.0));
+    });
+    let d = desk.clone();
+    b.check("Header Row", table.header, move |on| d.edit_table(|t| t.header = on));
+    let d = desk.clone();
+    b.check("Striped Rows", table.stripes, move |on| d.edit_table(|t| t.stripes = on));
+    b.y += 8.0;
+    // Without a cell it is about the end of the table.
+    let cell = desk.cell();
+    let (row, column) = cell.unwrap_or((table.rows.len() - 1, table.columns() - 1));
+    b.section(&if cell.is_some() { format!("Row {}", row + 1) } else { "Last Row".into() });
+    let d = desk.clone();
+    b.choice(&["Add Below", "Delete"], None, move |i| {
+        d.edit_table(|t| if i == 0 { t.add_row(row) } else { t.remove_row(row) });
+        if i == 0 && cell.is_some() {
+            d.use_cell(Some((row + 1, column)));
+        }
+    });
+    b.section(&if cell.is_some() { format!("Column {}", column + 1) } else { "Last Column".into() });
+    let d = desk.clone();
+    b.choice(&["Add After", "Delete"], None, move |i| {
+        d.edit_table(|t| if i == 0 { t.add_column(column) } else { t.remove_column(column) });
+        if i == 0 && cell.is_some() {
+            d.use_cell(Some((row, column + 1)));
+        }
+    });
+    if cell.is_some() {
+        b.y -= 6.0;
+        let d = desk.clone();
+        b.choice(&["Left", "Center", "Right"], Some(table.aligns[column] as usize), move |i| {
+            d.edit_table(|t| t.aligns[column] = TextAlign::ALL[i]);
+        });
+    } else {
+        b.hint("Double-click a cell to type in it.");
+        b.y += 6.0;
+    }
+}
+
 /// Options of several items.
 fn show_many(b: &mut Builder, desk: &Rc<Desk>, chosen: &[usize]) {
     b.title(&format!("{} Items", chosen.len()));
@@ -663,6 +706,10 @@ fn show_item(b: &mut Builder, desk: &Rc<Desk>, item: &Item, asks: &Asks) {
                     *round = i == 1;
                 }
             }));
+        }
+        Part::Table(table) => {
+            b.title("Table");
+            show_table(b, desk, table);
         }
         Part::Code { address } => {
             b.title("QR Code");

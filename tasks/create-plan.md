@@ -44,5 +44,7 @@ check before export, several items at once (align, same gaps, group, lock), pict
 corners and opacity, items on later pages, all alike texts at once, lists and line spacing, QR codes,
 exact places, and a narrower fold-in panel for the tri-fold.
 
-Not now: tables, text that flows between frames, CMYK. Not at all, as they are heavy or need the internet:
+Tables: done after 0.5.0.
+
+Not now: text that flows between frames, CMYK. Not at all, as they are heavy or need the internet:
 stock pictures, data merge, InDesign import.

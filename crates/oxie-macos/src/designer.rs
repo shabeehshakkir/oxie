@@ -22,6 +22,7 @@ use objc2_foundation::{
 };
 use oxie_core::design::{Design, FONTS, PALETTES, Part, Tone, layouts};
 use oxie_core::design_check::check;
+use oxie_core::design_table::Table;
 
 use crate::design_canvas::{Canvas, Changed, Desk, new_button, text_part};
 use crate::design_draw::{Pictures, draw_page, fit_texts, pdf_of, rect};
@@ -537,6 +538,7 @@ impl Designer {
                     ("Text", "character.textbox"),
                     ("Picture", "photo"),
                     ("Shape", "square.on.circle"),
+                    ("Table", "tablecells"),
                     ("Button", "button.horizontal"),
                     ("QR Code", "qrcode"),
                 ];
@@ -907,9 +909,13 @@ impl Designer {
                 self.choose_picture();
             }
             2 => desk.add_part(Part::Shape { tone: Tone::Accent, round: false }, 140.0, 90.0),
-            3 => desk.add_part(new_button(), 130.0, 31.0),
+            3 => {
+                desk.add_table(Table::empty(4, 3));
+                v.canvas.type_in();
+            }
+            4 => desk.add_part(new_button(), 130.0, 31.0),
             // 2.5 cm is easy to scan.
-            4 => desk.add_part(Part::Code { address: String::new() }, 71.0, 71.0),
+            5 => desk.add_part(Part::Code { address: String::new() }, 71.0, 71.0),
             _ => {}
         }
     }

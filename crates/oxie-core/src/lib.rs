@@ -7,6 +7,7 @@ pub mod crop;
 pub mod diff;
 pub mod design;
 pub mod design_check;
+pub mod design_table;
 pub mod document;
 pub mod docx;
 pub mod engine;

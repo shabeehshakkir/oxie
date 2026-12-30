@@ -106,6 +106,14 @@ pub fn check(design: &Design, pixels: impl Fn(&str) -> Option<(f64, f64)>) -> Ve
                         add(Problem::HardToRead);
                     }
                 }
+                Part::Table(_) => {
+                    if is_near_edge(design, p, item) {
+                        add(Problem::NearEdge);
+                    }
+                    if behind(design, p, i).is_some_and(|b| contrast(design.color(Tone::Dark), b) < READABLE) {
+                        add(Problem::HardToRead);
+                    }
+                }
                 Part::Button { action: ControlAction::None, .. } => add(Problem::DeadButton),
                 Part::Code { address } if address.is_empty() => add(Problem::EmptyCode),
                 Part::Code { .. } if item.w < LEAST_CODE - 0.01 => add(Problem::SmallCode),
