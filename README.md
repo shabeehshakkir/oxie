@@ -22,6 +22,9 @@ After that Oxie keeps itself up to date: it looks for a new version every few ho
 ## Battery and memory
 
 - On battery or in Low Power Mode, Oxie puts off reading a large library and recognizing the text of scans.
+- On battery, only the pages around the one you read are read ahead. Search, Ask and the outline read the rest when you use them.
+- The text of the PDFs opened last is kept, so the next time nothing has to be read again. Clearing the recent PDFs deletes it, and PDFs with a password are never kept.
+- On Apple silicon, work nobody waits for runs on the efficiency cores.
 - Tabs in the background give back most of their memory after a short while.
 
 ## Quick start

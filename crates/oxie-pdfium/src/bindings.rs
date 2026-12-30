@@ -9,7 +9,7 @@ use std::sync::{Arc, OnceLock};
 
 use libloading::Library;
 use oxie_core::EngineError;
-use parking_lot::Mutex;
+use crate::lock::ApiLock;
 
 pub type FPDF_DOCUMENT = *mut c_void;
 pub type FPDF_PAGE = *mut c_void;
@@ -614,7 +614,7 @@ pub struct PdfiumLib {
     pub fns: PdfiumFns,
     /// Global serialization lock protecting PDFium's non-thread-safe internals
     /// when multiple document tabs or tests exist in the same process.
-    pub api_lock: Mutex<()>,
+    pub api_lock: ApiLock,
 }
 
 // SAFETY: Every call into PDFium is serialized via `api_lock`.
@@ -622,7 +622,7 @@ unsafe impl Send for PdfiumLib {}
 unsafe impl Sync for PdfiumLib {}
 
 static GLOBAL_LIB: OnceLock<Arc<PdfiumLib>> = OnceLock::new();
-static INIT_LOCK: Mutex<()> = Mutex::new(());
+static INIT_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 impl PdfiumLib {
     pub fn load_default() -> Result<Arc<Self>, EngineError> {
@@ -832,7 +832,7 @@ impl PdfiumLib {
         let arc = Arc::new(Self {
             _library: library,
             fns,
-            api_lock: Mutex::new(()),
+            api_lock: ApiLock::new(),
         });
         let _ = GLOBAL_LIB.set(Arc::clone(&arc));
         Ok(GLOBAL_LIB.get().cloned().unwrap_or(arc))

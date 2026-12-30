@@ -352,6 +352,12 @@ pub struct DocumentTabState {
     pub shared: SharedGraphicsHandle,
     pub initial_saved_page: Option<PageIndex>,
     next_index_page: u32,
+    /// Somebody needs the text of every page.
+    read_all: bool,
+    /// Whether pages nobody asked for may be read, and when that was looked up.
+    may_read_ahead: Option<(std::time::Instant, bool)>,
+    /// The file whose text is to be kept once all of it has been read.
+    keep_text: Option<crate::kept_text::Stamp>,
     /// The certificate signatures in the file, once checked.
     pub signatures: Vec<SignatureReport>,
     signature_check: Arc<parking_lot::Mutex<Option<Vec<SignatureReport>>>>,
@@ -376,6 +382,8 @@ impl DocumentTabState {
         let wake_for_checks = Arc::clone(&wake);
         let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let saved = reading_state::load_doc_state(path);
+        // A PDF with a password leaves nothing behind.
+        let stamp = if password.is_none() { crate::kept_text::Stamp::of(path) } else { None };
 
         let (doc_id, session, pool) = {
             let mut g = shared.borrow_mut();
@@ -428,7 +436,9 @@ impl DocumentTabState {
         viewport.theme = theme;
         viewport.rotation = rotation;
 
-        let search_index = DocumentSearchIndex::new(meta.page_count);
+        let kept = stamp.and_then(|s| crate::kept_text::load(path, s, meta.page_count));
+        let keep_text = stamp.filter(|_| kept.is_none());
+        let search_index = kept.unwrap_or_else(|| DocumentSearchIndex::new(meta.page_count));
         let annotations = AnnotationStore::from_items(annotations_io::load_annotations(path));
         let epoch = Arc::new(AtomicU64::new(1));
         let scheduler = RenderScheduler::spawn(session, epoch, pool, Some(wake));
@@ -506,6 +516,9 @@ impl DocumentTabState {
             shared,
             initial_saved_page,
             next_index_page: 0,
+            read_all: false,
+            may_read_ahead: None,
+            keep_text,
             signatures: Vec::new(),
             signature_check: Arc::default(),
             sign_job: None,
@@ -1011,8 +1024,11 @@ impl DocumentTabState {
 
     fn schedule_background_indexing(&mut self, batch: u32) {
         let total = self.page_count();
-        let end = (self.next_index_page + batch).min(total);
-        while self.next_index_page < end {
+        if self.next_index_page >= total || !(self.read_all || self.reads_ahead()) {
+            return;
+        }
+        let mut left = batch;
+        while self.next_index_page < total && left > 0 {
             let page = PageIndex::new(self.next_index_page);
             self.next_index_page += 1;
             if self.search_index.has_page(page) {
@@ -1023,6 +1039,30 @@ impl DocumentTabState {
                 page,
                 priority: JobPriority::TextExtract,
             });
+            left -= 1;
+        }
+    }
+
+    /// On battery only the pages around the one being read are read, until more are needed.
+    fn reads_ahead(&mut self) -> bool {
+        const GOOD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
+        if let Some((_, may)) = self.may_read_ahead.filter(|(at, _)| at.elapsed() < GOOD_FOR) {
+            return may;
+        }
+        let power = crate::power::now();
+        let may = !power.on_battery && !power.low_power;
+        self.may_read_ahead = Some((std::time::Instant::now(), may));
+        may
+    }
+
+    /// Once every page has been read there is no hurry, and the text can be kept.
+    fn text_was_read(&mut self) {
+        if !self.search_index.is_complete() {
+            return;
+        }
+        self.scheduler.set_hurry(false);
+        if let Some(stamp) = self.keep_text.take() {
+            crate::kept_text::save(&self.path, stamp, &self.search_index);
         }
     }
 
@@ -1149,6 +1189,7 @@ impl DocumentTabState {
                         self.ocr_pages.remove(&page);
                     }
                     self.search_index.insert_page(page, text);
+                    self.text_was_read();
                     self.text_pages_ready.push(page);
                     // Its first heading names the bookmark.
                     self.bookmarks_dirty |= self.bookmarks.contains(&page);
@@ -1213,6 +1254,8 @@ impl DocumentTabState {
                     }
                 }
                 SchedulerEvent::MutationApplied(summary) => {
+                    // What is read from now on is not what the file says.
+                    self.keep_text = None;
                     self.pending_edits = self.pending_edits.saturating_sub(1);
                     self.is_dirty = summary.dirty;
                     self.can_undo = summary.can_undo;
@@ -1335,6 +1378,15 @@ impl DocumentTabState {
                 SchedulerEvent::Error { job: JobKey::Markups(_, page), .. } => {
                     self.continue_markup_scan(page);
                 }
+                SchedulerEvent::Error { job: JobKey::Text(_, page), .. } => {
+                    // Nobody should wait for a page that cannot be read.
+                    if !self.search_index.has_page(page) {
+                        self.keep_text = None;
+                        self.search_index.insert_page(page, oxie_core::PageText::default());
+                        self.text_was_read();
+                        self.text_pages_ready.push(page);
+                    }
+                }
                 SchedulerEvent::Error { .. } => {}
             }
         }
@@ -1375,6 +1427,11 @@ impl DocumentTabState {
 
     /// Read the text of every page that has not been read yet.
     pub fn index_all_pages(&mut self) {
+        if self.search_index.is_complete() {
+            return;
+        }
+        self.read_all = true;
+        self.scheduler.set_hurry(true);
         let remaining = self.page_count().saturating_sub(self.next_index_page);
         if remaining > 0 {
             self.schedule_background_indexing(remaining);

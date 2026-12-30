@@ -54,6 +54,10 @@ impl OutlineNode {
     }
 }
 
+/// How far down the middle of the row of window tabs is. What tops the panels beside the page is
+/// on the same line, also without tabs, so that it stays where it is when a second PDF opens.
+pub const TAB_ROW: f64 = 66.0;
+const SEGMENTED_BOTTOM: f64 = TAB_ROW + 14.0;
 /// Largest thumbnail; A4 and Letter pages fill the height.
 const THUMB_MAX: NSSize = NSSize::new(148.0, 180.0);
 /// Room under a thumbnail for its page number.
@@ -618,6 +622,13 @@ impl SidebarHandler {
                 crate::motion::set_shown(v, sel == tab);
             }
         }
+        // Without chapters of its own, a PDF gets them from the headings on its pages.
+        if sel == TAB_OUTLINE
+            && let Ok(mut st) = iv.state.try_borrow_mut()
+            && st.outline.is_empty()
+        {
+            st.index_all_pages();
+        }
         self.update_empty_state();
     }
 
@@ -917,16 +928,15 @@ impl SidebarComponents {
         }
     }
 
-    pub fn sync_top_inset(&self, top_chrome: f64) {
+    pub fn lay_out(&self) {
         let sz = self.view.bounds().size;
         let w = sz.width.max(120.0);
         let h = sz.height.max(160.0);
-        let seg_top_offset = top_chrome + 36.0;
         self.segmented.setFrame(NSRect::new(
-            NSPoint::new(14.0, (h - seg_top_offset).max(8.0)),
+            NSPoint::new(14.0, (h - SEGMENTED_BOTTOM).max(8.0)),
             NSSize::new((w - 28.0).max(40.0), 28.0),
         ));
-        let content_h = (h - seg_top_offset - 8.0 - FOOTER_HEIGHT).max(40.0);
+        let content_h = (h - SEGMENTED_BOTTOM - 8.0 - FOOTER_HEIGHT).max(40.0);
         let content_frame = NSRect::new(NSPoint::new(0.0, FOOTER_HEIGHT), NSSize::new(w, content_h));
         let iv = self.handler.ivars();
         for slot in [
@@ -1018,7 +1028,6 @@ pub fn build_sidebar(
 ) -> SidebarComponents {
     let win_h = 820.0;
     let width = 232.0;
-    let seg_top_offset = 88.0;
 
     let root = NSView::initWithFrame(
         mtm.alloc(),
@@ -1088,7 +1097,7 @@ pub fn build_sidebar(
     }
     seg.setSelectedSegment(0);
     seg.setFrame(NSRect::new(
-        NSPoint::new(14.0, win_h - seg_top_offset),
+        NSPoint::new(14.0, win_h - SEGMENTED_BOTTOM),
         NSSize::new(width - 28.0, 28.0),
     ));
     seg.setAutoresizingMask(
@@ -1098,7 +1107,7 @@ pub fn build_sidebar(
 
     let content_frame = NSRect::new(
         NSPoint::new(0.0, FOOTER_HEIGHT),
-        NSSize::new(width, win_h - seg_top_offset - 8.0 - FOOTER_HEIGHT),
+        NSSize::new(width, win_h - SEGMENTED_BOTTOM - 8.0 - FOOTER_HEIGHT),
     );
 
     let make_table = |tag: isize, id: &str, hidden: bool| {

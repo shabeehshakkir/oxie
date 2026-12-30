@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use oxie_core::{OutlineItem, PageIndex, PageText, expand_ligature, normalize_quote};
 
-use crate::packed::PackedPage;
+use crate::packed::{PackedPage, Reader, squeeze, stretch};
 
 /// Indexed text for one PDF page with ligature/hyphen normalization and byte->char mapping
 /// so normalized or regex matches map cleanly back to exact `PageRect` highlight strips.
@@ -124,8 +124,23 @@ fn next_after_newline(chars: &[oxie_core::TextChar], start: usize) -> Option<usi
     }
 }
 
+/// A page with fewer letters may be a scan whose words were not recognized.
+const FEW_LETTERS: usize = 15;
+/// More than the text of any PDF takes, whatever a file says.
+const MOST_BYTES: usize = 1 << 29;
+
 /// Pages kept open at once. The ones on the screen and around them fit in.
 const OPEN_PAGES: usize = 24;
+
+/// Notices damage, not malice.
+fn checksum(bytes: &[u8]) -> u64 {
+    let words = bytes.chunks(8).map(|c| {
+        let mut word = [0; 8];
+        word[..c.len()].copy_from_slice(c);
+        u64::from_le_bytes(word)
+    });
+    words.fold(bytes.len() as u64, |h, w| (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95))
+}
 
 struct Slot {
     packed: PackedPage,
@@ -160,6 +175,82 @@ impl DocumentSearchIndex {
             self.total_words = self.total_words.saturating_sub(old.words);
         }
         self.total_words += words;
+    }
+
+    /// Everything that was read, for a file. What is returned finishes the work, on any thread.
+    pub fn to_file(&self) -> impl FnOnce() -> Vec<u8> + Send + use<> {
+        fn put(out: &mut Vec<u8>, bytes: &[u8]) {
+            out.extend((bytes.len() as u32).to_le_bytes());
+            out.extend(bytes);
+        }
+        // The pages are packed already, but their words are not.
+        let (mut pages, mut words) = (Vec::new(), Vec::new());
+        pages.extend(self.total_pages.to_le_bytes());
+        pages.extend((self.pages.len() as u32).to_le_bytes());
+        for (page, s) in &self.pages {
+            let (full, packed) = s.packed.parts();
+            for n in [page.0, s.words as u32, full, s.headings.len() as u32] {
+                pages.extend(n.to_le_bytes());
+            }
+            put(&mut pages, packed);
+            put(&mut words, s.folded.as_bytes());
+            for h in &s.headings {
+                put(&mut words, h.title.as_bytes());
+            }
+        }
+        move || {
+            let mut body = (words.len() as u32).to_le_bytes().to_vec();
+            put(&mut body, &squeeze(&words).unwrap_or(words));
+            body.append(&mut pages);
+            let mut file = checksum(&body).to_le_bytes().to_vec();
+            file.append(&mut body);
+            file
+        }
+    }
+
+    /// What `to_file` made, if it is for a PDF with this many pages. Pages that may be scans are
+    /// left out, so that they are looked at again.
+    pub fn from_file(bytes: &[u8], total_pages: u32) -> Option<Self> {
+        let mut pages = Reader(bytes);
+        if u64::from_le_bytes(pages.take(8)?.try_into().ok()?) != checksum(pages.0) {
+            return None;
+        }
+        let full = u32::from_le_bytes(pages.word()?) as usize;
+        let len = u32::from_le_bytes(pages.word()?) as usize;
+        let words = pages.take(len)?;
+        if full > MOST_BYTES {
+            return None;
+        }
+        let stretched;
+        let mut words = Reader(if len == full {
+            words
+        } else {
+            stretched = stretch(words, full)?;
+            &stretched[..]
+        });
+        let mut index = Self::new(total_pages);
+        if u32::from_le_bytes(pages.word()?) != total_pages {
+            return None;
+        }
+        for _ in 0..pages.count()? {
+            let page = PageIndex::new(u32::from_le_bytes(pages.word()?));
+            let word_count = pages.count()?;
+            let full = u32::from_le_bytes(pages.word()?);
+            let headings = pages.count()?;
+            let len = pages.count()?;
+            let packed = PackedPage::from_parts(full, pages.take(len)?)?;
+            let folded: Box<str> = words.text()?.into();
+            let headings = (0..headings)
+                .map(|_| Some(OutlineItem { title: words.text()?.to_string(), target_page: Some(page), children: Vec::new() }))
+                .collect::<Option<Vec<_>>>()?;
+            let letters = folded.chars().filter(|c| !c.is_whitespace()).take(FEW_LETTERS).count();
+            if page.0 >= total_pages || letters < FEW_LETTERS {
+                continue;
+            }
+            index.total_words += word_count;
+            index.pages.insert(page, Slot { packed, folded, words: word_count, headings, open: OnceCell::new() });
+        }
+        Some(index)
     }
 
     pub fn page_text(&self, page: PageIndex) -> Option<&PageText> {
@@ -239,5 +330,44 @@ impl DocumentSearchIndex {
             .iter()
             .filter(move |(_, s)| folded.is_none_or(|f| s.folded.contains(f)))
             .map(|(page, s)| (*page, IndexedPage::build(s.packed.open())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxie_core::{PageRect, TextChar};
+
+    fn page(text: &str) -> PageText {
+        let at = |i: usize| PageRect::new(i as f32 * 6.0, 700.0, 5.5, 11.0);
+        PageText::from_chars(text.chars().enumerate().map(|(i, c)| TextChar::simple(c, at(i))).collect())
+    }
+
+    #[test]
+    fn what_was_read_comes_back_from_a_file() {
+        let mut index = DocumentSearchIndex::new(4);
+        index.insert_page(PageIndex::new(0), page("Die Zürcher Straße is long and Wide"));
+        index.insert_page(PageIndex::new(1), page("12"));
+        index.insert_page(PageIndex::new(3), page("The last page of this little document"));
+        let file = index.to_file()();
+        let back = DocumentSearchIndex::from_file(&file, 4).unwrap();
+        // The page with next to nothing on it is looked at again.
+        assert_eq!(back.indexed_count(), 2);
+        assert!(!back.has_page(PageIndex::new(1)));
+        for p in [0, 3].map(PageIndex::new) {
+            assert_eq!(back.plain_text(p), index.plain_text(p));
+            assert_eq!(back.page_text(p).unwrap().chars.len(), index.page_text(p).unwrap().chars.len());
+        }
+        assert_eq!(back.total_words(), index.total_words() - 1);
+        assert!(DocumentSearchIndex::from_file(&file, 5).is_none(), "another number of pages");
+        let same = |b: Option<DocumentSearchIndex>| {
+            b.is_none_or(|b| [0, 3].map(PageIndex::new).iter().all(|p| b.plain_text(*p) == index.plain_text(*p)))
+        };
+        for i in 0..file.len() {
+            let mut bad = file.clone();
+            bad[i] ^= 0x41;
+            assert!(same(DocumentSearchIndex::from_file(&bad, 4)), "damaged at {i}");
+            assert!(same(DocumentSearchIndex::from_file(&file[..i], 4)), "cut at {i}");
+        }
     }
 }

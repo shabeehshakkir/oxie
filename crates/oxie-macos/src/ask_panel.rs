@@ -24,13 +24,13 @@ use oxie_search::{page_mentions, passages_for};
 use crate::ask::{self, Reply};
 use crate::glass::{apply_capsule_shape, sf_symbol_sized};
 use crate::pdf_view::OxiePdfView;
+use crate::sidebar::TAB_ROW;
 use crate::state::TabStateRc;
 
 const PAD: f64 = 16.0;
 /// Room for the corners of the field at the bottom.
 const FIELD_PAD: f64 = 8.0;
 const FIELD_MAX: f64 = 96.0;
-const HEADER: f64 = 40.0;
 /// Letters of the PDF that go along with a question. The model reads about 4000 words at once.
 const ROOM: usize = 8000;
 const IDEAS: [(&str, &str, &str); 3] = [
@@ -111,10 +111,11 @@ pub struct AskIvars {
     field: Retained<NSTextField>,
     send: Retained<NSButton>,
     hint: Retained<NSTextField>,
-    top: Cell<f64>,
     turns: RefCell<Vec<Turn>>,
     views: RefCell<Vec<TurnView>>,
     asking: Cell<bool>,
+    /// The room for the question that is asked once every page has been read.
+    waiting: Cell<Option<usize>>,
     /// Why nothing can be asked on this Mac now.
     hindrance: Cell<Option<&'static str>>,
 }
@@ -242,12 +243,21 @@ impl AskHandler {
 
     fn send_question(&self, room: usize) {
         let v = self.ivars();
+        {
+            // An answer from half of the pages would be wrong.
+            let mut st = v.state.borrow_mut();
+            st.index_all_pages();
+            if !st.search_index.is_complete() {
+                v.asking.set(true);
+                v.waiting.set(Some(room));
+                return;
+            }
+        }
         let mut turns = v.turns.borrow_mut();
         let Some((turn, before)) = turns.split_last_mut() else { return };
         let before = before.last().filter(|t| !t.answer.is_empty());
         let passages = {
-            let mut st = v.state.borrow_mut();
-            st.index_all_pages();
+            let st = v.state.borrow();
             // "And why?" is about what was asked before.
             let whole = match before {
                 Some(b) if turn.question.split_whitespace().count() < 9 => format!("{} {}", b.question, turn.question),
@@ -258,6 +268,7 @@ impl AskHandler {
         if passages.is_empty() {
             turn.remark = Some("Oxie has found no text in this PDF yet. If it is a scan, wait until its pages are read.");
             turn.done = true;
+            v.asking.set(false);
             return;
         }
         turn.pages = passages.iter().map(|p| p.page.0 + 1).collect();
@@ -310,7 +321,9 @@ impl AskHandler {
     }
 
     fn stop(&self) {
-        if self.ivars().asking.get() {
+        if self.ivars().waiting.take().is_some() {
+            self.heard(Reply::Stopped, ROOM);
+        } else if self.ivars().asking.get() {
             ask::stop();
         }
     }
@@ -494,9 +507,8 @@ impl AskHandler {
             return;
         }
         let inner = w - PAD * 2.0;
-        let top = v.top.get();
-        v.title.setFrame(rect(PAD, top + 12.0, inner - 30.0, 18.0));
-        v.clear.setFrame(rect(w - PAD - 22.0, top + 9.0, 24.0, 24.0));
+        v.title.setFrame(rect(PAD, TAB_ROW - 9.0, inner - 30.0, 18.0));
+        v.clear.setFrame(rect(w - PAD - 22.0, TAB_ROW - 12.0, 24.0, 24.0));
 
         // The field grows with what is typed.
         let field_w = inner - FIELD_PAD * 2.0 - 32.0;
@@ -508,7 +520,7 @@ impl AskHandler {
         v.send.setFrame(rect(inner + 8.0 - 31.0, 4.0, 26.0, 26.0));
         v.hint.setFrame(rect(PAD, h - 25.0, inner, 14.0));
 
-        let list_y = top + HEADER;
+        let list_y = TAB_ROW + 22.0;
         let list_h = (box_y - 10.0 - list_y).max(40.0);
         v.scroll.setFrame(rect(0.0, list_y, w, list_h));
 
@@ -756,10 +768,10 @@ impl AskPanel {
                 field: field.clone(),
                 send: send.clone(),
                 hint,
-                top: Cell::new(52.0),
                 turns: RefCell::default(),
                 views: RefCell::default(),
                 asking: Cell::new(false),
+                waiting: Cell::new(None),
                 hindrance: Cell::new(None),
             });
             msg_send![super(this), init]
@@ -799,15 +811,14 @@ impl AskPanel {
         }
     }
 
-    /// Keep clear of the toolbar and the tabs.
-    pub fn set_top_chrome(&self, top: f64) {
-        if self.handler.ivars().top.replace(top) != top {
-            self.handler.lay_out();
-        }
-    }
-
     /// More pages have been read.
     pub fn pages_read(&self) {
         self.handler.show_hint();
+        let v = self.handler.ivars();
+        if v.waiting.get().is_some() && v.state.borrow().search_index.is_complete() {
+            let room = v.waiting.take().unwrap_or(ROOM);
+            self.handler.send_question(room);
+            self.handler.show_last(false);
+        }
     }
 }

@@ -1,3 +1,4 @@
+mod lock;
 mod bindings;
 mod document;
 mod edit;

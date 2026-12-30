@@ -79,8 +79,9 @@ pub fn save_cover(path: &Path, png: &[u8]) {
     }
 }
 
-/// Delete the pictures of files that are no longer listed.
+/// Delete the pictures and the text of files that are no longer listed.
 fn tidy_covers() {
+    crate::kept_text::tidy(&load_recent());
     let Some(entries) = covers_dir().and_then(|d| fs::read_dir(d).ok()) else { return };
     let kept: Vec<_> = load_recent().iter().filter_map(|r| cover_path(&r.path)).collect();
     for entry in entries.flatten() {

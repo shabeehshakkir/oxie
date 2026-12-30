@@ -15,6 +15,7 @@ use oxie_core::{
 use oxie_core::preview::{Spot, meant_by, preview_area};
 use parking_lot::{Condvar, Mutex};
 
+use crate::speed;
 use crate::pool::TileBufferPool;
 
 /// Lower numeric value = higher scheduling priority.
@@ -236,6 +237,10 @@ struct Mailbox {
     in_flight: HashMap<JobKey, Option<u64>>,
     next_seq: u64,
     shutdown: bool,
+    /// The worker is doing something nobody waits for, on the cores that save energy.
+    unhurried: bool,
+    /// Speeds the worker up until that job is done, as something urgent waits behind it.
+    push: Option<speed::Push>,
 }
 
 impl Mailbox {
@@ -252,6 +257,8 @@ struct SharedState {
     cv: Condvar,
     epoch: Arc<AtomicU64>,
     cancel_all: AtomicBool,
+    /// Somebody waits for the text of all pages.
+    hurry: AtomicBool,
 }
 
 /// Dedicated single-owner PDFium worker scheduler.
@@ -278,10 +285,13 @@ impl RenderScheduler {
                 in_flight: HashMap::new(),
                 next_seq: 0,
                 shutdown: false,
+                unhurried: false,
+                push: None,
             }),
             cv: Condvar::new(),
             epoch,
             cancel_all: AtomicBool::new(false),
+            hurry: AtomicBool::new(false),
         });
 
         let worker_shared = Arc::clone(&shared);
@@ -296,6 +306,24 @@ impl RenderScheduler {
             events_rx: rx,
             pool,
             worker: Some(worker),
+        }
+    }
+
+    /// Read text at full speed from now on, or go back to doing it on the side.
+    pub fn set_hurry(&self, on: bool) {
+        self.shared.hurry.store(on, AtomicOrdering::Release);
+        if on {
+            self.push_worker(&mut self.shared.mailbox.lock());
+        }
+    }
+
+    /// Finish quickly what the worker is doing on the side.
+    fn push_worker(&self, mailbox: &mut Mailbox) {
+        if mailbox.unhurried
+            && mailbox.push.is_none()
+            && let Some(worker) = &self.worker
+        {
+            mailbox.push = speed::push(worker);
         }
     }
 
@@ -342,6 +370,9 @@ impl RenderScheduler {
             seq,
             request,
         });
+        if !can_wait(priority, &self.shared) {
+            self.push_worker(&mut mailbox);
+        }
         self.shared.cv.notify_one();
         true
     }
@@ -381,6 +412,11 @@ impl Drop for RenderScheduler {
     }
 }
 
+/// Whether a job is only done ahead of time.
+fn can_wait(priority: JobPriority, shared: &SharedState) -> bool {
+    priority >= JobPriority::TextExtract && !shared.hurry.load(AtomicOrdering::Acquire)
+}
+
 /// How long a document sits still before its worker frees its caches.
 const IDLE_RELEASE_AFTER: Duration = Duration::from_secs(5);
 
@@ -392,6 +428,8 @@ fn worker_loop(
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 ) {
     let mut caches_warm = false;
+    let mut unhurried = false;
+    speed::set(unhurried);
     loop {
         let job = {
             let mut mailbox = shared.mailbox.lock();
@@ -399,7 +437,14 @@ fn worker_loop(
                 if mailbox.shutdown {
                     return;
                 }
+                // What was urgent has either been waiting for this moment or is next.
+                mailbox.push = None;
                 if let Some(next) = mailbox.heap.pop() {
+                    mailbox.unhurried = can_wait(next.priority, &shared);
+                    if mailbox.unhurried != unhurried {
+                        unhurried = mailbox.unhurried;
+                        speed::set(unhurried);
+                    }
                     break next;
                 }
                 if caches_warm {

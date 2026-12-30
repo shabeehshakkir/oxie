@@ -10,6 +10,7 @@ mod highlight_bar;
 mod hud;
 mod ink;
 mod inspector;
+mod kept_text;
 mod library;
 mod library_grid;
 mod library_list;

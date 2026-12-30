@@ -1078,12 +1078,9 @@ impl OxieWindowController {
         self.mark_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.search_bar.reposition(sz.width, sz.height, top_margin);
-        self.sidebar.sync_top_inset(top_chrome);
+        self.sidebar.lay_out();
         self.organizer.set_top_chrome(top_chrome);
         self.diff_view.set_top_chrome(top_chrome);
-        if let Some(panel) = &self.ask {
-            panel.set_top_chrome(top_chrome);
-        }
 
         let prev = self.last_top_chrome.get();
         if (top_chrome - prev).abs() > 0.5 {
@@ -1305,7 +1302,6 @@ impl OxieWindowController {
             self.close_redact_panel();
             self.set_organizer_open(false);
         }
-        let top = self.top_chrome_height();
         let Some((place, item)) = &self.ask_place else { return };
         if self.ask.is_none() {
             let mtm = MainThreadMarker::from(&*self.window);
@@ -1328,7 +1324,6 @@ impl OxieWindowController {
             }
         }
         if let Some(panel) = &self.ask {
-            panel.set_top_chrome(top);
             item.animator().setCollapsed(!open);
             if open {
                 panel.begin();
@@ -1503,6 +1498,7 @@ impl OxieWindowController {
 
     pub fn show_inspector(&self) {
         let mtm = MainThreadMarker::from(&*self.window);
+        self.state.borrow_mut().index_all_pages();
         let snap = self.state.borrow().inspector_snapshot();
         self.inspector.show(mtm, &snap);
     }
