@@ -855,6 +855,7 @@ impl OxieWindowController {
         let mut st = self.state.borrow_mut();
         if failed {
             st.after_save = AfterSave::Stay;
+            crate::updates::quit_cancelled();
         }
         if st.after_save == AfterSave::Stay || st.is_dirty {
             return;

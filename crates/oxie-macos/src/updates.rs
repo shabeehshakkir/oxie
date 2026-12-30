@@ -1,10 +1,10 @@
 //! Keeps the app up to date with Sparkle, which is loaded from inside the app bundle.
 //!
-//! Updates are fetched in the background and installed when the app quits. A button in the title
-//! bar installs one right away. Without the framework or a signing key, as when the app is run with
+//! Updates are fetched in the background and installed when the app quits. A button beside the one
+//! for the sidebar installs one right away, after which the PDFs that were open come back. Without the framework or a signing key, as when the app is run with
 //! cargo, there are no updates and nothing is shown.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::path::PathBuf;
 
 use block2::{Block, RcBlock};
@@ -12,22 +12,49 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{ClassType, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSAutoresizingMaskOptions, NSBezelStyle, NSButton, NSColor, NSLayoutAttribute, NSMenu, NSMenuItem, NSPanel,
-    NSTitlebarAccessoryViewController, NSView, NSWindow, NSWindowDidBecomeKeyNotification, NSWindowStyleMask,
+    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions,
+    NSBezelStyle, NSButton, NSColor, NSControlSize, NSLayoutAttribute, NSMenu, NSMenuItem, NSPanel, NSProgressIndicator,
+    NSProgressIndicatorStyle, NSTitlebarAccessoryViewController, NSToolbar, NSToolbarItem, NSToolbarItemIdentifier,
+    NSToolbarItemVisibilityPriorityHigh, NSToolbarSidebarTrackingSeparatorItemIdentifier, NSView, NSWindow,
+    NSWindowDidBecomeKeyNotification, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSBundle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSSize, NSString,
+    MainThreadMarker, NSArray, NSBundle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint,
+    NSRect, NSSize, NSString, NSURL, NSUserDefaults,
 };
 use tracing::warn;
+
+/// The button in a toolbar.
+pub const TOOLBAR_ID: &str = "oxie.update";
+/// Its place in windows without a toolbar, beside the buttons to close and minimize.
+const ACCESSORY: &str = "OxieUpdate";
+const RELEASES: &str = "https://github.com/shabeehshakkir/oxie/releases/latest";
+/// The version that ran last, and the PDFs to open again after an update.
+const LAST_VERSION: &str = "LastVersion";
+const REOPEN: &str = "ReopenAfterUpdate";
+/// How long the news of a finished update stays.
+const NEWS_SECONDS: u64 = 8;
 
 struct Ready {
     version: String,
     install: RcBlock<dyn Fn()>,
 }
 
+/// What the button says.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Notice {
+    #[default]
+    None,
+    Ready,
+    /// The update was asked for and the app is about to quit.
+    Working,
+    /// This is the first start of a new version.
+    Done,
+}
+
 #[derive(Default)]
 pub struct UpdatesIvars {
+    notice: Cell<Notice>,
     /// Sparkle's own controller.
     controller: OnceCell<Retained<AnyObject>>,
     /// An update that has been fetched and waits for the app to quit.
@@ -57,18 +84,25 @@ define_class!(
         #[unsafe(method(windowBecameKey:))]
         fn window_became_key(&self, n: &NSNotification) {
             if let Some(window) = n.object().and_then(|o| o.downcast::<NSWindow>().ok()) {
-                self.add_button(&window);
+                self.place_button(&window);
+            }
+        }
+
+        #[unsafe(method(pressed:))]
+        fn pressed(&self, _s: Option<&AnyObject>) {
+            if self.ivars().notice.get() == Notice::Done {
+                if let Some(url) = NSURL::URLWithString(&NSString::from_str(RELEASES)) {
+                    NSWorkspace::sharedWorkspace().openURL(&url);
+                }
+                self.show(Notice::None);
+            } else {
+                self.act();
             }
         }
 
         #[unsafe(method(checkOrInstall:))]
         fn check_or_install(&self, _s: Option<&AnyObject>) {
-            let install = self.ivars().ready.borrow().as_ref().map(|r| r.install.clone());
-            if let Some(install) = install {
-                install.call(());
-            } else if let Some(c) = self.ivars().controller.get() {
-                unsafe { msg_send![&**c, checkForUpdates: None::<&AnyObject>] }
-            }
+            self.act();
         }
 
         #[unsafe(method(toggleAutomatic:))]
@@ -151,12 +185,104 @@ pub fn start(mtm: MainThreadMarker, menu: &NSMenu, at: isize) {
             None,
         );
     }
+    let version = NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleShortVersionString"))
+        .and_then(|v| v.downcast::<NSString>().ok());
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let key = NSString::from_str(LAST_VERSION);
+    let last = defaults.stringForKey(&key);
+    if last.is_some() && last != version {
+        updates.show(Notice::Done);
+        let when = dispatch2::DispatchTime::try_from(std::time::Duration::from_secs(NEWS_SECONDS));
+        let _ = when.map(|when| {
+            dispatch2::DispatchQueue::main().after(when, || {
+                with(|u| {
+                    if u.ivars().notice.get() == Notice::Done {
+                        u.show(Notice::None);
+                    }
+                });
+            })
+        });
+    }
+    unsafe { defaults.setObject_forKey(version.as_deref().map(|v| v.as_ref()), &key) };
     UPDATES.with(|u| {
         let _ = u.set(updates);
     });
 }
 
+fn with(f: impl FnOnce(&Updates)) {
+    UPDATES.with(|u| {
+        if let Some(u) = u.get() {
+            f(u);
+        }
+    });
+}
+
+/// The button, for a toolbar that is asked for it.
+pub fn toolbar_item(mtm: MainThreadMarker, id: &NSToolbarItemIdentifier) -> Option<Retained<NSToolbarItem>> {
+    let mut made = None;
+    with(|u| {
+        let item = NSToolbarItem::initWithItemIdentifier(mtm.alloc(), id);
+        item.setLabel(&NSString::from_str("Update"));
+        item.setBordered(false);
+        item.setView(Some(&u.button()));
+        item.setVisibilityPriority(NSToolbarItemVisibilityPriorityHigh);
+        made = Some(item);
+    });
+    made
+}
+
+/// The app is about to quit with these PDFs open. If it is to come back updated, so will they.
+pub fn quitting(open: &[PathBuf]) {
+    with(|u| {
+        if u.ivars().notice.get() == Notice::Working {
+            let paths: Vec<_> = open.iter().map(|p| NSString::from_str(&p.to_string_lossy())).collect();
+            let paths = NSArray::from_retained_slice(&paths);
+            unsafe { NSUserDefaults::standardUserDefaults().setObject_forKey(Some(&paths), &NSString::from_str(REOPEN)) };
+        }
+    });
+}
+
+/// The user chose not to quit after all.
+pub fn quit_cancelled() {
+    with(|u| {
+        if u.ivars().notice.get() == Notice::Working {
+            u.show(Notice::Ready);
+        }
+    });
+}
+
+/// The PDFs that were open before an update. They are only given once.
+pub fn take_reopened() -> Vec<PathBuf> {
+    let (defaults, key) = (NSUserDefaults::standardUserDefaults(), NSString::from_str(REOPEN));
+    let paths = defaults.stringArrayForKey(&key);
+    defaults.removeObjectForKey(&key);
+    let paths = paths.iter().flat_map(|p| p.iter()).map(|p| PathBuf::from(p.to_string()));
+    paths.filter(|p| p.exists()).collect()
+}
+
 impl Updates {
+    /// Install the update that is ready, or look for one.
+    fn act(&self) {
+        if self.ivars().notice.get() == Notice::Working {
+            return;
+        }
+        if self.ivars().ready.borrow().is_some() {
+            self.show(Notice::Working);
+            // Once the button has changed, as quitting starts at once.
+            dispatch2::DispatchQueue::main().exec_async(|| {
+                with(|u| {
+                    let install = u.ivars().ready.borrow().as_ref().map(|r| r.install.clone());
+                    if let Some(install) = install {
+                        install.call(());
+                    }
+                });
+            });
+        } else if let Some(c) = self.ivars().controller.get() {
+            unsafe { msg_send![&**c, checkForUpdates: None::<&AnyObject>] }
+        }
+    }
+
     fn updater(&self) -> Option<Retained<AnyObject>> {
         let controller = self.ivars().controller.get()?;
         unsafe { msg_send![&**controller, updater] }
@@ -173,51 +299,144 @@ impl Updates {
             item.setTitle(&NSString::from_str(&format!("Relaunch to Update to {}", ready.version)));
         }
         *self.ivars().ready.borrow_mut() = Some(ready);
+        self.show(Notice::Ready);
+    }
+
+    /// Say something else in every window.
+    fn show(&self, notice: Notice) {
+        self.ivars().notice.set(notice);
         for window in NSApplication::sharedApplication(self.mtm()).windows().iter() {
-            self.add_button(&window);
+            self.place_button(&window);
         }
     }
 
-    /// Put an Update button into the title bar, if an update is ready and there is none yet.
-    fn add_button(&self, window: &NSWindow) {
-        let ready = self.ivars().ready.borrow();
-        let Some(ready) = ready.as_ref() else { return };
+    /// Bring the button of a window up to date: put it in, change it or take it away.
+    fn place_button(&self, window: &NSWindow) {
         let fits = window.styleMask().contains(NSWindowStyleMask::Titled | NSWindowStyleMask::Miniaturizable)
             && !window.isKindOfClass(NSPanel::class());
-        let name = NSString::from_str("OxieUpdate");
-        let there = || {
-            let all = window.titlebarAccessoryViewControllers();
-            all.iter().any(|a| a.title().is_some_and(|t| t == name))
-        };
-        if !fits || there() {
+        if !fits {
             return;
         }
+        match window.toolbar() {
+            Some(toolbar) => self.place_in_toolbar(&toolbar),
+            None => self.place_in_title_bar(window),
+        }
+    }
+
+    fn place_in_toolbar(&self, toolbar: &NSToolbar) {
+        let items = toolbar.items();
+        let find = |id: &str| items.iter().position(|i| i.itemIdentifier().to_string() == id);
+        let wanted = self.ivars().notice.get() != Notice::None;
+        match find(TOOLBAR_ID) {
+            Some(at) if wanted => {
+                if let Some(holder) = items.objectAtIndex(at).view() {
+                    self.fill(&holder);
+                }
+            }
+            Some(at) => toolbar.removeItemAtIndex(at as isize),
+            None if wanted => {
+                let divider = unsafe { NSToolbarSidebarTrackingSeparatorItemIdentifier }.to_string();
+                if let Some(at) = find(&divider) {
+                    toolbar.insertItemWithItemIdentifier_atIndex(&NSString::from_str(TOOLBAR_ID), at as isize);
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn place_in_title_bar(&self, window: &NSWindow) {
+        let all = window.titlebarAccessoryViewControllers();
+        let name = NSString::from_str(ACCESSORY);
+        let there = all.iter().position(|a| a.title().is_some_and(|t| t == name));
+        match (there, self.ivars().notice.get() != Notice::None) {
+            (Some(at), true) => self.fill(&all.objectAtIndex(at).view()),
+            (Some(at), false) => window.removeTitlebarAccessoryViewControllerAtIndex(at as isize),
+            (None, true) => {
+                let button = self.button();
+                button.setAutoresizingMask(
+                    NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
+                );
+                let size = button.frame().size;
+                let holder = NSView::initWithFrame(
+                    self.mtm().alloc(),
+                    NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 12.0, size.height)),
+                );
+                button.setFrameOrigin(NSPoint::new(12.0, 0.0));
+                holder.addSubview(&button);
+                let accessory = NSTitlebarAccessoryViewController::new(self.mtm());
+                accessory.setTitle(Some(&name));
+                accessory.setView(&holder);
+                accessory.setLayoutAttribute(NSLayoutAttribute::Leading);
+                window.addTitlebarAccessoryViewController(&accessory);
+            }
+            (None, false) => {}
+        }
+    }
+
+    /// The button with room for all it may say, so that nothing moves when it changes.
+    fn button(&self) -> Retained<NSView> {
         let mtm = self.mtm();
         let button = unsafe {
-            NSButton::buttonWithTitle_target_action(
-                &NSString::from_str("Update"),
-                Some(self),
-                Some(sel!(checkOrInstall:)),
-                mtm,
-            )
+            NSButton::buttonWithTitle_target_action(&NSString::from_str("Updated"), Some(self), Some(sel!(pressed:)), mtm)
         };
         button.setBezelStyle(NSBezelStyle::Push);
-        button.setBezelColor(Some(&NSColor::controlAccentColor()));
-        button.setToolTip(Some(&NSString::from_str(&format!("Relaunch to install Oxie {}", ready.version))));
         crate::glass::apply_capsule_shape(&button);
         button.sizeToFit();
         let size = button.frame().size;
-        let holder = NSView::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 12.0, size.height)),
-        );
-        // The title bar may be higher than the button.
-        button.setAutoresizingMask(NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMaxYMargin);
+        button.setFrameOrigin(NSPoint::ZERO);
+        let holder = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::ZERO, size));
+        holder.setWantsLayer(true);
         holder.addSubview(&button);
-        let accessory = NSTitlebarAccessoryViewController::new(mtm);
-        accessory.setTitle(Some(&name));
-        accessory.setView(&holder);
-        accessory.setLayoutAttribute(NSLayoutAttribute::Trailing);
-        window.addTitlebarAccessoryViewController(&accessory);
+        let side = 16.0;
+        let spinner = NSProgressIndicator::initWithFrame(
+            mtm.alloc(),
+            NSRect::new(
+                NSPoint::new((size.width - side) * 0.5, (size.height - side) * 0.5),
+                NSSize::new(side, side),
+            ),
+        );
+        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+        spinner.setControlSize(NSControlSize::Small);
+        spinner.setDisplayedWhenStopped(false);
+        holder.addSubview(&spinner);
+        holder.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
+        holder.heightAnchor().constraintEqualToConstant(size.height).setActive(true);
+        self.fill(&holder);
+        holder
+    }
+
+    /// Make the button in `view` say what there is to say.
+    fn fill(&self, view: &NSView) {
+        let notice = self.ivars().notice.get();
+        for part in view.subviews().iter() {
+            if let Some(spinner) = part.downcast_ref::<NSProgressIndicator>() {
+                // White, as the button behind it has a color.
+                let dark = NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua });
+                spinner.setAppearance(dark.as_deref());
+                unsafe {
+                    if notice == Notice::Working { spinner.startAnimation(None) } else { spinner.stopAnimation(None) }
+                }
+                continue;
+            }
+            let Some(button) = part.downcast_ref::<NSButton>() else {
+                self.fill(&part);
+                continue;
+            };
+            let version = self.ivars().ready.borrow().as_ref().map(|r| r.version.clone()).unwrap_or_default();
+            let (title, tip) = match notice {
+                Notice::Working => ("", "Updating Oxie…".to_string()),
+                Notice::Done => ("Updated", "Oxie is up to date. Click to see what is new.".to_string()),
+                _ => ("Update", format!("Oxie {version} is ready. It restarts, and your PDFs open again.")),
+            };
+            if button.title().to_string() == title {
+                continue;
+            }
+            crate::motion::fade(view);
+            button.setTitle(&NSString::from_str(title));
+            button.setToolTip(Some(&NSString::from_str(&tip)));
+            button.setAccessibilityLabel(Some(&NSString::from_str(if title.is_empty() { "Updating" } else { title })));
+            let accent = (notice != Notice::Done).then(NSColor::controlAccentColor);
+            button.setBezelColor(accent.as_deref());
+        }
     }
 }

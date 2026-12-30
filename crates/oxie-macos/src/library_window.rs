@@ -285,17 +285,23 @@ define_class!(
     unsafe impl NSToolbarDelegate for LibraryController {
         #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
         fn toolbar_item(&self, _t: &NSToolbar, id: &NSToolbarItemIdentifier, _new: bool) -> Option<Retained<NSToolbarItem>> {
-            self.ivars().toolbar_items.borrow().get(id.to_string().as_str()).cloned()
+            if id.to_string() == crate::updates::TOOLBAR_ID {
+                crate::updates::toolbar_item(self.mtm(), id)
+            } else {
+                self.ivars().toolbar_items.borrow().get(id.to_string().as_str()).cloned()
+            }
         }
 
         #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
         fn default_items(&self, _t: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
-            toolbar_ids()
+            NSArray::from_retained_slice(&toolbar_ids())
         }
 
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
         fn allowed_items(&self, _t: &NSToolbar) -> Retained<NSArray<NSToolbarItemIdentifier>> {
-            toolbar_ids()
+            let mut ids = toolbar_ids();
+            ids.push(NSString::from_str(crate::updates::TOOLBAR_ID));
+            NSArray::from_retained_slice(&ids)
         }
     }
 
@@ -843,7 +849,7 @@ define_class!(
     }
 );
 
-fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
+fn toolbar_ids() -> Vec<Retained<NSToolbarItemIdentifier>> {
     let system = unsafe {
         [
             NSToolbarToggleSidebarItemIdentifier,
@@ -857,7 +863,7 @@ fn toolbar_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
         &toggle, &separator, ID_BACK, ID_FORWARD, &flexible, ID_LAYOUT, ID_SORT, ID_NOTES_IN, ID_EXPORT, ID_ADD,
         &space, ID_SEARCH,
     ];
-    NSArray::from_retained_slice(&ids.map(NSString::from_str))
+    ids.map(NSString::from_str).to_vec()
 }
 
 fn is_pdf(path: &Path) -> bool {
@@ -2647,7 +2653,7 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
     side_vc.setView(&side);
     let side_item = NSSplitViewItem::sidebarWithViewController(&side_vc);
     side_item.setAllowsFullHeightLayout(true);
-    side_item.setMinimumThickness(200.0);
+    side_item.setMinimumThickness(224.0);
     side_item.setMaximumThickness(340.0);
     split.addSplitViewItem(&side_item);
     let main_vc = NSViewController::new(mtm);

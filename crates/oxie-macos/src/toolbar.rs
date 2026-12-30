@@ -98,6 +98,7 @@ define_class!(
             };
 
             match id.as_str() {
+                crate::updates::TOOLBAR_ID => crate::updates::toolbar_item(mtm, item_identifier),
                 ID_BACK => Some(make_item(
                     "chevron.left",
                     "Back",
@@ -189,7 +190,7 @@ define_class!(
             &self,
             _toolbar: &NSToolbar,
         ) -> Retained<NSArray<NSToolbarItemIdentifier>> {
-            toolbar_item_ids()
+            NSArray::from_retained_slice(&toolbar_item_ids())
         }
 
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
@@ -197,7 +198,9 @@ define_class!(
             &self,
             _toolbar: &NSToolbar,
         ) -> Retained<NSArray<NSToolbarItemIdentifier>> {
-            toolbar_item_ids()
+            let mut ids = toolbar_item_ids();
+            ids.push(NSString::from_str(crate::updates::TOOLBAR_ID));
+            NSArray::from_retained_slice(&ids)
         }
     }
 
@@ -290,12 +293,12 @@ define_class!(
     }
 );
 
-fn toolbar_item_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
+fn toolbar_item_ids() -> Vec<Retained<NSToolbarItemIdentifier>> {
     let toggle_sidebar = unsafe { NSToolbarToggleSidebarItemIdentifier };
     let tracking_sep = unsafe { NSToolbarSidebarTrackingSeparatorItemIdentifier };
     let space = unsafe { NSToolbarSpaceItemIdentifier };
     let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
-    let items: Vec<Retained<NSString>> = vec![
+    vec![
         NSString::from_str(&toggle_sidebar.to_string()),
         NSString::from_str(&tracking_sep.to_string()),
         NSString::from_str(ID_BACK),
@@ -310,8 +313,7 @@ fn toolbar_item_ids() -> Retained<NSArray<NSToolbarItemIdentifier>> {
         NSString::from_str(ID_TOOLS),
         NSString::from_str(&space.to_string()),
         NSString::from_str(ID_OPEN),
-    ];
-    NSArray::from_retained_slice(&items)
+    ]
 }
 
 impl OxieToolbarDelegate {

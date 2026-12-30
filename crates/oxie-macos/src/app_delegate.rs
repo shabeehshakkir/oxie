@@ -95,7 +95,8 @@ define_class!(
                 }
             }
 
-            let initial: Vec<PathBuf> = self.ivars().initial_paths.borrow_mut().drain(..).collect();
+            let mut initial = crate::updates::take_reopened();
+            initial.append(&mut self.ivars().initial_paths.borrow_mut());
             if initial.is_empty() {
                 self.show_welcome(mtm);
             } else {
@@ -134,7 +135,11 @@ define_class!(
         fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
             // Quitting does not close the windows one by one.
             self.save_reading_states();
-            self.confirm_quit()
+            let reply = self.confirm_quit();
+            if reply == NSApplicationTerminateReply::TerminateNow {
+                crate::updates::quitting(&self.open_paths());
+            }
+            reply
         }
 
         #[unsafe(method(applicationDidResignActive:))]
@@ -906,6 +911,20 @@ impl OxieAppDelegate {
         unsafe { msg_send![super(this), init] }
     }
 
+    /// The PDFs that are open, with the one in front last, so that it is in front again when
+    /// they are opened in this order.
+    fn open_paths(&self) -> Vec<PathBuf> {
+        let windows = self.ivars().windows.borrow();
+        let front = NSApplication::sharedApplication(MainThreadMarker::from(self)).mainWindow();
+        let is_front = |c: &&Rc<RefCell<OxieWindowController>>| front.as_ref().is_some_and(|f| *f == c.borrow().window);
+        let path = |c: &Rc<RefCell<OxieWindowController>>| c.borrow().state.borrow().path.clone();
+        let mut paths: Vec<PathBuf> = windows.iter().map(path).collect();
+        if let Some(front) = windows.iter().find(is_front).map(path) {
+            paths.push(front);
+        }
+        paths
+    }
+
     fn confirm_quit(&self) -> NSApplicationTerminateReply {
         let unsaved: Vec<_> = self
             .ivars()
@@ -945,6 +964,7 @@ impl OxieAppDelegate {
         } else if choice == NSAlertFirstButtonReturn + 1 {
             NSApplicationTerminateReply::TerminateNow
         } else {
+            crate::updates::quit_cancelled();
             NSApplicationTerminateReply::TerminateCancel
         }
     }
