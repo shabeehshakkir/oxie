@@ -1,5 +1,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -261,6 +264,19 @@ impl SharedGraphics {
 
 pub type SharedGraphicsHandle = Rc<RefCell<SharedGraphics>>;
 
+/// What became of the document's file since it was opened or saved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whereabouts {
+    Same,
+    /// Moved or renamed.
+    Moved(PathBuf),
+    /// Something else wrote to it.
+    Changed,
+    Gone,
+}
+
+type OnCopied = Box<dyn FnOnce(Result<(), String>)>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AfterSave {
     Stay,
@@ -272,8 +288,17 @@ pub enum AfterSave {
 pub struct DocumentTabState {
     pub doc_id: DocumentId,
     pub path: PathBuf,
-    /// It was opened with a password, so no picture of it is kept.
-    locked: bool,
+    /// It was opened with this, so no picture of it is kept.
+    pub password: Option<String>,
+    /// The file itself, which stays the same when it is moved, and what it was like.
+    file: Option<(std::fs::File, crate::kept_text::Stamp)>,
+    /// The document goes by another file name than before.
+    pub name_changed: bool,
+    /// There are edits that are not kept on the side yet.
+    pub draft_due: bool,
+    pub draft_planned: bool,
+    /// Copies the worker is making, and who waits for them.
+    pub copies: Vec<(PathBuf, OnCopied)>,
     pub file_size_bytes: u64,
     pub metadata: DocumentMetadata,
     pub title: String,
@@ -303,7 +328,8 @@ pub struct DocumentTabState {
     pub undo_label: Option<String>,
     pub redo_label: Option<String>,
     pub status_flash: Option<String>,
-    pub last_error: Option<String>,
+    /// What went wrong, and why.
+    pub last_error: Option<(&'static str, String)>,
     pub structure_changed: bool,
     pub hand_tool: bool,
     pub reading_ruler: bool,
@@ -370,6 +396,19 @@ pub struct DocumentTabState {
     pub print_copy: Option<(PathBuf, bool)>,
     pub pending_reveal_path: Option<PathBuf>,
     wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn held(path: &Path) -> Option<(std::fs::File, crate::kept_text::Stamp)> {
+    Some((std::fs::File::open(path).ok()?, crate::kept_text::Stamp::of(path)?))
+}
+
+/// Where an open file is now, even after it was moved.
+fn current_path(file: &std::fs::File) -> Option<PathBuf> {
+    let mut path = [0_u8; libc::PATH_MAX as usize];
+    // SAFETY: The buffer is as long as F_GETPATH asks for.
+    let found = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+    let path = std::ffi::CStr::from_bytes_until_nul(&path).ok()?;
+    (found != -1 && !path.is_empty()).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(path.to_bytes())))
 }
 
 impl DocumentTabState {
@@ -446,7 +485,12 @@ impl DocumentTabState {
         let mut state = Self {
             doc_id,
             path: path.to_path_buf(),
-            locked: password.is_some(),
+            password: password.map(str::to_string),
+            file: held(path),
+            name_changed: false,
+            draft_due: false,
+            draft_planned: false,
+            copies: Vec::new(),
             file_size_bytes,
             metadata: meta,
             title,
@@ -636,6 +680,68 @@ impl DocumentTabState {
         )
         .iter()
         .all(|t| !t.is_visible || g.cache.contains_tile(&t.key))
+    }
+
+    /// The file is known as it is now.
+    pub fn note_file(&mut self) {
+        self.file = held(&self.path);
+    }
+
+    /// Where the file is, asking the system only about this one file.
+    pub fn whereabouts(&self) -> Whereabouts {
+        let Some((file, stamp)) = &self.file else { return Whereabouts::Same };
+        let Ok(own) = file.metadata() else { return Whereabouts::Same };
+        let is_own = |path: &Path| std::fs::metadata(path).is_ok_and(|m| (m.dev(), m.ino()) == (own.dev(), own.ino()));
+        if is_own(&self.path) {
+            let same = crate::kept_text::Stamp::of(&self.path) == Some(*stamp);
+            return if same { Whereabouts::Same } else { Whereabouts::Changed };
+        }
+        // Many apps save by putting a new file in the place of the old one.
+        if self.path.exists() {
+            return Whereabouts::Changed;
+        }
+        let in_trash = |p: &Path| p.components().any(|c| c.as_os_str() == ".Trash" || c.as_os_str() == ".Trashes");
+        match current_path(file).filter(|p| is_own(p) && !in_trash(p)) {
+            Some(path) => Whereabouts::Moved(path),
+            None => Whereabouts::Gone,
+        }
+    }
+
+    /// The document is the file at `path` from now on.
+    pub fn adopt(&mut self, path: PathBuf) {
+        self.path = path;
+        self.note_file();
+        self.file_size_bytes = std::fs::metadata(&self.path).map_or(self.file_size_bytes, |m| m.len());
+        self.title = crate::library::read(|l| l.titles.get(&self.path).cloned()).unwrap_or_else(|| self.original_title());
+        self.save_reading_state();
+        if !self.annotations.all_sorted().is_empty() {
+            self.save_annotations();
+        }
+        self.keep_text = None;
+        self.name_changed = true;
+    }
+
+    /// Keep the latest edits on the side, in case Oxie does not get to save them.
+    pub fn keep_draft(&mut self) {
+        const TOO_LARGE: u64 = 300 * 1024 * 1024;
+        self.draft_planned = false;
+        if !std::mem::take(&mut self.draft_due) || !self.has_changes() || self.file_size_bytes > TOO_LARGE {
+            return;
+        }
+        if let Some(drafts) = crate::drafts::all().filter(|d| d.prepare()) {
+            self.submit_save(SaveMode::WorkingCopy { path: drafts.file_for(&self.path) });
+        }
+    }
+
+    pub fn forget_draft(&self) {
+        if let Some(drafts) = crate::drafts::all() {
+            drafts.forget(&self.path);
+        }
+    }
+
+    /// Whether `path` is where unsaved edits are kept, and no longer or not yet useful otherwise.
+    fn is_draft(&self, path: &Path) -> bool {
+        crate::drafts::all().is_some_and(|d| d.file_for(&self.path) == path)
     }
 
     pub fn submit_undo(&mut self) {
@@ -1145,7 +1251,7 @@ impl DocumentTabState {
                 } => {
                     if let Some(img) = bgra_to_nsimage(size, &bytes) {
                         if page.0 == 0
-                            && !self.locked
+                            && self.password.is_none()
                             && let Some(png) = png_data(size, &bytes)
                         {
                             recent::save_cover(&self.path, &png);
@@ -1258,6 +1364,10 @@ impl DocumentTabState {
                     self.keep_text = None;
                     self.pending_edits = self.pending_edits.saturating_sub(1);
                     self.is_dirty = summary.dirty;
+                    self.draft_due = summary.dirty;
+                    if !summary.dirty {
+                        self.forget_draft();
+                    }
                     self.can_undo = summary.can_undo;
                     self.can_redo = summary.can_redo;
                     self.undo_label = summary.undo_label;
@@ -1346,8 +1456,30 @@ impl DocumentTabState {
                     any_visual = true;
                 }
                 SchedulerEvent::SaveCompleted(outcome) => {
+                    if self.is_draft(&outcome.path) {
+                        // They may have been saved or undone while this was written.
+                        if let (true, Some((_, stamp)), Some(drafts)) =
+                            (self.has_changes(), &self.file, crate::drafts::all())
+                        {
+                            drafts.note(&self.path, *stamp);
+                        } else {
+                            self.forget_draft();
+                        }
+                        continue;
+                    }
+                    if let Some(at) = self.copies.iter().position(|c| c.0 == outcome.path) {
+                        (self.copies.swap_remove(at).1)(Ok(()));
+                        continue;
+                    }
                     if outcome.cleared_dirty {
                         self.is_dirty = false;
+                        self.draft_due = false;
+                        self.forget_draft();
+                        if outcome.path == self.path {
+                            self.note_file();
+                        } else {
+                            self.adopt(outcome.path.clone());
+                        }
                         let engine = self.shared.borrow().pdf_engine.clone();
                         crate::library_scan::read_again(engine, outcome.path.clone());
                         self.check_signatures();
@@ -1366,11 +1498,25 @@ impl DocumentTabState {
                     }
                     self.status_dirty = true;
                 }
+                SchedulerEvent::SaveFailed { path, message } => {
+                    if self.is_draft(&path) {
+                        tracing::warn!("Could not keep unsaved edits: {message}");
+                        continue;
+                    }
+                    if let Some(at) = self.copies.iter().position(|c| c.0 == path) {
+                        (self.copies.swap_remove(at).1)(Err(message));
+                        continue;
+                    }
+                    self.sign_job = None;
+                    self.print_copy = None;
+                    self.last_error = Some(("The PDF was not saved.", message));
+                    self.status_dirty = true;
+                }
                 SchedulerEvent::MutationFailed(msg) => {
                     self.pending_edits = self.pending_edits.saturating_sub(1);
                     self.sign_job = None;
                     self.print_copy = None;
-                    self.last_error = Some(msg);
+                    self.last_error = Some(("The change could not be made.", msg));
                     self.markup_scan = 0;
                     self.request_markups(PageIndex::new(0));
                     self.status_dirty = true;

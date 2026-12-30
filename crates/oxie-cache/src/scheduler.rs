@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -8,8 +9,8 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use oxie_core::{
-    DocumentCommand, DocumentId, MutationSummary, OcrMode, PageFormLayout, PageIndex, PageLink,
-    PageMarkup, PageRotation, PageText, PdfDocumentSession, PixelSize, RenderOutcome, SaveMode,
+    DocumentCommand, DocumentId, EngineError, MutationSummary, OcrMode, PageFormLayout, PageIndex, PageLink,
+    PageMarkup, PageReading, PageRotation, PageText, PdfDocumentSession, PixelSize, RenderOutcome, SaveMode,
     SaveOutcome, TileKey, TileRenderRequest,
 };
 use oxie_core::preview::{Spot, meant_by, preview_area};
@@ -195,6 +196,11 @@ pub enum SchedulerEvent {
     MutationApplied(MutationSummary),
     SaveCompleted(SaveOutcome),
     MutationFailed(String),
+    /// The file at `path` was not written.
+    SaveFailed {
+        path: PathBuf,
+        message: String,
+    },
     Error {
         job: JobKey,
         message: String,
@@ -231,8 +237,56 @@ impl Ord for QueuedJob {
     }
 }
 
+/// A page whose text is recognized outside the worker.
+struct Picture {
+    doc_id: DocumentId,
+    page: PageIndex,
+    priority: JobPriority,
+    mode: OcrMode,
+    /// How often the document had been edited when the picture was taken.
+    edits: u64,
+}
+
+type Recognize = Box<dyn FnOnce() -> Result<PageText, EngineError> + Send>;
+
+/// The threads that recognize text in pictures of pages: one for pages somebody looks at, one for
+/// the rest. It takes seconds, minutes the first time ever, and edits and saves must not wait.
+#[derive(Default)]
+struct Readers([Option<Sender<(Picture, Recognize)>>; 2]);
+
+impl Readers {
+    fn start(&mut self, picture: Picture, recognize: Recognize, shared: &Arc<SharedState>) {
+        let unhurried = can_wait(picture.priority, shared);
+        let reader = self.0[usize::from(unhurried)].get_or_insert_with(|| {
+            let (tx, rx) = unbounded::<(Picture, Recognize)>();
+            let shared = Arc::clone(shared);
+            // Nobody waits for this thread: closing the document ends it after its page.
+            thread::Builder::new()
+                .name("oxie-page-reader".to_string())
+                .spawn(move || {
+                    speed::set(unhurried);
+                    for (picture, recognize) in rx {
+                        if shared.cancel_all.load(AtomicOrdering::Acquire) {
+                            return;
+                        }
+                        let text = catch_unwind(AssertUnwindSafe(recognize)).unwrap_or_else(|_| {
+                            Err(EngineError::Render("Something went wrong inside Oxie.".to_string()))
+                        });
+                        shared.mailbox.lock().recognized.push((picture, text));
+                        shared.cv.notify_one();
+                    }
+                })
+                .expect("spawn oxie page reader");
+            tx
+        });
+        let _ = reader.send((picture, recognize));
+    }
+}
+
 struct Mailbox {
     heap: BinaryHeap<QueuedJob>,
+    /// What the readers have finished.
+    recognized: Vec<(Picture, Result<PageText, EngineError>)>,
     /// Queued or running jobs, with the epoch of the newest request for each.
     in_flight: HashMap<JobKey, Option<u64>>,
     next_seq: u64,
@@ -282,6 +336,7 @@ impl RenderScheduler {
         let shared = Arc::new(SharedState {
             mailbox: Mutex::new(Mailbox {
                 heap: BinaryHeap::new(),
+                recognized: Vec::new(),
                 in_flight: HashMap::new(),
                 next_seq: 0,
                 shutdown: false,
@@ -429,6 +484,8 @@ fn worker_loop(
 ) {
     let mut caches_warm = false;
     let mut unhurried = false;
+    let mut readers = Readers::default();
+    let mut edits = 0_u64;
     speed::set(unhurried);
     loop {
         let job = {
@@ -439,6 +496,37 @@ fn worker_loop(
                 }
                 // What was urgent has either been waiting for this moment or is next.
                 mailbox.push = None;
+                let recognized = std::mem::take(&mut mailbox.recognized);
+                let any = !recognized.is_empty();
+                for (picture, text) in recognized {
+                    let Picture { doc_id, page, priority, mode, .. } = picture;
+                    let key = JobKey::Text(doc_id, page);
+                    if picture.edits != edits {
+                        // The page may look different by now.
+                        let seq = mailbox.next_seq;
+                        mailbox.next_seq = mailbox.next_seq.wrapping_add(1);
+                        let request = SchedulerRequest::ExtractText { doc_id, page, priority };
+                        mailbox.heap.push(QueuedJob { priority, seq, request });
+                        continue;
+                    }
+                    mailbox.finish(&key, None);
+                    let event = match text {
+                        Ok(text) => {
+                            session.keep_page_text(page, mode, &text);
+                            SchedulerEvent::TextReady { doc_id, page, text }
+                        }
+                        Err(e) => SchedulerEvent::Error { job: key, message: e.to_string() },
+                    };
+                    if tx.send(event).is_err() {
+                        return;
+                    }
+                    if let Some(cb) = &wake {
+                        parking_lot::MutexGuard::unlocked(&mut mailbox, || cb());
+                    }
+                }
+                if any {
+                    continue;
+                }
                 if let Some(next) = mailbox.heap.pop() {
                     mailbox.unhurried = can_wait(next.priority, &shared);
                     if mailbox.unhurried != unhurried {
@@ -480,6 +568,11 @@ fn worker_loop(
             }
             continue;
         }
+
+        if matches!(job.request, SchedulerRequest::ApplyCommand(_) | SchedulerRequest::Undo | SchedulerRequest::Redo) {
+            edits += 1;
+        }
+        let mut being_read = false;
 
         // One page that trips a bug must not end the thread that draws all the others.
         let run = AssertUnwindSafe(|| match job.request {
@@ -590,8 +683,19 @@ fn worker_loop(
                 } else {
                     OcrMode::Fast
                 };
-                match session.extract_page_text_with_options(page, allow_ocr, ocr_mode) {
-                    Ok(text) => Some(SchedulerEvent::TextReady { doc_id, page, text }),
+                let reading = if allow_ocr {
+                    session.begin_page_text(page, ocr_mode)
+                } else {
+                    session.extract_page_text_with_options(page, false, ocr_mode).map(PageReading::Text)
+                };
+                match reading {
+                    Ok(PageReading::Picture(recognize)) => {
+                        let picture = Picture { doc_id, page, priority, mode: ocr_mode, edits };
+                        readers.start(picture, recognize, &shared);
+                        being_read = true;
+                        None
+                    }
+                    Ok(PageReading::Text(text)) => Some(SchedulerEvent::TextReady { doc_id, page, text }),
                     Err(e) => Some(SchedulerEvent::Error {
                         job: key,
                         message: e.to_string(),
@@ -655,7 +759,13 @@ fn worker_loop(
             },
             SchedulerRequest::Save(mode) => match session.save_pdf(&mode) {
                 Ok(outcome) => Some(SchedulerEvent::SaveCompleted(outcome)),
-                Err(e) => Some(SchedulerEvent::MutationFailed(e.to_string())),
+                Err(e) => {
+                    let path = match mode {
+                        SaveMode::SaveInPlace { path } | SaveMode::WorkingCopy { path } => path,
+                        _ => PathBuf::new(),
+                    };
+                    Some(SchedulerEvent::SaveFailed { path, message: e.to_string() })
+                }
             },
         });
         let event = catch_unwind(run).unwrap_or_else(|_| {
@@ -667,7 +777,7 @@ fn worker_loop(
             })
         });
 
-        if !is_mutation {
+        if !is_mutation && !being_read {
             shared.mailbox.lock().finish(&key, job_epoch);
         }
 

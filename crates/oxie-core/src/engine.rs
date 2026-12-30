@@ -32,7 +32,7 @@ pub enum EngineError {
     Io(#[from] std::io::Error),
     #[error("render failed: {0}")]
     Render(String),
-    #[error("edit failed: {0}")]
+    #[error("{0}")]
     Edit(String),
 }
 
@@ -75,6 +75,14 @@ impl MarkupKind {
     }
 }
 
+/// What it takes to get the text of a page.
+pub enum PageReading {
+    Text(PageText),
+    /// The page is a picture. Recognizing its text is slow and needs nothing from the document, so
+    /// it can be done on another thread.
+    Picture(Box<dyn FnOnce() -> Result<PageText, EngineError> + Send>),
+}
+
 /// Recognition quality preset for hardware-accelerated OCR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OcrMode {
@@ -113,10 +121,12 @@ pub struct ImagePageData {
 /// Target mode for saving or exporting pages from the active PDF session.
 #[derive(Debug, Clone)]
 pub enum SaveMode {
+    /// Write the document to `path`, which is its file from then on.
     SaveInPlace {
         path: PathBuf,
     },
-    SaveAs {
+    /// Write the document as it is now to a file that only this user can read, for Oxie's own use.
+    WorkingCopy {
         path: PathBuf,
     },
     ExtractPages {
@@ -157,6 +167,11 @@ pub struct SaveOutcome {
 /// Reversible document edit commands executed by the single-owner worker thread.
 #[derive(Debug, Clone)]
 pub enum DocumentCommand {
+    /// Take everything from the file at `path`. `saved` says that this is the document's own file.
+    ReplaceWith {
+        path: PathBuf,
+        saved: bool,
+    },
     AddMarkup {
         page: PageIndex,
         kind: MarkupKind,
@@ -389,6 +404,14 @@ pub trait PdfDocumentSession: Send {
     ) -> Result<PageText, EngineError> {
         self.extract_page_text(page)
     }
+
+    /// Read a page's text as far as the document is needed for it.
+    fn begin_page_text(&self, page: PageIndex, mode: OcrMode) -> Result<PageReading, EngineError> {
+        self.extract_page_text_with_options(page, true, mode).map(PageReading::Text)
+    }
+
+    /// Remember the text of a page that was recognized outside.
+    fn keep_page_text(&self, _page: PageIndex, _mode: OcrMode, _text: &PageText) {}
 
     /// Extract internal and external link annotations on a page.
     fn extract_page_links(&self, page: PageIndex) -> Result<Vec<PageLink>, EngineError>;

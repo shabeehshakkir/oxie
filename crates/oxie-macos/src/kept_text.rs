@@ -26,6 +26,10 @@ impl Stamp {
         stamp[8..].copy_from_slice(&modified.to_le_bytes());
         Some(Self(stamp))
     }
+
+    pub fn to_hex(self) -> String {
+        self.0.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 fn dir() -> Option<PathBuf> {

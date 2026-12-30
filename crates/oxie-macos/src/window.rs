@@ -9,15 +9,15 @@ use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer,
-    NSAlert, NSAlertStyle, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
-    NSModalResponseOK, NSOpenPanel, NSSavePanel, NSScreen, NSSplitViewController,
+    NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType,
+    NSModalResponseOK, NSOpenPanel, NSScreen, NSSplitViewController,
     NSSplitViewItem, NSToolbar, NSToolbarDisplayMode, NSView, NSViewController,
     NSWindow, NSWindowStyleMask, NSWindowTabbingMode, NSWindowToolbarStyle, NSWorkspace,
 };
 use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use oxie_core::{
     DocumentCommand, EngineError, HighlightColor, LayoutMode, MarkStyle, MarkupKind, NoteKind, PageIndex, PageSize,
-    ReadingTheme, SaveMode,
+    ReadingTheme,
 };
 
 use crate::diff_view::{DiffSessionData, PdfDiffView};
@@ -107,8 +107,7 @@ fn schedule_drain(slot: Arc<parking_lot::Mutex<Option<usize>>>) {
         };
         let err_info = match rc.try_borrow_mut() {
             Ok(mut ctrl) => {
-                let mtm = MainThreadMarker::from(&*ctrl.window);
-                ctrl.drain_worker().map(|msg| (mtm, msg))
+                ctrl.drain_worker().map(|error| (ctrl.window.clone(), error))
             }
             Err(_) => {
                 // Controller is temporarily borrowed (e.g., modal dialog or UI callback);
@@ -123,18 +122,10 @@ fn schedule_drain(slot: Arc<parking_lot::Mutex<Option<usize>>>) {
                 return;
             }
         };
-        if let Some((mtm, msg)) = err_info {
-            show_edit_error_alert(mtm, &msg);
+        if let Some((window, (title, why))) = err_info {
+            crate::saving::tell(&window, title, &why);
         }
     });
-}
-
-fn show_edit_error_alert(mtm: MainThreadMarker, msg: &str) {
-    let alert = NSAlert::new(mtm);
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.setMessageText(&NSString::from_str("Edit Error"));
-    alert.setInformativeText(&NSString::from_str(msg));
-    alert.runModal();
 }
 
 impl OxieWindowController {
@@ -394,9 +385,9 @@ impl OxieWindowController {
                 }),
                 on_save: Box::new(move || {
                     if let Some(rc) = wh_ed_save.borrow().upgrade()
-                        && let Ok(mut c) = rc.try_borrow_mut()
+                        && rc.try_borrow_mut().is_ok()
                     {
-                        c.save_document();
+                        crate::saving::save(&rc);
                     }
                 }),
                 on_close: Box::new(move || {
@@ -795,7 +786,8 @@ impl OxieWindowController {
         Ok(controller)
     }
 
-    pub fn drain_worker(&mut self) -> Option<String> {
+    /// Gives what went wrong, if anything did.
+    pub fn drain_worker(&mut self) -> Option<(&'static str, String)> {
         let (
             structure,
             visual,
@@ -824,6 +816,10 @@ impl OxieWindowController {
             let structure = std::mem::take(&mut st.structure_changed);
             (structure, v, t, o, s, b, sd, rp, err)
         };
+        if self.state.borrow().name_changed {
+            self.file_changed_name();
+        }
+        self.plan_draft();
         if std::mem::take(&mut self.state.borrow_mut().sign_ready) {
             self.signing.soon(sel!(signFinish:));
         }
@@ -1946,67 +1942,34 @@ impl OxieWindowController {
         self.state.borrow_mut().submit_redo();
     }
 
-    pub fn save_document(&mut self) {
-        self.pdf_view.commit_inline_editor(true);
-        self.pdf_view.settle_placement();
-        let (changed, signed) = {
-            let st = self.state.borrow();
-            (st.has_changes(), !st.signatures.is_empty())
+    /// The document went on under another file name.
+    pub fn file_changed_name(&self) {
+        let (path, title) = {
+            let mut st = self.state.borrow_mut();
+            st.name_changed = false;
+            (st.path.clone(), st.title.clone())
         };
-        // Writing an unchanged file again gains nothing and would break a signature in it.
-        if !changed {
+        self.window.setTitle(&NSString::from_str(&title));
+        crate::recent::record_recent(&path);
+        crate::library_window::refresh();
+        self.plan_draft();
+        self.refresh_status();
+    }
+
+    /// Have the latest edits kept on the side soon. Larger files take longer to write, so they
+    /// are written less often.
+    fn plan_draft(&self) {
+        let mut st = self.state.borrow_mut();
+        if !st.draft_due || std::mem::replace(&mut st.draft_planned, true) {
             return;
         }
-        if signed {
-            self.signing.soon(sel!(signConfirmSave:));
-        } else {
-            self.save_now();
-        }
-    }
-
-    pub fn save_now(&mut self) {
-        let path = self.state.borrow().path.clone();
-        self.state
-            .borrow_mut()
-            .submit_save(SaveMode::SaveInPlace { path });
-    }
-
-    pub fn save_document_as(ctrl: &Rc<RefCell<Self>>) {
-        let (mtm, suggested) = {
-            let c = ctrl.borrow();
-            c.pdf_view.commit_inline_editor(true);
-            c.pdf_view.settle_placement();
-            let mtm = MainThreadMarker::from(&*c.window);
-            let suggested = c
-                .state
-                .borrow()
-                .path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "Edited.pdf".to_string());
-            (mtm, suggested)
-        };
-        let panel = NSSavePanel::savePanel(mtm);
-        panel.setNameFieldStringValue(&NSString::from_str(&suggested));
-        #[allow(deprecated)]
-        panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
-            NSString::from_str("pdf"),
-        ])));
-        if panel.runModal() == NSModalResponseOK
-            && let Some(url) = panel.URL()
-            && let Some(path) = url.path()
-            && let Ok(c) = ctrl.try_borrow()
-        {
-            let path = PathBuf::from(path.to_string());
-            let mut st = c.state.borrow_mut();
-            if st.has_changes() {
-                st.submit_save(SaveMode::SaveAs { path });
-            } else if path != st.path
-                && let Err(e) = std::fs::copy(&st.path, &path)
-            {
-                // An exact copy keeps signatures valid.
-                drop(st);
-                show_edit_error_alert(mtm, &e.to_string());
+        let delay = (4.0 + st.file_size_bytes as f64 / 5e6).min(60.0);
+        drop(st);
+        let app = NSApplication::sharedApplication(MainThreadMarker::from(&*self.window));
+        let window: &AnyObject = &self.window;
+        if let Some(delegate) = app.delegate() {
+            unsafe {
+                let _: () = msg_send![&*delegate, performSelector: sel!(keepDraft:), withObject: window, afterDelay: delay];
             }
         }
     }
@@ -2102,28 +2065,7 @@ impl OxieWindowController {
                     }
                 }
             }
-            PageAction::Extract(page) => {
-                let mtm = MainThreadMarker::from(&*ctrl.borrow().window);
-                let panel = NSSavePanel::savePanel(mtm);
-                panel.setNameFieldStringValue(&NSString::from_str(&format!(
-                    "Page {}.pdf",
-                    page.0 + 1
-                )));
-                #[allow(deprecated)]
-                panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
-                    NSString::from_str("pdf"),
-                ])));
-                if panel.runModal() == NSModalResponseOK
-                    && let Some(url) = panel.URL()
-                    && let Some(path) = url.path()
-                    && let Ok(c) = ctrl.try_borrow()
-                {
-                    c.state.borrow_mut().submit_save(SaveMode::ExtractPages {
-                        pages: vec![page],
-                        dest_path: PathBuf::from(path.to_string()),
-                    });
-                }
-            }
+            PageAction::Extract(page) => crate::tools::prompt_extract_selected_pages(ctrl, vec![page]),
             PageAction::ToggleBookmark(page) => {
                 if let Ok(c) = ctrl.try_borrow() {
                     c.toggle_bookmark_on(page);

@@ -169,11 +169,11 @@ fn remove_xfa(doc: &mut Document) {
 }
 
 /// `[a b c d e f]`, as PDF writes it.
-type Matrix = [f64; 6];
-const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+pub(crate) type Matrix = [f64; 6];
+pub(crate) const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// `a` applied first, then `b`.
-fn concat(a: Matrix, b: Matrix) -> Matrix {
+pub(crate) fn concat(a: Matrix, b: Matrix) -> Matrix {
     [
         a[0] * b[0] + a[1] * b[2],
         a[0] * b[1] + a[1] * b[3],
@@ -202,7 +202,7 @@ fn overlaps(a: Area, areas: &[Area]) -> bool {
     areas.iter().any(|b| a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1])
 }
 
-fn numbers<const N: usize>(object: &Object) -> Option<[f64; N]> {
+pub(crate) fn numbers<const N: usize>(object: &Object) -> Option<[f64; N]> {
     number_list(object.as_array().ok()?)
 }
 
@@ -378,7 +378,7 @@ impl Rewriter<'_> {
     }
 }
 
-fn page_resources(doc: &Document, page: ObjectId) -> Option<&Dictionary> {
+pub(crate) fn page_resources(doc: &Document, page: ObjectId) -> Option<&Dictionary> {
     let mut dict = doc.get_dictionary(page).ok()?;
     for _ in 0..64 {
         if let Ok(found) = dict.get_deref(b"Resources", doc) {

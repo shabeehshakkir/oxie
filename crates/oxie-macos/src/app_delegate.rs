@@ -109,6 +109,10 @@ define_class!(
 
             let mut initial = crate::updates::take_reopened();
             initial.append(&mut self.ivars().initial_paths.borrow_mut());
+            // Oxie did not get to ask about these.
+            if let Some(drafts) = crate::drafts::all() {
+                initial.extend(drafts.waiting());
+            }
             if initial.is_empty() {
                 self.show_welcome(mtm);
             } else {
@@ -314,7 +318,7 @@ define_class!(
                 // The worker writes out the edited document first; `printReady:` follows.
                 let copy = std::env::temp_dir().join(format!("oxie-print-{}-{}.pdf", std::process::id(), st.doc_id.0));
                 st.print_copy = Some((copy.clone(), false));
-                st.submit_save(oxie_core::SaveMode::SaveAs { path: copy });
+                st.submit_save(oxie_core::SaveMode::WorkingCopy { path: copy });
             }
         }
 
@@ -379,14 +383,29 @@ define_class!(
         #[unsafe(method(saveDocument:))]
         fn action_save_doc(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {
-                c.borrow_mut().save_document();
+                crate::saving::save(&c);
+            }
+        }
+
+        #[unsafe(method(revertDocument:))]
+        fn action_revert(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::saving::revert(&c);
+            }
+        }
+
+        #[unsafe(method(keepDraft:))]
+        fn keep_draft(&self, window: &NSWindow) {
+            let found = self.ivars().windows.borrow().iter().find(|c| *c.borrow().window == *window).cloned();
+            if let Some(c) = found {
+                c.borrow().state.borrow_mut().keep_draft();
             }
         }
 
         #[unsafe(method(saveDocumentAs:))]
         fn action_save_doc_as(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {
-                OxieWindowController::save_document_as(&c);
+                crate::saving::save_as(&c);
             }
         }
 
@@ -649,6 +668,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(toolsCompressPdf:))]
+        fn action_tools_compress(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                crate::compress_sheet::export(&c);
+            }
+        }
+
         #[unsafe(method(toolsConvertToWord:))]
         fn action_tools_convert_word(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {
@@ -665,24 +691,22 @@ define_class!(
 
         #[unsafe(method(exportNotesMarkdown:))]
         fn action_export_notes(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
             let Some(c) = self.active_controller() else {
                 return;
             };
             let (suggested, markdown) = c.borrow().export_notes_markdown();
-            let panel = objc2_app_kit::NSSavePanel::savePanel(mtm);
-            panel.setNameFieldStringValue(&NSString::from_str(&suggested));
-            #[allow(deprecated)]
-            panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
-                NSString::from_str("md"),
-            ])));
-            if panel.runModal() == NSModalResponseOK
-                && let Some(url) = panel.URL()
-                && let Some(path) = url.path()
-                && let Err(e) = std::fs::write(path.to_string(), markdown)
-            {
-                show_error_alert(mtm, "Export Failed", &e.to_string());
-            }
+            let (window, path) = (c.borrow().window.clone(), c.borrow().state.borrow().path.clone());
+            let to = crate::saving::Destination {
+                name: &suggested,
+                extension: "md",
+                message: "",
+                folder: path.parent(),
+            };
+            crate::saving::ask_where(&window.clone(), &to, move |to| {
+                if let Some(Err(e)) = to.map(|to| std::fs::write(to, markdown)) {
+                    crate::saving::tell(&window, "The notes were not exported.", &e.to_string());
+                }
+            });
         }
 
         #[unsafe(method(toggleBookmark:))]
@@ -969,25 +993,8 @@ define_class!(
                 None => true,
                 Some(ctrl) if !ctrl.borrow().has_unsaved_changes() => true,
                 Some(ctrl) => {
-                    let mtm = MainThreadMarker::from(self);
-                    let alert = NSAlert::new(mtm);
-                    alert.setAlertStyle(NSAlertStyle::Warning);
-                    alert.setMessageText(&NSString::from_str("Do you want to save your changes?"));
-                    alert.setInformativeText(&NSString::from_str(
-                        "Your edits to this PDF will be lost if you don't save them.",
-                    ));
-                    alert.addButtonWithTitle(&NSString::from_str("Save"));
-                    alert.addButtonWithTitle(&NSString::from_str("Don't Save"));
-                    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-                    let resp = alert.runModal();
-                    if resp == NSAlertFirstButtonReturn {
-                        let mut c = ctrl.borrow_mut();
-                        c.state.borrow_mut().after_save = AfterSave::Close;
-                        c.save_document();
-                        false
-                    } else {
-                        resp == NSAlertFirstButtonReturn + 1
-                    }
+                    crate::saving::ask_before_closing(&ctrl);
+                    false
                 }
             }
         }
@@ -1000,6 +1007,7 @@ define_class!(
         #[unsafe(method(windowDidBecomeKey:))]
         fn window_did_become_key(&self, notif: &NSNotification) {
             self.sync_window_for_notif(notif);
+            self.follow_file(notif);
         }
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
@@ -1155,12 +1163,14 @@ impl OxieAppDelegate {
         let choice = alert.runModal();
         if choice == NSAlertFirstButtonReturn {
             for c in unsaved {
-                let mut c = c.borrow_mut();
-                c.state.borrow_mut().after_save = AfterSave::Quit;
-                c.save_document();
+                c.borrow().state.borrow_mut().after_save = AfterSave::Quit;
+                crate::saving::save(&c);
             }
             NSApplicationTerminateReply::TerminateCancel
         } else if choice == NSAlertFirstButtonReturn + 1 {
+            for c in unsaved {
+                c.borrow().state.borrow().forget_draft();
+            }
             NSApplicationTerminateReply::TerminateNow
         } else {
             crate::updates::quit_cancelled();
@@ -1374,6 +1384,22 @@ impl OxieAppDelegate {
         }
     }
 
+    /// The file may have been renamed in Finder while the window was behind.
+    fn follow_file(&self, notif: &NSNotification) {
+        let Some(window) = notif.object() else { return };
+        let shows = |c: &&Rc<RefCell<OxieWindowController>>| {
+            c.try_borrow().is_ok_and(|c| std::ptr::eq(Retained::as_ptr(&c.window).cast::<AnyObject>(), &*window))
+        };
+        let Some(ctrl) = self.ivars().windows.borrow().iter().find(shows).cloned() else { return };
+        let moved = ctrl.try_borrow().ok().and_then(|c| match c.state.try_borrow_mut().ok()?.whereabouts() {
+            crate::state::Whereabouts::Moved(path) => Some(path),
+            _ => None,
+        });
+        if let Some(path) = moved {
+            crate::saving::follow(&ctrl, path);
+        }
+    }
+
     fn sync_all_windows_chrome_soon(&self) {
         let snapshot: Vec<_> = self.ivars().windows.borrow().iter().cloned().collect();
         for w in snapshot {
@@ -1507,7 +1533,7 @@ impl OxieAppDelegate {
                     .borrow()
                     .last()
                     .map(|existing| existing.borrow().window.clone());
-                self.ivars().windows.borrow_mut().push(ctrl);
+                self.ivars().windows.borrow_mut().push(ctrl.clone());
                 if let Some(ew) = existing_win {
                     ew.addTabbedWindow_ordered(
                         &new_win,
@@ -1516,12 +1542,23 @@ impl OxieAppDelegate {
                 }
                 self.sync_all_windows_chrome_soon();
                 self.rest_soon();
+                crate::saving::restore(&ctrl);
             }
             Err(err) => {
                 show_error_alert(mtm, "Could Not Open PDF", &format!("Could not open {}: {err}", path.display()));
             }
         }
     }
+}
+
+/// Whether one of the windows shows the PDF at `path`.
+pub fn is_open(mtm: MainThreadMarker, path: &Path) -> bool {
+    let delegate = NSApplication::sharedApplication(mtm).delegate();
+    let delegate = delegate.as_ref().and_then(|d| {
+        let d: &AnyObject = d.as_ref();
+        d.downcast_ref::<OxieAppDelegate>()
+    });
+    delegate.is_some_and(|d| d.window_showing(path).is_some())
 }
 
 fn is_full_screen(window: &NSWindow) -> bool {

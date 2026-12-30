@@ -74,11 +74,12 @@ pub fn build_main_menu(
     add_item_mod(
         mtm,
         &file_menu,
-        "Save As...",
+        "Save As…",
         Some(sel!(saveDocumentAs:)),
         "s",
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
+    add_item(mtm, &file_menu, "Revert to Saved", Some(sel!(revertDocument:)), "");
     add_item(mtm, &file_menu, "Rename...", Some(sel!(renameDocument:)), "");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_export_group(mtm, &file_menu);
@@ -505,6 +506,7 @@ fn add_pages_group(mtm: MainThreadMarker, menu: &NSMenu) {
 
 fn add_export_group(mtm: MainThreadMarker, menu: &NSMenu) {
     let sub = add_group(mtm, menu, "Export As", "square.and.arrow.up");
+    add_icon_item(mtm, &sub, "Compressed PDF…", "arrow.down.right.and.arrow.up.left", sel!(toolsCompressPdf:));
     add_icon_item(mtm, &sub, "Word...", "doc.richtext", sel!(toolsConvertToWord:));
     add_icon_item(mtm, &sub, "Plain Text...", "doc.plaintext", sel!(toolsExportPlainText:));
     let notes = add_icon_item(mtm, &sub, "Notes (Markdown)...", "note.text", sel!(exportNotesMarkdown:));

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use oxie_core::{
-    LinkTarget, PageIndex, PageRect, PageRotation, PdfEngine, PixelSize, RenderOutcome,
+    EngineError, LinkTarget, PageIndex, PageRect, PageRotation, PageSize, PdfEngine, PixelSize, RenderOutcome, SaveMode,
     TileRenderRequest,
 };
 use oxie_pdfium::PdfiumEngine;
@@ -386,7 +386,7 @@ fn pdfium_edit_annotations_text_save_reopen_and_undo() {
 
     // SaveAs -> reopen -> verify text & changed pixels.
     let out = session
-        .save_pdf(&SaveMode::SaveAs {
+        .save_pdf(&SaveMode::WorkingCopy {
             path: save_as_path.clone(),
         })
         .expect("save as");
@@ -604,7 +604,7 @@ fn pdfium_acroform_fill_checkbox_text_and_save() {
         .expect("toggle checkbox");
 
     session
-        .save_pdf(&SaveMode::SaveAs {
+        .save_pdf(&SaveMode::WorkingCopy {
             path: saved_path.clone(),
         })
         .expect("save filled form");
@@ -735,7 +735,7 @@ fn pdfium_flat_table_columns_checkbox_and_cell_edit() {
         .expect("edit middle cell");
 
     session
-        .save_pdf(&SaveMode::SaveAs {
+        .save_pdf(&SaveMode::WorkingCopy {
             path: saved_path.clone(),
         })
         .expect("save table");
@@ -1229,7 +1229,7 @@ fn pdfium_open_top_comb_fields_and_centered_digit_placement() {
         .expect("fill DOB comb");
 
     session
-        .save_pdf(&SaveMode::SaveAs {
+        .save_pdf(&SaveMode::WorkingCopy {
             path: saved_path.clone(),
         })
         .expect("save comb pdf");
@@ -2951,4 +2951,267 @@ fn reading_and_editing_land_in_the_right_place_on_turned_pages() {
         }
         let _ = fs::remove_file(&path);
     }
+}
+
+/// Build a one-page PDF around the given extra objects, numbered from 5.
+fn picture_pdf(content: &str, resources: &str, page_extra: &str, extra: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut at = Vec::new();
+    let mut add = |out: &mut Vec<u8>, head: &str, body: Option<&[u8]>| {
+        at.push(out.len());
+        out.extend(format!("{} 0 obj\n{head}\n", at.len()).bytes());
+        if let Some(body) = body {
+            out.extend(b"stream\n");
+            out.extend(body);
+            out.extend(b"\nendstream\n");
+        }
+        out.extend(b"endobj\n");
+    };
+    add(&mut out, "<< /Type /Catalog /Pages 2 0 R >>", None);
+    add(&mut out, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", None);
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << {resources} >> /Contents 4 0 R {page_extra} >>"
+    );
+    add(&mut out, &page, None);
+    add(&mut out, &format!("<< /Length {} >>", content.len()), Some(content.as_bytes()));
+    for (dict, body) in extra {
+        add(&mut out, &format!("<< {dict} /Length {} >>", body.len()), Some(body));
+    }
+    let start = out.len();
+    out.extend(format!("xref\n0 {}\n0000000000 65535 f \n", at.len() + 1).bytes());
+    for a in &at {
+        out.extend(format!("{a:010} 00000 n \n").bytes());
+    }
+    out.extend(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF", at.len() + 1).bytes());
+    out
+}
+
+/// A photo-like picture: red at the top left, blue at the bottom right, with grain.
+fn photo(side: usize, channels: usize) -> Vec<u8> {
+    let mut seed = 7_u32;
+    let mut out = Vec::with_capacity(side * side * channels);
+    for y in 0..side {
+        for x in 0..side {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let grain = (seed >> 24) as i32 % 12;
+            let part = ((x + y) * 200 / (side * 2)) as i32;
+            let color = [220 - part + grain, 60 + grain, 20 + part + grain, 0];
+            out.extend(color[..channels].iter().map(|c| *c as u8));
+        }
+    }
+    out
+}
+
+fn image(side: usize, space: &str, more: &str) -> String {
+    format!("/Type /XObject /Subtype /Image /Width {side} /Height {side} /BitsPerComponent 8 /ColorSpace {space} {more}")
+}
+
+fn shrunk(pdf: &[u8]) -> lopdf::Document {
+    use oxie_pdfium::{Progress, Quality, compress_pdf};
+    let small = compress_pdf(pdf, None, Quality::Balanced, &Progress::default()).unwrap().expect("smaller");
+    assert!(small.len() < pdf.len());
+    lopdf::Document::load_mem(&small).unwrap()
+}
+
+fn picture_widths(doc: &lopdf::Document) -> Vec<i64> {
+    let is_image = |d: &lopdf::Dictionary| d.get(b"Subtype").and_then(|s| s.as_name()).is_ok_and(|n| n == b"Image");
+    let streams = doc.objects.values().filter_map(|o| o.as_stream().ok());
+    let mut widths: Vec<i64> =
+        streams.filter(|s| is_image(&s.dict)).map(|s| s.dict.get(b"Width").unwrap().as_i64().unwrap()).collect();
+    widths.sort_unstable();
+    widths
+}
+
+#[test]
+fn compressing_keeps_the_page_looking_the_same() {
+    use oxie_pdfium::{Progress, Quality, compress_pdf};
+    // Two inches on the page, drawn through a form, so 1200 pixels are far more than needed.
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 1 1] /Matrix [2 0 0 2 0 0] /Resources << /XObject << /Im 6 0 R >> >>";
+    let pdf = picture_pdf(
+        "0 0 1 rg 10 10 20 20 re f q 72 0 0 72 40 40 cm /Fm Do Q",
+        "/XObject << /Fm 5 0 R >>",
+        "",
+        &[
+            (form.into(), b"/Im Do".to_vec()),
+            (image(1200, "/DeviceRGB", ""), photo(1200, 3)),
+        ],
+    );
+    assert_eq!(picture_widths(&shrunk(&pdf)), [300]);
+
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let look = |bytes: &[u8]| {
+        let path = write_temp_pdf(bytes);
+        let session = engine.open_file(&path, None).unwrap();
+        let mut pixels = Vec::new();
+        let size = session.render_overview(PageIndex::new(0), 200, PageRotation::Deg0, &mut pixels).unwrap();
+        fs::remove_file(path).unwrap();
+        (size, pixels)
+    };
+    let before = look(&pdf);
+    for quality in Quality::ALL {
+        let small = compress_pdf(&pdf, None, quality, &Progress::default()).unwrap().unwrap();
+        let after = look(&small);
+        assert_eq!(before.0, after.0);
+        let far = before.1.iter().zip(&after.1).map(|(a, b)| u64::from(a.abs_diff(*b))).sum::<u64>();
+        let mean = far as f64 / before.1.len() as f64;
+        assert!(mean < 3.0, "{quality:?} differs by {mean}");
+    }
+}
+
+#[test]
+fn compressing_leaves_what_it_does_not_understand() {
+    let draw = "q 72 0 0 72 40 40 cm /Im Do Q";
+    let one = "/XObject << /Im 5 0 R >>";
+    let widths = |space: &str, more: &str, channels: usize, page: &str, content: &str| {
+        // Some padding that packs well, so that there is always something to gain.
+        let padding = ("/Kind /Padding".to_string(), vec![b' '; 5000]);
+        let page = format!("/Padding 6 0 R {page}");
+        let pdf = picture_pdf(content, one, &page, &[(image(600, space, more), photo(600, channels)), padding]);
+        picture_widths(&shrunk(&pdf))
+    };
+    assert_eq!(widths("/DeviceRGB", "", 3, "", draw), [150]);
+    assert_eq!(widths("/DeviceGray", "/Decode [0 1]", 1, "", draw), [150]);
+    // Inks, other meanings of the values, and colors that stand for see-through.
+    assert_eq!(widths("/DeviceCMYK", "", 4, "", draw), [600]);
+    assert_eq!(widths("[/Indexed /DeviceRGB 1 <000000FFFFFF>]", "", 1, "", draw), [600]);
+    assert_eq!(widths("/DeviceGray", "/Decode [1 0]", 1, "", draw), [600]);
+    assert_eq!(widths("/DeviceRGB", "/Mask [0 0 0 0 0 0]", 3, "", draw), [600]);
+    // Used by a note, at a size that was not looked up.
+    let note = "/Annots [<< /Type /Annot /Subtype /Stamp /Rect [0 0 200 200] /AP << /N 7 0 R >> >>]";
+    let pdf = picture_pdf(
+        draw,
+        one,
+        note,
+        &[
+            (image(600, "/DeviceRGB", ""), photo(600, 3)),
+            ("/Kind /Padding".into(), vec![b' '; 5000]),
+            (
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 200] /Resources << /XObject << /Im 5 0 R >> >>".into(),
+                vec![b' '; 5000],
+            ),
+        ],
+    );
+    assert_eq!(picture_widths(&shrunk(&pdf)), [600]);
+    // Instructions that cannot be read.
+    assert_eq!(widths("/DeviceRGB", "", 3, "", "q 72 (a) cm /Im Do Q"), [600]);
+}
+
+#[test]
+fn compressing_scales_masks_and_merges_copies() {
+    let pdf = picture_pdf(
+        "q 72 0 0 72 0 0 cm /A Do Q q 72 0 0 72 100 0 cm /B Do Q",
+        "/XObject << /A 5 0 R /B 6 0 R >>",
+        "",
+        &[
+            (image(600, "/DeviceRGB", "/SMask 7 0 R"), photo(600, 3)),
+            (image(600, "/DeviceRGB", "/SMask 7 0 R"), photo(600, 3)),
+            (image(600, "/DeviceGray", ""), photo(600, 1)),
+        ],
+    );
+    let doc = shrunk(&pdf);
+    assert_eq!(picture_widths(&doc), [150, 150]);
+    let mask = doc.objects.values().filter_map(|o| o.as_stream().ok()).find(|s| {
+        s.dict.get(b"ColorSpace").and_then(|c| c.as_name()).is_ok_and(|n| n == b"DeviceGray")
+    });
+    // JPEG would leave marks along see-through edges.
+    assert_eq!(mask.unwrap().filters().unwrap(), [b"FlateDecode"]);
+}
+
+#[test]
+fn compressing_keeps_the_password() {
+    use oxie_pdfium::{Progress, Quality, compress_pdf, encrypt_pdf_bytes};
+    let pdf = picture_pdf(
+        "q 72 0 0 72 40 40 cm /Im Do Q",
+        "/XObject << /Im 5 0 R >>",
+        "",
+        &[(image(600, "/DeviceRGB", ""), photo(600, 3))],
+    );
+    let options = oxie_core::EncryptOptions {
+        user_password: "open sesame".into(),
+        owner_password: "another one".into(),
+        allow_print: false,
+        allow_copy: false,
+        allow_modify: false,
+        allow_annotate: false,
+    };
+    let locked = encrypt_pdf_bytes(&pdf, &options).unwrap();
+    assert!(compress_pdf(&locked, None, Quality::Balanced, &Progress::default()).is_err());
+    let small = compress_pdf(&locked, Some("open sesame"), Quality::Balanced, &Progress::default()).unwrap().unwrap();
+    assert!(small.len() * 5 < locked.len());
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let path = write_temp_pdf(&small);
+    assert!(matches!(engine.open_file(&path, None), Err(EngineError::PasswordRequired)));
+    for password in ["open sesame", "another one"] {
+        assert_eq!(engine.open_file(&path, Some(password)).unwrap().page_count(), 1);
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn saving_keeps_what_finder_knows_about_a_file() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    let path = write_temp_pdf(b"%PDF-1.4 first");
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    let tag = c"com.apple.metadata:_kMDItemUserTags";
+    let set = unsafe { libc::setxattr(c_path.as_ptr(), tag.as_ptr(), b"Red".as_ptr().cast(), 3, 0, 0) };
+    assert_eq!(set, 0);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+    let old = fs::metadata(&path).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+
+    let link = path.with_extension("link.pdf");
+    let _ = fs::remove_file(&link);
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    oxie_pdfium::write_pdf(b"%PDF-1.4 second", &link).unwrap();
+
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(fs::read(&path).unwrap(), b"%PDF-1.4 second");
+    let new = fs::metadata(&path).unwrap();
+    assert_eq!(new.permissions().mode() & 0o777, 0o640);
+    assert_eq!(new.created().unwrap(), old.created().unwrap());
+    assert!(new.modified().unwrap() > old.modified().unwrap());
+    let mut value = [0_u8; 8];
+    let len = unsafe { libc::getxattr(c_path.as_ptr(), tag.as_ptr(), value.as_mut_ptr().cast(), 8, 0, 0) };
+    assert_eq!(&value[..len as usize], b"Red");
+
+    // Locked in Finder: left alone, and nothing stays behind.
+    unsafe { libc::chflags(c_path.as_ptr(), libc::UF_IMMUTABLE) };
+    let refused = oxie_pdfium::write_pdf(b"%PDF-1.4 third", &path).unwrap_err().to_string();
+    unsafe { libc::chflags(c_path.as_ptr(), 0) };
+    assert!(refused.contains("read-only"), "{refused}");
+    assert_eq!(fs::read(&path).unwrap(), b"%PDF-1.4 second");
+    fs::remove_file(link).unwrap();
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn edits_can_be_put_aside_brought_back_and_dropped() {
+    use oxie_core::DocumentCommand;
+    let page = PageIndex::new(0);
+    let path = write_temp_pdf(&picture_pdf("0 0 1 rg 10 10 20 20 re f", "", "", &[]));
+    let aside = path.with_extension("aside.pdf");
+    let engine = PdfiumEngine::load_default().expect("load pdfium");
+    let mut session = engine.open_file(&path, None).unwrap();
+    session.apply_command(&DocumentCommand::InsertBlankPage { at_index: 1, size: PageSize::new(300.0, 100.0) }).unwrap();
+    session.save_pdf(&SaveMode::WorkingCopy { path: aside.clone() }).unwrap();
+    assert!(session.is_dirty());
+    drop(session);
+
+    let mut session = engine.open_file(&path, None).unwrap();
+    assert_eq!(session.page_count(), 1);
+    let back = session.apply_command(&DocumentCommand::ReplaceWith { path: aside.clone(), saved: false }).unwrap();
+    assert!(back.dirty && back.can_undo);
+    assert_eq!(back.page_sizes.len(), 2);
+    let saved = session.apply_command(&DocumentCommand::ReplaceWith { path: path.clone(), saved: true }).unwrap();
+    assert!(!saved.dirty);
+    assert_eq!(saved.page_sizes.len(), 1);
+    // Going back to the saved version can be undone, which brings the edits back again.
+    let undone = session.undo().unwrap().unwrap();
+    assert!(undone.dirty);
+    assert_eq!(undone.page_sizes.len(), 2);
+    assert!(session.redo().unwrap().unwrap().page_sizes.len() == 1 && !session.is_dirty());
+    assert!(session.extract_page_text(page).is_ok());
+    fs::remove_file(path).unwrap();
+    fs::remove_file(aside).unwrap();
 }

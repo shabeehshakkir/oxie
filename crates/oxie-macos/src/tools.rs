@@ -26,6 +26,7 @@ use oxie_core::{
 };
 
 use crate::protect_sheet::{ask_for_cleaning, ask_for_protection};
+use crate::saving::{Destination, ask_where};
 use crate::diff_view::{DiffPagePreview, DiffSessionData};
 use crate::state::{SharedGraphicsHandle, bgra_to_nsimage};
 use crate::window::OxieWindowController;
@@ -95,44 +96,41 @@ fn doc_stem(path: &Path) -> String {
         .unwrap_or_else(|| "Document".to_string())
 }
 
-fn ask_where_to_save(mtm: MainThreadMarker, name: &str) -> Option<PathBuf> {
-    let save = NSSavePanel::savePanel(mtm);
-    save.setNameFieldStringValue(&NSString::from_str(name));
-    #[allow(deprecated)]
-    save.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str("pdf")])));
-    if save.runModal() != NSModalResponseOK {
-        return None;
-    }
-    save.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string()))
+/// Ask on a sheet where a file made from the document goes, and have it written there.
+fn export_to(
+    ctrl: &Rc<RefCell<OxieWindowController>>,
+    ending: &str,
+    extension: &str,
+    mode: impl FnOnce(PathBuf) -> SaveMode + 'static,
+) {
+    let (window, path) = {
+        let c = ctrl.borrow();
+        let path = c.state.borrow().path.clone();
+        (c.window.clone(), path)
+    };
+    let name = format!("{}{ending}.{extension}", doc_stem(&path));
+    let ctrl = ctrl.clone();
+    let to = Destination { extension, folder: path.parent(), ..Destination::pdf(&name) };
+    ask_where(&window, &to, move |chosen| {
+        if let Some(path) = chosen {
+            ctrl.borrow().state.borrow_mut().submit_save(mode(path));
+        }
+    });
 }
 
 /// Save a copy without its hidden data.
 pub fn prompt_scrub_metadata(ctrl: &Rc<RefCell<OxieWindowController>>) {
-    let (mtm, window, stem) = {
-        let c = ctrl.borrow();
-        let stem = doc_stem(&c.state.borrow().path);
-        (MainThreadMarker::from(&*c.window), c.window.clone(), stem)
-    };
-    if let Some(options) = ask_for_cleaning(mtm, &window)
-        && let Some(dest_path) = ask_where_to_save(mtm, &format!("{stem} clean.pdf"))
-        && let Ok(c) = ctrl.try_borrow()
-    {
-        c.state.borrow_mut().submit_save(SaveMode::ScrubMetadata { dest_path, options });
+    let window = ctrl.borrow().window.clone();
+    if let Some(options) = ask_for_cleaning(MainThreadMarker::from(&*window), &window) {
+        export_to(ctrl, " clean", "pdf", move |dest_path| SaveMode::ScrubMetadata { dest_path, options });
     }
 }
 
 /// Save a copy that needs a password, or that limits what others can do.
 pub fn prompt_encrypt_pdf(ctrl: &Rc<RefCell<OxieWindowController>>) {
-    let (mtm, window, stem) = {
-        let c = ctrl.borrow();
-        let stem = doc_stem(&c.state.borrow().path);
-        (MainThreadMarker::from(&*c.window), c.window.clone(), stem)
-    };
-    if let Some(options) = ask_for_protection(mtm, &window)
-        && let Some(dest_path) = ask_where_to_save(mtm, &format!("{stem} protected.pdf"))
-        && let Ok(c) = ctrl.try_borrow()
-    {
-        c.state.borrow_mut().submit_save(SaveMode::EncryptPdf { dest_path, options });
+    let window = ctrl.borrow().window.clone();
+    if let Some(options) = ask_for_protection(MainThreadMarker::from(&*window), &window) {
+        export_to(ctrl, " protected", "pdf", move |dest_path| SaveMode::EncryptPdf { dest_path, options });
     }
 }
 
@@ -298,32 +296,8 @@ pub fn prompt_extract_selected_pages(
     if pages.is_empty() {
         return;
     }
-    let (mtm, stem) = {
-        let c = ctrl.borrow();
-        let mtm = MainThreadMarker::from(&*c.window);
-        (mtm, doc_stem(&c.state.borrow().path))
-    };
-    let save = NSSavePanel::savePanel(mtm);
-    save.setNameFieldStringValue(&NSString::from_str(&format!("{stem}_extracted.pdf")));
-    save.setTitle(Some(&NSString::from_str(&format!(
-        "Extract {} Selected Page(s)",
-        pages.len()
-    ))));
-    #[allow(deprecated)]
-    save.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
-        NSString::from_str("pdf"),
-    ])));
-    if save.runModal() == NSModalResponseOK
-        && let Some(dest_path) = save
-            .URL()
-            .and_then(|u| u.path())
-            .map(|p| PathBuf::from(p.to_string()))
-        && let Ok(c) = ctrl.try_borrow()
-    {
-        c.state
-            .borrow_mut()
-            .submit_save(SaveMode::ExtractPages { pages, dest_path });
-    }
+    let ending = if pages.len() == 1 { format!(" page {}", pages[0].0 + 1) } else { " pages".to_string() };
+    export_to(ctrl, &ending, "pdf", move |dest_path| SaveMode::ExtractPages { pages, dest_path });
 }
 
 /// Split the active PDF using pre-built page groups (e.g. from visual Organizer dividers).
@@ -1114,24 +1088,7 @@ pub fn prompt_split_pdf(ctrl: &Rc<RefCell<OxieWindowController>>) {
                     return;
                 }
             };
-            let save = NSSavePanel::savePanel(mtm);
-            save.setNameFieldStringValue(&NSString::from_str(&format!("{stem}_extracted.pdf")));
-            #[allow(deprecated)]
-            save.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
-                NSString::from_str("pdf"),
-            ])));
-            if save.runModal() == NSModalResponseOK
-                && let Some(dest_path) = save
-                    .URL()
-                    .and_then(|u| u.path())
-                    .map(|p| PathBuf::from(p.to_string()))
-                && let Ok(c) = ctrl.try_borrow()
-            {
-                c.state.borrow_mut().submit_save(SaveMode::ExtractPages {
-                    pages,
-                    dest_path,
-                });
-            }
+            export_to(ctrl, " pages", "pdf", move |dest_path| SaveMode::ExtractPages { pages, dest_path });
         }
         mode_idx => {
             let groups = match mode_idx {
@@ -1198,59 +1155,11 @@ pub fn prompt_split_pdf(ctrl: &Rc<RefCell<OxieWindowController>>) {
 
 /// Convert the active PDF to a Word `.docx` document.
 pub fn prompt_convert_to_word(ctrl: &Rc<RefCell<OxieWindowController>>) {
-    let (mtm, suggested, title) = {
-        let c = ctrl.borrow();
-        let mtm = MainThreadMarker::from(&*c.window);
-        let st = c.state.borrow();
-        let stem = doc_stem(&st.path);
-        (mtm, format!("{stem}.docx"), st.title.clone())
-    };
-
-    let save = NSSavePanel::savePanel(mtm);
-    save.setNameFieldStringValue(&NSString::from_str(&suggested));
-    save.setTitle(Some(&NSString::from_str("Convert PDF to Word (.docx)")));
-    #[allow(deprecated)]
-    save.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
-        NSString::from_str("docx"),
-    ])));
-    if save.runModal() == NSModalResponseOK
-        && let Some(dest_path) = save
-            .URL()
-            .and_then(|u| u.path())
-            .map(|p| PathBuf::from(p.to_string()))
-        && let Ok(c) = ctrl.try_borrow()
-    {
-        c.state
-            .borrow_mut()
-            .submit_save(SaveMode::ExportDocx { dest_path, title });
-    }
+    let title = ctrl.borrow().state.borrow().title.clone();
+    export_to(ctrl, "", "docx", move |dest_path| SaveMode::ExportDocx { dest_path, title });
 }
 
 /// Export all extracted text from the active PDF as a clean UTF-8 `.txt` file.
 pub fn prompt_export_plain_text(ctrl: &Rc<RefCell<OxieWindowController>>) {
-    let (mtm, suggested) = {
-        let c = ctrl.borrow();
-        let mtm = MainThreadMarker::from(&*c.window);
-        let stem = doc_stem(&c.state.borrow().path);
-        (mtm, format!("{stem}.txt"))
-    };
-
-    let save = NSSavePanel::savePanel(mtm);
-    save.setNameFieldStringValue(&NSString::from_str(&suggested));
-    save.setTitle(Some(&NSString::from_str("Export Plain Text (.txt)")));
-    #[allow(deprecated)]
-    save.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
-        NSString::from_str("txt"),
-    ])));
-    if save.runModal() == NSModalResponseOK
-        && let Some(dest_path) = save
-            .URL()
-            .and_then(|u| u.path())
-            .map(|p| PathBuf::from(p.to_string()))
-        && let Ok(c) = ctrl.try_borrow()
-    {
-        c.state
-            .borrow_mut()
-            .submit_save(SaveMode::ExportPlainText { dest_path });
-    }
+    export_to(ctrl, "", "txt", |dest_path| SaveMode::ExportPlainText { dest_path });
 }

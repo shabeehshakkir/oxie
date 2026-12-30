@@ -7,17 +7,20 @@ use oxie_cache::{
     DualTierCache, JobPriority, RenderScheduler, SchedulerEvent, SchedulerRequest, TileBufferPool,
 };
 use oxie_core::{
-    DocumentId, DocumentMetadata, EngineError, OutlineItem, PageIndex, PageLink, PageRect,
-    PageRotation, PageSize, PageText, PdfDocumentSession, PixelSize, RenderOutcome, TileCoord,
+    DocumentCommand, DocumentId, DocumentMetadata, EngineError, InvalidationScope, MutationSummary,
+    OcrMode, OutlineItem, PageIndex, PageLink, PageReading, PageRect, PageRotation, PageSize, PageText, PdfDocumentSession, PixelSize, RenderOutcome, TileCoord,
     TileKey, TileRenderRequest, ZoomBucket,
 };
 
 const BROKEN_PAGE: PageIndex = PageIndex(4);
+/// Recognizing this one takes until the test allows it.
+const SCANNED_PAGE: PageIndex = PageIndex(3);
 
 struct FakeSession {
     meta: DocumentMetadata,
     sizes: Vec<PageSize>,
     render_delay: Duration,
+    recognize: crossbeam_channel::Receiver<()>,
 }
 
 impl FakeSession {
@@ -29,6 +32,7 @@ impl FakeSession {
             },
             sizes: vec![PageSize::new(612.0, 792.0); pages as usize],
             render_delay,
+            recognize: crossbeam_channel::never(),
         }
     }
 }
@@ -77,6 +81,28 @@ impl PdfDocumentSession for FakeSession {
     }
     fn extract_page_text(&self, _page: PageIndex) -> Result<PageText, EngineError> {
         Ok(PageText::default())
+    }
+    fn begin_page_text(&self, page: PageIndex, _mode: OcrMode) -> Result<PageReading, EngineError> {
+        if page != SCANNED_PAGE {
+            return Ok(PageReading::Text(PageText::default()));
+        }
+        let allowed = self.recognize.clone();
+        Ok(PageReading::Picture(Box::new(move || {
+            allowed.recv().unwrap();
+            Ok(PageText::from_ocr_chars(Vec::new()))
+        })))
+    }
+    fn apply_command(&mut self, _cmd: &DocumentCommand) -> Result<MutationSummary, EngineError> {
+        Ok(MutationSummary {
+            label: String::new(),
+            page_sizes: self.sizes.clone(),
+            invalidated: InvalidationScope::AllPages,
+            dirty: true,
+            can_undo: false,
+            can_redo: false,
+            undo_label: None,
+            redo_label: None,
+        })
     }
     fn extract_page_links(&self, page: PageIndex) -> Result<Vec<PageLink>, EngineError> {
         assert!(page != BROKEN_PAGE, "a bug set off by this page");
@@ -256,4 +282,38 @@ fn a_page_that_crashes_does_not_stop_the_others() {
         scheduler.submit(SchedulerRequest::ExtractLinks { doc_id, page: PageIndex::new(0) });
         assert!(matches!(next(), Ok(SchedulerEvent::LinksReady { .. })));
     }
+}
+
+#[test]
+fn edits_do_not_wait_for_text_recognition() {
+    let (allow, recognize) = crossbeam_channel::unbounded();
+    let mut session = FakeSession::new(5, Duration::ZERO);
+    session.recognize = recognize;
+    let scheduler = RenderScheduler::spawn(
+        Box::new(session),
+        Arc::new(AtomicU64::new(1)),
+        Arc::new(TileBufferPool::new(8)),
+        None,
+    );
+    let doc_id = DocumentId(1);
+    let next = |ms| scheduler.events_receiver().recv_timeout(Duration::from_millis(ms));
+    let read = || SchedulerRequest::ExtractText { doc_id, page: SCANNED_PAGE, priority: JobPriority::VisibleText };
+    scheduler.submit(read());
+    std::thread::sleep(Duration::from_millis(50));
+    let edit = DocumentCommand::DeletePages { pages: vec![PageIndex::new(0)] };
+    scheduler.submit(SchedulerRequest::ApplyCommand(edit));
+    assert!(matches!(next(5000), Ok(SchedulerEvent::MutationApplied(_))));
+
+    // What was recognized before the edit is out of date, so the page is read again.
+    allow.send(()).unwrap();
+    assert!(next(200).is_err());
+    allow.send(()).unwrap();
+    assert!(matches!(next(5000), Ok(SchedulerEvent::TextReady { text, .. }) if text.from_ocr));
+
+    // Closing the document does not wait either.
+    scheduler.submit(read());
+    std::thread::sleep(Duration::from_millis(50));
+    let closing = std::time::Instant::now();
+    drop(scheduler);
+    assert!(closing.elapsed() < Duration::from_secs(1));
 }

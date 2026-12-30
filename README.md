@@ -19,6 +19,13 @@ After that Oxie keeps itself up to date: it looks for a new version every few ho
 - Ask This PDF (⌥⌘A, or ✦ in the toolbar) opens a panel beside the page that answers questions with Apple's on-device model and shows the pages it read. Nothing leaves the Mac. It needs macOS 26, Apple silicon and Apple Intelligence. Answers can be wrong, so check the pages.
 - Highlights and notes in your library show up in Spotlight and open at their place. Turn this off with Oxie › Show Notes in Spotlight.
 
+## Saving
+
+- Nothing is written to your PDF until you press ⌘S. File › Revert to Saved goes back to the last saved version.
+- Edits you have not saved are kept on this Mac every few seconds, so they come back if Oxie or the Mac stops. Saving or choosing Don’t Save deletes them.
+- Oxie follows a PDF that is moved or renamed while it is open, and asks before replacing one that another app has changed.
+- File › Export As › Compressed PDF… makes a smaller copy and shows the real size of each choice before you pick one. Text stays sharp, and a password stays in place.
+
 ## Battery and memory
 
 - On battery or in Low Power Mode, Oxie puts off reading a large library and recognizing the text of scans.

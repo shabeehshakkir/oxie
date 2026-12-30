@@ -3,6 +3,10 @@
 use std::ffi::{CString, c_int, c_ulong, c_void};
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::darwin::fs::FileTimesExt;
+use std::os::macos::fs::MetadataExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1336,6 +1340,9 @@ pub fn apply_command_to_doc(
             ))
         }
 
+        DocumentCommand::ReplaceWith { .. } => Err(EngineError::Edit(
+            "ReplaceWith must run via PdfiumDocumentSession::apply_command".to_string(),
+        )),
         DocumentCommand::ApplyOcrLayer { .. } => Err(EngineError::Edit(
             "ApplyOcrLayer must run via PdfiumDocumentSession::apply_command".to_string(),
         )),
@@ -1911,33 +1918,69 @@ pub fn save_doc_to_bytes(lib: &PdfiumLib, doc: FPDF_DOCUMENT) -> Result<Vec<u8>,
     Ok(writer.buf)
 }
 
-/// Crash-safe atomic write for arbitrary output bytes (`.docx`, `.txt`, `.pdf`).
+/// Put `bytes` at `dest` in one step, so that a crash leaves either the old file or the new one.
+/// A file that was there passes on its tags, permissions and creation date.
 pub fn atomic_write_bytes(bytes: &[u8], dest: &Path) -> Result<(), EngineError> {
-    let parent = dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_path = parent.join(format!(".oxie-tmp-{}-{nanos}", std::process::id()));
+    // Through a link, rather than in its place.
+    let dest = &fs::canonicalize(dest).unwrap_or_else(|_| dest.to_path_buf());
+    let old = fs::metadata(dest).ok();
+    let is_locked = |m: &fs::Metadata| m.st_flags() & (libc::UF_IMMUTABLE | libc::SF_IMMUTABLE) != 0;
+    if old.as_ref().is_some_and(|m| m.permissions().readonly() || is_locked(m)) {
+        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+        return Err(EngineError::Edit(format!(
+            "“{name}” is read-only. Use Save As to keep your changes in another file."
+        )));
+    }
+    replace_file(bytes, dest, |temporary, file| {
+        if old.is_none() {
+            file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        }
+        if let Some(old) = &old {
+            take_over_details(dest, temporary);
+            let times = fs::FileTimes::new().set_modified(SystemTime::now());
+            file.set_times(match old.created() {
+                Ok(created) => times.set_created(created),
+                Err(_) => times,
+            })?;
+        }
+        file.sync_all()
+    })
+}
 
-    let write_res = (|| -> Result<(), EngineError> {
-        let mut f = File::create(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
+/// Write a copy for Oxie's own use, which only this user can read.
+pub fn write_working_copy(bytes: &[u8], dest: &Path) -> Result<(), EngineError> {
+    replace_file(bytes, dest, |_, file| file.set_permissions(fs::Permissions::from_mode(0o600)))
+}
+
+fn replace_file(
+    bytes: &[u8],
+    dest: &Path,
+    finish: impl FnOnce(&Path, &File) -> std::io::Result<()>,
+) -> Result<(), EngineError> {
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let temporary = parent.join(format!(".oxie-tmp-{}-{nanos}", std::process::id()));
+    let written = (|| {
+        // Closed to others until it is known who may read it.
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+        file.write_all(bytes)?;
+        finish(&temporary, &file)?;
+        fs::rename(&temporary, dest)
     })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
-    if let Err(e) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(EngineError::Io(e));
+    Ok(written?)
+}
+
+/// Finder's tags and comments, permissions and the like. What cannot be copied is left out.
+fn take_over_details(from: &Path, to: &Path) {
+    let path = |p: &Path| CString::new(p.as_os_str().as_bytes()).ok();
+    if let (Some(from), Some(to)) = (path(from), path(to)) {
+        let what = libc::COPYFILE_ACL | libc::COPYFILE_STAT | libc::COPYFILE_XATTR;
+        // SAFETY: Both paths end in NUL and outlive the call.
+        unsafe { libc::copyfile(from.as_ptr(), to.as_ptr(), std::ptr::null_mut(), what) };
     }
-    Ok(())
 }
 
 /// Crash-safe atomic write: validates `%PDF-` header, writes sibling temp file, fsyncs, and renames.

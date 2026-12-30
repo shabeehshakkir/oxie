@@ -25,7 +25,6 @@ use crate::placement::{Purpose, scaled};
 use crate::signature_pad::{ask_for_signature, plain_text_art};
 use crate::signature_row::SignatureRow;
 use crate::signature_store;
-use crate::state::AfterSave;
 use crate::window::OxieWindowController;
 
 type Controller = Rc<RefCell<OxieWindowController>>;
@@ -157,26 +156,6 @@ define_class!(
         #[unsafe(method(signPlaced:))]
         fn placed(&self, _sender: Option<&AnyObject>) {
             self.placed_certificate();
-        }
-
-        #[unsafe(method(signConfirmSave:))]
-        fn confirm_save(&self, _sender: Option<&AnyObject>) {
-            let Some(c) = self.controller() else {
-                return;
-            };
-            let choice = self.ask(
-                "Saving will break the signature in this PDF.",
-                "It was signed as it was, so it no longer counts once the file is changed. Save a copy to keep the signed original.",
-                &["Save a Copy…", "Save Anyway", "Cancel"],
-            );
-            if choice == 1 {
-                c.borrow_mut().save_now();
-                return;
-            }
-            c.borrow().state.borrow_mut().after_save = AfterSave::Stay;
-            if choice == 0 {
-                OxieWindowController::save_document_as(&c);
-            }
         }
     }
 );
@@ -375,7 +354,7 @@ impl SigningHandler {
         let c = c.borrow();
         let mut st = c.state.borrow_mut();
         st.sign_job = Some(job);
-        st.submit_save(SaveMode::SaveAs { path: copy });
+        st.submit_save(SaveMode::WorkingCopy { path: copy });
     }
 
     fn run(&self, job: SignJob) {

@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 use oxie_core::{
-    DocumentCommand, DocumentMetadata, EngineError, InvalidationScope, MutationSummary, OcrMode,
+    DocumentCommand, DocumentMetadata, EngineError, InvalidationScope, MutationSummary, OcrMode, PageReading,
     OutlineItem, PageFormLayout, PageIndex, PageLink, PageMarkup, PageRect, PageRotation, PageSize,
     PageText, PdfDocumentSession, PixelSize, RedactionRegion, RenderOutcome, SaveMode, SaveOutcome, TileRenderRequest,
 };
@@ -340,6 +340,11 @@ impl PdfiumDocumentSession {
         Ok(wrong)
     }
 
+    fn embedded_text(&self, page: PageIndex) -> Result<PageText, EngineError> {
+        let size = self.page_sizes.get(page.as_usize()).copied().ok_or(EngineError::PageOutOfRange(page.0))?;
+        text::extract_page_text(&self.lib, self.doc, page, size)
+    }
+
     fn apply_ocr_layer(
         &mut self,
         pages: &[PageIndex],
@@ -581,59 +586,53 @@ impl PdfDocumentSession for PdfiumDocumentSession {
         allow_ocr: bool,
         ocr_mode: OcrMode,
     ) -> Result<PageText, EngineError> {
-        let size = self
-            .page_sizes
-            .get(page.as_usize())
-            .copied()
-            .ok_or(EngineError::PageOutOfRange(page.0))?;
-        let embedded = text::extract_page_text(&self.lib, self.doc, page, size)?;
         if !allow_ocr {
-            return Ok(embedded);
+            return self.embedded_text(page);
         }
-        let embedded_non_ws = embedded
-            .chars
-            .iter()
-            .filter(|c| !c.ch.is_whitespace())
-            .count();
+        match self.begin_page_text(page, ocr_mode)? {
+            PageReading::Text(text) => Ok(text),
+            PageReading::Picture(recognize) => {
+                let text = recognize()?;
+                self.keep_page_text(page, ocr_mode, &text);
+                Ok(text)
+            }
+        }
+    }
+
+    fn begin_page_text(&self, page: PageIndex, mode: OcrMode) -> Result<PageReading, EngineError> {
+        let embedded = self.embedded_text(page)?;
+        let letters = |text: &PageText| text.chars.iter().filter(|c| !c.ch.is_whitespace()).count();
+        let embedded_non_ws = letters(&embedded);
         if embedded_non_ws >= ocr::DIGITAL_TEXT_THRESHOLD {
-            return Ok(embedded);
+            return Ok(PageReading::Text(embedded));
         }
         if let Some((cached_mode, cached_text)) = self.ocr_cache.borrow().get(&page)
-            && *cached_mode >= ocr_mode
+            && *cached_mode >= mode
         {
-            return Ok(cached_text.clone());
+            return Ok(PageReading::Text(cached_text.clone()));
         }
-        let Some((bgra, w, h)) = ocr::render_for_ocr(
-            &self.lib,
-            self.doc,
-            page,
-            size,
-            ocr_mode,
-            true,
-            embedded_non_ws,
-        )?
-        else {
-            return Ok(embedded);
+        let size = self.page_sizes[page.as_usize()];
+        let picture = ocr::render_for_ocr(&self.lib, self.doc, page, size, mode, true, embedded_non_ws)?;
+        let Some((bgra, w, h)) = picture else {
+            return Ok(PageReading::Text(embedded));
         };
-        let recognized = ocr::recognize_bgra(&bgra, w, h, size, ocr_mode)?;
-        let ocr_non_ws = recognized
-            .page_text
-            .chars
-            .iter()
-            .filter(|c| !c.ch.is_whitespace())
-            .count();
-        if ocr_non_ws > embedded_non_ws {
-            let mut cache = self.ocr_cache.borrow_mut();
-            if cache.len() >= MAX_OCR_CACHE_PAGES
-                && let Some(&evict_key) = cache.keys().next()
-            {
-                cache.remove(&evict_key);
-            }
-            cache.insert(page, (ocr_mode, recognized.page_text.clone()));
-            Ok(recognized.page_text)
-        } else {
-            Ok(embedded)
+        Ok(PageReading::Picture(Box::new(move || {
+            let recognized = ocr::recognize_bgra(&bgra, w, h, size, mode)?.page_text;
+            Ok(if letters(&recognized) > embedded_non_ws { recognized } else { embedded })
+        })))
+    }
+
+    fn keep_page_text(&self, page: PageIndex, mode: OcrMode, text: &PageText) {
+        if !text.from_ocr {
+            return;
         }
+        let mut cache = self.ocr_cache.borrow_mut();
+        if cache.len() >= MAX_OCR_CACHE_PAGES
+            && let Some(&evict_key) = cache.keys().next()
+        {
+            cache.remove(&evict_key);
+        }
+        cache.insert(page, (mode, text.clone()));
     }
 
     fn extract_page_links(&self, page: PageIndex) -> Result<Vec<PageLink>, EngineError> {
@@ -696,6 +695,10 @@ impl PdfDocumentSession for PdfiumDocumentSession {
 
         let (label, invalidated) = if let DocumentCommand::RedactRegions { regions } = cmd {
             self.redact(regions)?
+        } else if let DocumentCommand::ReplaceWith { path, saved } = cmd {
+            self.reload_from_backing(PdfBacking::Owned(std::fs::read(path)?), path)?;
+            let label = if *saved { "Revert to Saved" } else { "Restore Unsaved Edits" };
+            (label.to_string(), InvalidationScope::AllPages)
         } else if let Some((page, area, replaces_text)) = cleared_area(cmd) {
             self.edit_page(cmd, page, area, replaces_text, pre_snapshot.as_deref())?
         } else {
@@ -725,6 +728,9 @@ impl PdfDocumentSession for PdfiumDocumentSession {
         }
         self.next_rev += 1;
         self.current_rev = self.next_rev;
+        if matches!(cmd, DocumentCommand::ReplaceWith { saved: true, .. }) {
+            self.clean_rev = Some(self.current_rev);
+        }
         Ok(self.make_summary(label, invalidated))
     }
 
@@ -806,21 +812,17 @@ impl PdfDocumentSession for PdfiumDocumentSession {
                     message: format!("Saved {name}"),
                 })
             }
-            SaveMode::SaveAs { path } => {
+            SaveMode::WorkingCopy { path } => {
                 let bytes = {
                     let _guard = self.lib.api_lock.lock();
                     edit::save_doc_to_bytes(&self.lib, self.doc)?
                 };
-                edit::atomic_write_pdf(&bytes, path)?;
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "PDF".to_string());
+                edit::write_working_copy(&bytes, path)?;
                 Ok(SaveOutcome {
                     path: path.clone(),
                     cleared_dirty: false,
                     reveal_in_finder: false,
-                    message: format!("Saved copy to {name}"),
+                    message: String::new(),
                 })
             }
             SaveMode::ExtractPages { pages, dest_path } => {

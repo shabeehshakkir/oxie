@@ -12,22 +12,23 @@ use objc2_app_kit::{
     NSTextFieldDelegate, NSView, NSWindow, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    MainThreadMarker, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes,
+    NSSize, NSString, NSTimer,
 };
 use oxie_core::{EncryptOptions, ScrubOptions};
 
 use crate::glass::sf_symbol_sized;
 
-const WIDTH: f64 = 440.0;
-const PAD: f64 = 20.0;
-const INSET: f64 = 14.0;
+pub const WIDTH: f64 = 440.0;
+pub const PAD: f64 = 20.0;
+pub const INSET: f64 = 14.0;
 const ROW: f64 = 38.0;
-const HEAD: f64 = 76.0;
+pub const HEAD: f64 = 76.0;
 const FOOT: f64 = 60.0;
 const SHORT_PASSWORD: usize = 8;
 
 /// Says whether the form can be saved, and what to tell the user.
-type Check = Box<dyn Fn() -> Result<String, String>>;
+pub type Check = Box<dyn Fn() -> Result<String, String>>;
 
 pub struct SheetIvars {
     save: Retained<NSButton>,
@@ -82,7 +83,7 @@ impl SheetHandler {
 }
 
 /// A sheet with a heading, rounded groups of settings, and Cancel and Save at the bottom.
-struct Sheet {
+pub struct Sheet {
     mtm: MainThreadMarker,
     panel: Retained<NSPanel>,
     content: Retained<NSView>,
@@ -91,7 +92,7 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn new(mtm: MainThreadMarker, body: f64, symbol: &str, title: &str, detail: &str, save: &str) -> Option<Self> {
+    pub fn new(mtm: MainThreadMarker, body: f64, symbol: &str, title: &str, detail: &str, save: &str) -> Option<Self> {
         let height = HEAD + body + FOOT;
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
             mtm.alloc(),
@@ -147,12 +148,12 @@ impl Sheet {
     }
 
     /// Place a view, measuring down from the top.
-    fn put(&self, view: &NSView, x: f64, y: f64, w: f64, h: f64) {
+    pub fn put(&self, view: &NSView, x: f64, y: f64, w: f64, h: f64) {
         view.setFrame(NSRect::new(NSPoint::new(x, self.height - y - h), NSSize::new(w, h)));
         self.content.addSubview(view);
     }
 
-    fn label(&self, text: &str, size: f64, weight: f64, color: &NSColor) -> Retained<NSTextField> {
+    pub fn label(&self, text: &str, size: f64, weight: f64, color: &NSColor) -> Retained<NSTextField> {
         let l = NSTextField::labelWithString(&NSString::from_str(text), self.mtm);
         l.setFont(Some(&NSFont::systemFontOfSize_weight(size, weight)));
         l.setTextColor(Some(color));
@@ -160,7 +161,7 @@ impl Sheet {
     }
 
     /// The rounded background behind a group of settings.
-    fn group(&self, y: f64, h: f64) {
+    pub fn group(&self, y: f64, h: f64) {
         let b = NSBox::new(self.mtm);
         b.setBoxType(NSBoxType::Custom);
         b.setCornerRadius(10.0);
@@ -209,11 +210,26 @@ impl Sheet {
         b
     }
 
-    fn watch(&self, control: &NSControl) {
+    pub fn watch(&self, control: &NSControl) {
         unsafe {
             control.setTarget(Some(&self.handler));
             control.setAction(Some(sel!(sheetChanged:)));
         }
+    }
+
+    /// Like `run`, for a sheet that changes by itself.
+    pub fn run_watching(&self, parent: &NSWindow, check: Check) -> bool {
+        let nothing: Option<&AnyObject> = None;
+        // SAFETY: The timer is stopped below, before the handler can go.
+        let timer = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                0.15, &self.handler, sel!(sheetChanged:), nothing, true,
+            )
+        };
+        unsafe { NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        let answer = self.run(parent, check);
+        timer.invalidate();
+        answer
     }
 
     /// Show the sheet on `parent` until it is answered. True to go ahead.

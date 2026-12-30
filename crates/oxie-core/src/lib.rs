@@ -50,7 +50,7 @@ pub use document::{
 pub use docx::{DocxPageInput, build_docx, build_plain_text};
 pub use engine::{
     DocumentCommand, DocumentMutator, EngineError, ImagePageData, InvalidationScope, MarkupKind,
-    MutationSummary, OcrMode, PdfDocumentSession, PdfEngine, RenderOutcome, SaveMode, SaveOutcome,
+    MutationSummary, OcrMode, PageReading, PdfDocumentSession, PdfEngine, RenderOutcome, SaveMode, SaveOutcome,
     TileRenderRequest,
 };
 pub use fill_text::{

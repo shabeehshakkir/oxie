@@ -1,10 +1,12 @@
 mod lock;
 mod bindings;
+mod compress;
 mod document;
 mod edit;
 mod form;
 mod markup;
 mod ocr;
+mod picture;
 mod raster;
 mod redact_content;
 mod render;
@@ -19,6 +21,7 @@ use std::sync::Arc;
 use oxie_core::{EngineError, PdfDocumentSession, PdfEngine};
 
 pub use bindings::PdfiumLib;
+pub use compress::{Progress, Quality, compress_pdf};
 pub use document::PdfiumDocumentSession;
 pub use security::{encrypt_pdf_bytes, scrub_pdf_bytes};
 
@@ -27,6 +30,11 @@ pub use security::{encrypt_pdf_bytes, scrub_pdf_bytes};
 #[derive(Clone)]
 pub struct PdfiumEngine {
     lib: Arc<PdfiumLib>,
+}
+
+/// Put a finished PDF at `dest` in one step.
+pub fn write_pdf(bytes: &[u8], dest: &Path) -> Result<(), EngineError> {
+    edit::atomic_write_pdf(bytes, dest)
 }
 
 impl PdfiumEngine {
