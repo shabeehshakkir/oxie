@@ -1,6 +1,9 @@
-use std::collections::BTreeMap;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
 
 use oxie_core::{OutlineItem, PageIndex, PageText, expand_ligature, normalize_quote};
+
+use crate::packed::PackedPage;
 
 /// Indexed text for one PDF page with ligature/hyphen normalization and byte->char mapping
 /// so normalized or regex matches map cleanly back to exact `PageRect` highlight strips.
@@ -121,32 +124,73 @@ fn next_after_newline(chars: &[oxie_core::TextChar], start: usize) -> Option<usi
     }
 }
 
+/// Pages kept open at once. The ones on the screen and around them fit in.
+const OPEN_PAGES: usize = 24;
+
+struct Slot {
+    packed: PackedPage,
+    /// The words in small letters, enough to tell whether a search has to look closer.
+    folded: Box<str>,
+    words: usize,
+    headings: Vec<OutlineItem>,
+    open: OnceCell<Box<PageText>>,
+}
+
 /// Incremental per-document full-text search index with reading stats and smart heading outline.
+/// Pages are kept packed and opened when they are used.
 pub struct DocumentSearchIndex {
     total_pages: u32,
-    pages: BTreeMap<PageIndex, IndexedPage>,
+    pages: BTreeMap<PageIndex, Slot>,
     total_words: usize,
+    opened: RefCell<VecDeque<PageIndex>>,
 }
 
 impl DocumentSearchIndex {
     pub fn new(total_pages: u32) -> Self {
-        Self {
-            total_pages,
-            pages: BTreeMap::new(),
-            total_words: 0,
-        }
+        Self { total_pages, pages: BTreeMap::new(), total_words: 0, opened: RefCell::default() }
     }
 
     pub fn insert_page(&mut self, page: PageIndex, text: PageText) {
+        let packed = PackedPage::new(&text);
         let words = text.word_count();
-        if let Some(old) = self.pages.insert(page, IndexedPage::build(text)) {
-            self.total_words = self.total_words.saturating_sub(old.text.word_count());
+        let headings = text.detected_headings(page);
+        let folded = IndexedPage::build(text).norm_folded.into();
+        let slot = Slot { packed, folded, words, headings, open: OnceCell::new() };
+        if let Some(old) = self.pages.insert(page, slot) {
+            self.total_words = self.total_words.saturating_sub(old.words);
         }
         self.total_words += words;
     }
 
     pub fn page_text(&self, page: PageIndex) -> Option<&PageText> {
-        self.pages.get(&page).map(|p| &p.text)
+        let slot = self.pages.get(&page)?;
+        Some(slot.open.get_or_init(|| {
+            self.opened.borrow_mut().push_back(page);
+            Box::new(slot.packed.open())
+        }))
+    }
+
+    /// Whether a page has been read, without opening it.
+    pub fn has_page(&self, page: PageIndex) -> bool {
+        self.pages.contains_key(&page)
+    }
+
+    /// Close the pages that were opened first, if there are many.
+    pub fn close_old_pages(&mut self) {
+        self.close_pages_beyond(OPEN_PAGES);
+    }
+
+    pub fn close_all_pages(&mut self) {
+        self.close_pages_beyond(0);
+    }
+
+    fn close_pages_beyond(&mut self, keep: usize) {
+        let opened = self.opened.get_mut();
+        while opened.len() > keep {
+            if let Some(slot) = opened.pop_front().and_then(|p| self.pages.get_mut(&p)) {
+                slot.open.take();
+            }
+        }
     }
 
     pub fn indexed_count(&self) -> u32 {
@@ -176,14 +220,24 @@ impl DocumentSearchIndex {
 
     /// Collect auto-detected headings across indexed pages in page order.
     pub fn detected_outline(&self) -> Vec<OutlineItem> {
-        let mut out = Vec::new();
-        for (&page, indexed) in &self.pages {
-            out.extend(indexed.text.detected_headings(page));
-        }
-        out
+        self.pages.values().flat_map(|s| s.headings.iter().cloned()).collect()
     }
 
-    pub fn pages(&self) -> impl Iterator<Item = (&PageIndex, &IndexedPage)> {
-        self.pages.iter()
+    /// The words of a page as running text.
+    pub fn plain_text(&self, page: PageIndex) -> Option<String> {
+        self.pages.get(&page).map(|s| IndexedPage::build(s.packed.open()).norm_text)
+    }
+
+    /// Every page's words in small letters.
+    pub(crate) fn folded_pages(&self) -> impl Iterator<Item = (PageIndex, &str)> {
+        self.pages.iter().map(|(page, s)| (*page, &*s.folded))
+    }
+
+    /// The pages with `folded`, some words in small letters, or all of them without it.
+    pub(crate) fn pages_with(&self, folded: Option<&str>) -> impl Iterator<Item = (PageIndex, IndexedPage)> {
+        self.pages
+            .iter()
+            .filter(move |(_, s)| folded.is_none_or(|f| s.folded.contains(f)))
+            .map(|(page, s)| (*page, IndexedPage::build(s.packed.open())))
     }
 }

@@ -1,11 +1,15 @@
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
+use objc2::runtime::{ProtocolObject, Sel};
 use crate::glass::sf_symbol_sized;
 use objc2::{MainThreadOnly, sel};
-use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
+use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuDelegate, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSString};
 
-pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
+pub fn build_main_menu(
+    mtm: MainThreadMarker,
+    app: &NSApplication,
+    beside: &ProtocolObject<dyn NSMenuDelegate>,
+) {
     let main_menu = NSMenu::new(mtm);
 
     // Oxie app menu
@@ -20,6 +24,8 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
         Some(sel!(revealLogs:)),
         "",
     );
+    let found = add_item(mtm, &app_menu, "Show Notes in Spotlight", Some(sel!(toggleSpotlight:)), "");
+    found.setState(isize::from(crate::spotlight::is_on()));
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &app_menu, "Hide Oxie", Some(sel!(hide:)), "h");
     add_item_mod(
@@ -76,6 +82,7 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
     add_item(mtm, &file_menu, "Rename...", Some(sel!(renameDocument:)), "");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_export_group(mtm, &file_menu);
+    add_item(mtm, &file_menu, "Print…", Some(sel!(printDocument:)), "p");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file_menu, "Close", Some(sel!(performClose:)), "w");
     file_item.setSubmenu(Some(&file_menu));
@@ -104,6 +111,14 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
         Some(sel!(copyExactSelection:)),
         "c",
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+    );
+    add_item_mod(
+        mtm,
+        &edit_menu,
+        "Copy with Citation",
+        Some(sel!(copyWithCitation:)),
+        "c",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
     );
     add_item(mtm, &edit_menu, "Select All", Some(sel!(selectAllText:)), "a");
     add_item_mod(
@@ -330,6 +345,14 @@ pub fn build_main_menu(mtm: MainThreadMarker, app: &NSApplication) {
         "i",
     );
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    // The app fills this one in with the open PDFs.
+    let beside_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Side by Side"));
+    beside_menu.setAutoenablesItems(false);
+    beside_menu.setDelegate(Some(beside));
+    let beside_item = NSMenuItem::new(mtm);
+    beside_item.setTitle(&NSString::from_str("Side by Side"));
+    beside_item.setSubmenu(Some(&beside_menu));
+    view_menu.addItem(&beside_item);
     add_item_mod(
         mtm,
         &view_menu,
@@ -454,6 +477,11 @@ pub fn build_toolbar_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
 }
 
 fn add_document_tools(mtm: MainThreadMarker, menu: &NSMenu) {
+    add_icon_item(mtm, menu, "Citation…", "quote.opening", sel!(showCitation:));
+    if crate::ask::may_work() {
+        let ask = add_icon_item(mtm, menu, "Ask This PDF", "sparkles", sel!(askThisPdf:));
+        set_shortcut(&ask, "a", NSEventModifierFlags::Option);
+    }
     let ocr = add_icon_item(mtm, menu, "Recognize Text...", "text.viewfinder", sel!(toolsRecognizeOcr:));
     set_shortcut(&ocr, "o", NSEventModifierFlags::Shift);
     let compare = add_icon_item(mtm, menu, "Compare PDFs...", "rectangle.split.2x1", sel!(toolsComparePdf:));

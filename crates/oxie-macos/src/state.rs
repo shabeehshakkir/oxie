@@ -20,6 +20,7 @@ use oxie_core::{
     PixelSize, ReadingTheme, SaveMode, ShapeStyle, TileKey, TileRenderRequest, ViewportPoint, ViewportState,
     paper_size_name, plan_tiles, rotate_page_rect, unrotate_page_point,
 };
+use oxie_core::preview::{Spot, meant_by};
 use oxie_pdfium::PdfiumEngine;
 use oxie_sign::SignatureReport;
 use oxie_renderer::{FrameScene, MetalRenderer, OverlayQuad, PageCard, TileDraw};
@@ -357,6 +358,10 @@ pub struct DocumentTabState {
     /// A certificate signature waiting for the edited document to be written out.
     pub sign_job: Option<SignJob>,
     pub sign_ready: bool,
+    /// What a link leads to, drawn for a visit of the pointer, and its size on the screen.
+    pub preview: Option<(u64, Retained<NSImage>, objc2_foundation::NSSize)>,
+    /// The edited document on its way to the printer, and whether it has been written out.
+    pub print_copy: Option<(PathBuf, bool)>,
     pub pending_reveal_path: Option<PathBuf>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -504,6 +509,8 @@ impl DocumentTabState {
             signatures: Vec::new(),
             signature_check: Arc::default(),
             sign_job: None,
+            print_copy: None,
+            preview: None,
             sign_ready: false,
             wake: wake_for_checks,
         };
@@ -932,7 +939,7 @@ impl DocumentTabState {
             for p_idx in p_lo..p_hi {
                 let pg = PageIndex::new(p_idx as u32);
                 self.ensure_page_text_priority(pg);
-                if self.search_index.page_text(pg).is_some()
+                if self.search_index.has_page(pg)
                     && !self.pending_text_refresh.contains(&pg)
                     && self.form_requested.insert(pg)
                 {
@@ -948,10 +955,11 @@ impl DocumentTabState {
         }
 
         self.schedule_background_indexing(4);
+        self.search_index.close_old_pages();
     }
 
     pub fn ensure_page_text_priority(&mut self, page: PageIndex) {
-        if self.search_index.page_text(page).is_none() {
+        if !self.search_index.has_page(page) {
             self.scheduler.submit(SchedulerRequest::ExtractText {
                 doc_id: self.doc_id,
                 page,
@@ -1007,7 +1015,7 @@ impl DocumentTabState {
         while self.next_index_page < end {
             let page = PageIndex::new(self.next_index_page);
             self.next_index_page += 1;
-            if self.search_index.page_text(page).is_some() {
+            if self.search_index.has_page(page) {
                 continue;
             }
             self.scheduler.submit(SchedulerRequest::ExtractText {
@@ -1031,6 +1039,7 @@ impl DocumentTabState {
         let (protected_pages, protected_tiles) = self.on_screen();
 
         let mut any_visual = false;
+        let mut search_again = false;
         for ev in events {
             match ev {
                 SchedulerEvent::TileReady {
@@ -1111,6 +1120,17 @@ impl DocumentTabState {
                         self.thumbnails_dirty = true;
                     }
                 }
+                SchedulerEvent::PreviewReady { visit, size, mut bytes, backing_scale } => {
+                    if self.viewport.theme != ReadingTheme::Normal {
+                        for p in bytes.as_chunks_mut::<4>().0 {
+                            let [r, g, b] = self.viewport.theme.apply([p[2], p[1], p[0]].map(|c| f32::from(c) / 255.0));
+                            [p[2], p[1], p[0]] = [r, g, b].map(|c| (c * 255.0) as u8);
+                        }
+                    }
+                    let points = |px: u32| f64::from(px) / f64::from(backing_scale);
+                    let shown = objc2_foundation::NSSize::new(points(size.width), points(size.height));
+                    self.preview = bgra_to_nsimage(size, &bytes).map(|image| (visit, image, shown));
+                }
                 SchedulerEvent::TextReady { page, text, .. } => {
                     let is_visible = self
                         .layout
@@ -1148,10 +1168,7 @@ impl DocumentTabState {
                     if self.outline.is_empty() {
                         self.outline_dirty = true;
                     }
-                    if !self.search_query.is_empty() {
-                        self.recompute_search(false);
-                        any_visual = true;
-                    }
+                    search_again |= !self.search_query.is_empty();
                     if self.next_index_page < self.page_count() {
                         self.schedule_background_indexing(2);
                     }
@@ -1288,12 +1305,16 @@ impl DocumentTabState {
                 SchedulerEvent::SaveCompleted(outcome) => {
                     if outcome.cleared_dirty {
                         self.is_dirty = false;
+                        let engine = self.shared.borrow().pdf_engine.clone();
+                        crate::library_scan::read_again(engine, outcome.path.clone());
                         self.check_signatures();
                     }
                     let for_signing =
                         self.sign_job.as_ref().is_some_and(|j| j.working_copy.as_ref() == Some(&outcome.path));
                     if for_signing {
                         self.sign_ready = true;
+                    } else if let Some(copy) = self.print_copy.as_mut().filter(|c| c.0 == outcome.path) {
+                        copy.1 = true;
                     } else {
                         if outcome.reveal_in_finder {
                             self.pending_reveal_path = Some(outcome.path);
@@ -1305,6 +1326,7 @@ impl DocumentTabState {
                 SchedulerEvent::MutationFailed(msg) => {
                     self.pending_edits = self.pending_edits.saturating_sub(1);
                     self.sign_job = None;
+                    self.print_copy = None;
                     self.last_error = Some(msg);
                     self.markup_scan = 0;
                     self.request_markups(PageIndex::new(0));
@@ -1319,6 +1341,11 @@ impl DocumentTabState {
         if any_visual {
             self.needs_redraw = true;
         }
+        if search_again {
+            self.recompute_search(false);
+            any_visual = true;
+        }
+        self.search_index.close_old_pages();
         any_visual
     }
 
@@ -1455,6 +1482,48 @@ impl DocumentTabState {
             .iter()
             .find(|l| l.rect.contains(page_pt))
             .map(|l| l.target.clone())
+    }
+
+    /// The link within the document at a point on the screen.
+    pub fn inner_link_at(&self, pt: ViewportPoint) -> Option<Spot> {
+        let (page, at) = self.screen_to_page_point(pt)?;
+        let link = self.links.get(&page)?.iter().find(|l| l.rect.contains(at))?;
+        match link.target {
+            LinkTarget::InternalPage(to, at) => Some(Spot { page, rect: link.rect, to, at }),
+            LinkTarget::ExternalUri(_) => None,
+        }
+    }
+
+    /// Go where a link leads.
+    pub fn follow(&mut self, spot: &Spot) {
+        // Links to references are often a little off, their words are not.
+        let meant = meant_by(spot, &self.page_sizes, |p| self.search_index.page_text(p).cloned());
+        let (page, at) = match meant {
+            Some((page, area)) => (page, Some(PagePoint::new(area.x, area.y))),
+            None => (spot.to, spot.at),
+        };
+        let layout = self.layout.clone();
+        match (at, self.page_sizes.get(page.as_usize())) {
+            (Some(at), Some(&size)) => {
+                let r = rotate_page_rect(PageRect::new(at.x, at.y, 0.0, 0.0), size, self.rotation);
+                self.viewport.follow_to(page, PagePoint::new(r.x, r.y), &layout);
+            }
+            _ => self.viewport.jump_to_page(page, &layout, true),
+        }
+        self.bump_and_request();
+    }
+
+    /// The first and the last page of the selection, and where on the first it begins.
+    pub fn selected_place(&self) -> Option<(PageIndex, PageIndex, Option<PagePoint>)> {
+        let ((first, from), (last, _)) = self.selection?.ordered();
+        let start = self.search_index.page_text(first).and_then(|t| t.chars.get(from));
+        Some((first, last, start.map(|c| PagePoint::new(c.rect.x, c.rect.y))))
+    }
+
+    /// What the document is cited as, as far as that is known.
+    pub fn reference(&self) -> oxie_core::Reference {
+        crate::references::known(&self.path)
+            .unwrap_or_else(|| oxie_core::Reference::guess(&self.title, self.metadata.author.as_deref()))
     }
 
     pub fn selected_clean_text(&self) -> Option<String> {

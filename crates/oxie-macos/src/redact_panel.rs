@@ -488,6 +488,7 @@ impl RedactPanel {
         }
         panel.setDelegate(Some(ProtocolObject::from_ref(&*handler)));
         panel.setInitialFirstResponder(Some(&search));
+        panel.recalculateKeyViewLoop();
         Some(Self { panel, handler })
     }
 

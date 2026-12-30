@@ -205,7 +205,7 @@ fn load(path: &Path) -> Option<(Vec<Note>, Vec<String>)> {
 }
 
 /// The highlights and notes of one PDF, with those older versions of Oxie kept beside it.
-fn notes_of(path: &Path) -> Vec<Note> {
+pub fn notes_of(path: &Path) -> Vec<Note> {
     let mut notes = reader(path).map(|r| parse_notes(r.lines().map_while(Result::ok))).unwrap_or_default();
     let known: HashSet<(u32, String)> = notes.iter().map(|n| (n.page, n.quote.clone())).collect();
     let older = annotations_io::load_annotations(path);
@@ -224,6 +224,18 @@ fn notes_of(path: &Path) -> Vec<Note> {
     );
     notes.sort_by(|a, b| a.page.cmp(&b.page).then(a.at.1.total_cmp(&b.at.1)));
     notes
+}
+
+/// The PDFs that have been read, with their highlights and notes.
+pub fn with_notes(files: Vec<PathBuf>) -> Vec<(PathBuf, Vec<Note>)> {
+    files.into_iter().map(|p| (notes_of(&p), p)).map(|(n, p)| (p, n)).collect()
+}
+
+/// Forget the words of one PDF.
+pub fn forget(path: &Path) {
+    if let Some(file) = file_for(path) {
+        let _ = fs::remove_file(file);
+    }
 }
 
 /// Forget PDFs that are no longer in the library.

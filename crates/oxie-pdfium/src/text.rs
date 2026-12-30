@@ -1,9 +1,13 @@
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::ffi::c_ulong;
+
 use oxie_core::{
-    EngineError, LinkTarget, PageIndex, PageLink, PageRect, PageSize, PageText, TextChar,
+    EngineError, LinkTarget, PageFrame, PageIndex, PageLink, PagePoint, PageRect, PageSize, PageText, TextChar,
 };
 
 use crate::bindings::{
-    FPDF_DOCUMENT, FPDF_LINK, FS_RECTF, PDFACTION_GOTO, PDFACTION_URI, PdfiumLib,
+    FPDF_DEST, FPDF_DOCUMENT, FPDF_LINK, FS_RECTF, PDFACTION_GOTO, PDFACTION_URI, PdfiumLib,
 };
 use crate::signature::page_frame;
 
@@ -93,11 +97,36 @@ pub fn extract_page_text(
     Ok(PageText::from_chars(chars))
 }
 
+/// Where on its page a destination is, in PDF coordinates.
+fn dest_point(lib: &PdfiumLib, dest: FPDF_DEST) -> Option<(f32, f32)> {
+    const FIT_H: c_ulong = 3;
+    const FIT_R: c_ulong = 5;
+    const FIT_BH: c_ulong = 7;
+    let (mut has_x, mut has_y, mut has_zoom) = (0, 0, 0);
+    let (mut x, mut y, mut zoom) = (0.0, 0.0, 0.0);
+    let ok = unsafe {
+        (lib.fns.FPDFDest_GetLocationInPage)(
+            dest, &mut has_x, &mut has_y, &mut has_zoom, &mut x, &mut y, &mut zoom,
+        )
+    };
+    if ok != 0 && has_y != 0 {
+        return Some((if has_x != 0 { x } else { 0.0 }, y));
+    }
+    let mut count: c_ulong = 0;
+    let mut values = [0.0_f32; 4];
+    match unsafe { (lib.fns.FPDFDest_GetView)(dest, &mut count, values.as_mut_ptr()) } {
+        FIT_H | FIT_BH if count >= 1 => Some((0.0, values[0])),
+        FIT_R if count >= 4 => Some((values[0], values[3])),
+        _ => None,
+    }
+}
+
 pub fn extract_page_links(
     lib: &PdfiumLib,
     doc: FPDF_DOCUMENT,
     page_index: PageIndex,
     page_size: PageSize,
+    page_sizes: &[PageSize],
 ) -> Result<Vec<PageLink>, EngineError> {
     let _guard = lib.api_lock.lock();
     let page = unsafe { (lib.fns.FPDF_LoadPage)(doc, page_index.0 as i32) };
@@ -107,6 +136,27 @@ pub fn extract_page_links(
 
     let frame = page_frame(lib, page, page_size);
     let mut links = Vec::new();
+    // Many links lead to the same few pages.
+    let mut frames: HashMap<u32, PageFrame> = HashMap::new();
+    let mut target_of = |dest: FPDF_DEST, idx: u32| {
+        let point = dest_point(lib, dest).and_then(|(x, y)| {
+            let frame = match frames.entry(idx) {
+                Entry::Occupied(e) => *e.get(),
+                Entry::Vacant(e) => {
+                    let to = unsafe { (lib.fns.FPDF_LoadPage)(doc, idx as i32) };
+                    if to.is_null() {
+                        return None;
+                    }
+                    let frame = page_frame(lib, to, page_sizes.get(idx as usize).copied()?);
+                    unsafe { (lib.fns.FPDF_ClosePage)(to) };
+                    *e.insert(frame)
+                }
+            };
+            let r = frame.rect_from_pdf([x, y, x, y]);
+            Some(PagePoint::new(r.x, r.y))
+        });
+        LinkTarget::InternalPage(PageIndex::new(idx), point)
+    };
     let mut start_pos = 0_i32;
     let mut link: FPDF_LINK = std::ptr::null_mut();
 
@@ -128,7 +178,7 @@ pub fn extract_page_links(
             if idx >= 0 {
                 links.push(PageLink {
                     rect,
-                    target: LinkTarget::InternalPage(PageIndex::new(idx as u32)),
+                    target: target_of(dest, idx as u32),
                 });
                 continue;
             }
@@ -144,7 +194,7 @@ pub fn extract_page_links(
                     if idx >= 0 {
                         links.push(PageLink {
                             rect,
-                            target: LinkTarget::InternalPage(PageIndex::new(idx as u32)),
+                            target: target_of(d, idx as u32),
                         });
                     }
                 }

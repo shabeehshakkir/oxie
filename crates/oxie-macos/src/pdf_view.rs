@@ -4,7 +4,7 @@ use std::time::Duration;
 use dispatch2::{DispatchQueue, DispatchTime};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{ClassType, AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{ClassType, Message as _, AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceCustomization, NSAppearanceNameAqua, NSAppearanceNameDarkAqua,
     NSFocusRingType, NSForegroundColorAttributeName, NSKernAttributeName,
@@ -13,7 +13,7 @@ use objc2_app_kit::{
     NSHapticFeedbackManager, NSHapticFeedbackPattern, NSHapticFeedbackPerformanceTime,
     NSHapticFeedbackPerformer, NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeFileURL,
     NSPasteboardTypeString, NSPressureBehavior, NSPressureConfiguration, NSTextField,
-    NSTextFieldDelegate, NSTextView, NSView, NSWorkspace,
+    NSTextFieldDelegate, NSTextView, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary,
@@ -28,6 +28,7 @@ use oxie_core::{
     comb_characters, comb_font_size, fit_text, free_text_height, resize_free_rect, FREE_LINE_CENTER,
 };
 
+use crate::hover_preview::{HoverPreview, REST_MS};
 use crate::placement::{Placement, PlacementView, Purpose, kept_on_page};
 use crate::pen_tool::PenTool;
 use crate::shape_tool::{Change, ShapeTool, ShapeView};
@@ -193,6 +194,7 @@ pub struct OxiePdfViewIvars {
     placement: RefCell<Option<Placement>>,
     shapes: ShapeTool,
     pen: PenTool,
+    preview: HoverPreview,
     on_sign: Box<dyn Fn(objc2::runtime::Sel)>,
 }
 
@@ -371,6 +373,7 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
+            self.ivars().preview.close();
             self.clear_ghosts();
             let Some(rc) = self.ivars().state.borrow().clone() else {
                 return;
@@ -413,6 +416,7 @@ define_class!(
 
         #[unsafe(method(magnifyWithEvent:))]
         fn magnify_with_event(&self, event: &NSEvent) {
+            self.ivars().preview.close();
             self.clear_ghosts();
             let Some(rc) = self.ivars().state.borrow().clone() else {
                 return;
@@ -494,12 +498,21 @@ define_class!(
             }
         }
 
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.ivars().preview.close();
+        }
+
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             let Some(rc) = self.ivars().state.borrow().clone() else {
                 return;
             };
             let loc = self.event_point(event);
+            self.preview_link_at(loc);
             let (ruler, hand, edit_tool, form_mode, over_link, over_text, hover_changed, over_cb, over_cell, stamp_moved) = {
                 let mut st = rc.borrow_mut();
                 let ruler = st.reading_ruler;
@@ -579,6 +592,7 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            self.ivars().preview.close();
             let was_editing = self.ivars().active_editor.borrow().is_some();
             self.commit_inline_editor(true);
             if self.ivars().placement.borrow().is_some() {
@@ -760,23 +774,17 @@ define_class!(
                 return;
             }
 
+            let inner = rc.borrow().inner_link_at(loc);
+            if let Some(spot) = inner {
+                rc.borrow_mut().follow(&spot);
+                self.render_now();
+                self.notify_change();
+                return;
+            }
             let link_target = rc.borrow().link_at_screen(loc);
-            if let Some(target) = link_target {
-                match target {
-                    LinkTarget::InternalPage(page) => {
-                        let mut st = rc.borrow_mut();
-                        let layout = st.layout.clone();
-                        st.viewport.jump_to_page(page, &layout, true);
-                        st.bump_and_request();
-                        drop(st);
-                        self.render_now();
-                        self.notify_change();
-                    }
-                    LinkTarget::ExternalUri(uri) => {
-                        if let Some(url) = NSURL::URLWithString(&NSString::from_str(&uri)) {
-                            NSWorkspace::sharedWorkspace().openURL(&url);
-                        }
-                    }
+            if let Some(LinkTarget::ExternalUri(uri)) = link_target {
+                if let Some(url) = NSURL::URLWithString(&NSString::from_str(&uri)) {
+                    NSWorkspace::sharedWorkspace().openURL(&url);
                 }
                 return;
             }
@@ -786,7 +794,7 @@ define_class!(
             let page_hit = st.screen_to_page_point(loc);
             if let Some((page, ppt)) = page_hit {
                 if clicks == 1 {
-                    if st.search_index.page_text(page).is_none() {
+                    if !st.search_index.has_page(page) {
                         st.ensure_page_text_priority(page);
                     }
                     self.schedule_long_press(loc, this_gen);
@@ -993,6 +1001,7 @@ define_class!(
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
+            self.ivars().preview.close();
             let Some(rc) = self.ivars().state.borrow().clone() else {
                 return;
             };
@@ -1110,7 +1119,7 @@ define_class!(
                                 st.needs_redraw = true;
                                 selected = Some(word);
                             }
-                        } else if st.search_index.page_text(page).is_none() {
+                        } else if !st.search_index.has_page(page) {
                             st.ensure_page_text_priority(page);
                         }
                     }
@@ -1235,6 +1244,7 @@ define_class!(
                     add("Highlight & Add Note...", sel!(annotateSelection:));
                     add("Copy Clean Text", sel!(copySelection:));
                     add("Copy Exact Text", sel!(copyExactSelection:));
+                    add("Copy with Citation", sel!(copyWithCitation:));
                     add("Search in Document", sel!(useSelectionForFind:));
                     add_self("Redact Selection...", sel!(redactSelection:));
                     menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -1316,6 +1326,7 @@ impl OxiePdfView {
             placement: RefCell::new(None),
             shapes: ShapeTool::default(),
             pen: PenTool::default(),
+            preview: HoverPreview::default(),
             on_sign: cb.on_sign,
         });
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -1327,6 +1338,19 @@ impl OxiePdfView {
         view.setPressureConfiguration(Some(&pcfg));
         let types = unsafe { NSArray::from_slice(&[NSPasteboardTypeFileURL]) };
         view.registerForDraggedTypes(&types);
+        let options = NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveInKeyWindow
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                options,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
 
         let delegate: Retained<InlineFieldDelegate> = unsafe {
             let this = mtm.alloc().set_ivars(InlineFieldIvars {
@@ -2095,6 +2119,43 @@ impl OxiePdfView {
         self.render_now();
     }
 
+    /// Show where the link at `loc` leads, once the pointer has rested on it.
+    fn preview_link_at(&self, loc: ViewportPoint) {
+        let Some(rc) = self.ivars().state.borrow().clone() else { return };
+        let spot = {
+            let st = rc.borrow();
+            if st.edit_tool == EditTool::Browse { st.inner_link_at(loc) } else { None }
+        };
+        let Some(visit) = self.ivars().preview.point_at(spot) else { return };
+        let Ok(when) = DispatchTime::try_from(Duration::from_millis(REST_MS)) else { return };
+        let view: usize = Retained::into_raw(self.retain()) as usize;
+        let _ = DispatchQueue::main().after(when, move || {
+            // SAFETY: This takes back what was retained above, on the same thread.
+            let Some(view) = (unsafe { Retained::from_raw(view as *mut Self) }) else { return };
+            let (Some(spot), Some(rc)) = (view.ivars().preview.visited(visit), view.ivars().state.borrow().clone())
+            else {
+                return;
+            };
+            let backing_scale = view.window().map_or(2.0, |w| w.backingScaleFactor()) as f32;
+            let st = rc.borrow();
+            st.scheduler.submit(oxie_cache::SchedulerRequest::RenderPreview {
+                doc_id: st.doc_id,
+                spot,
+                visit,
+                backing_scale,
+            });
+        });
+    }
+
+    /// Show the preview that has been drawn, if the pointer is still on its link.
+    pub fn show_preview(&self) {
+        let Some(rc) = self.ivars().state.borrow().clone() else { return };
+        let Some((visit, image, size)) = rc.borrow_mut().preview.take() else { return };
+        let Some(spot) = self.ivars().preview.visited(visit) else { return };
+        let Some(at) = rc.borrow().page_rect_to_screen(spot.page, spot.rect) else { return };
+        self.ivars().preview.show(MainThreadMarker::from(self), self, screen_arr_to_rect(at), &image, size);
+    }
+
     fn schedule_long_press(&self, target_loc: ViewportPoint, this_gen: u64) {
         let view_ptr = self as *const Self as usize;
         if let Ok(when) = DispatchTime::try_from(Duration::from_millis(LONG_PRESS_MS)) {
@@ -2245,7 +2306,7 @@ impl OxiePdfView {
                     anchor_rect: anchor,
                 })
             } else if let Some((page, ppt)) = st.screen_to_page_point(loc) {
-                if st.search_index.page_text(page).is_none() {
+                if !st.search_index.has_page(page) {
                     st.ensure_page_text_priority(page);
                     self.ivars()
                         .pending_understand
@@ -2396,6 +2457,21 @@ impl OxiePdfView {
                 object: none
             ];
             let _: () = msg_send![self, performSelector: sel!(sharpen), withObject: none, afterDelay: 0.06_f64];
+        }
+    }
+
+    /// Give back the memory that is only needed to show the page. It is made again by
+    /// `sync_drawable_size`.
+    pub fn rest(&self) {
+        if let Some(layer) = self.ivars().metal_layer.borrow().as_ref() {
+            layer.setDrawableSize(NSSize::new(1.0, 1.0));
+        }
+        // The layer lets go of its large images only when it is drawn at the new size.
+        self.render_now();
+        if let Some(rc) = self.ivars().state.borrow().as_ref()
+            && let Ok(mut st) = rc.try_borrow_mut()
+        {
+            st.search_index.close_all_pages();
         }
     }
 

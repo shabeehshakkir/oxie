@@ -488,6 +488,11 @@ impl SigningHandler {
             alert.addButtonWithTitle(&NSString::from_str("Continue"));
             alert.addButtonWithTitle(&NSString::from_str("Cancel"));
             alert.window().setInitialFirstResponder(Some(&reason));
+            // Tab goes from the reason to the place and back.
+            unsafe {
+                reason.setNextKeyView(Some(&location));
+                location.setNextKeyView(Some(&reason));
+            }
             if alert.runModal() != NSAlertFirstButtonReturn {
                 return None;
             }

@@ -506,6 +506,7 @@ fn load_doc_from_slice_locked(
         creator: read_meta(lib, doc, "Creator"),
         producer: read_meta(lib, doc, "Producer"),
         page_count,
+        page_labels: read_page_labels(lib, doc, page_count),
     };
 
     let mut visited = HashSet::new();
@@ -641,7 +642,7 @@ impl PdfDocumentSession for PdfiumDocumentSession {
             .get(page.as_usize())
             .copied()
             .ok_or(EngineError::PageOutOfRange(page.0))?;
-        text::extract_page_links(&self.lib, self.doc, page, size)
+        text::extract_page_links(&self.lib, self.doc, page, size, &self.page_sizes)
     }
 
     fn extract_page_markups(&self, page: PageIndex) -> Result<Vec<PageMarkup>, EngineError> {
@@ -994,6 +995,19 @@ fn read_meta(lib: &PdfiumLib, doc: FPDF_DOCUMENT, tag: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Without labels for its first page a PDF has none at all.
+fn read_page_labels(lib: &PdfiumLib, doc: FPDF_DOCUMENT, page_count: u32) -> Vec<String> {
+    let label = |page: u32| {
+        let len = unsafe { (lib.fns.FPDF_GetPageLabel)(doc, page as i32, std::ptr::null_mut(), 0) };
+        let mut buf = vec![0u8; len as usize];
+        if len > 2 {
+            unsafe { (lib.fns.FPDF_GetPageLabel)(doc, page as i32, buf.as_mut_ptr().cast(), len) };
+        }
+        decode_utf16le_nul(&buf)
+    };
+    if page_count == 0 || label(0).is_empty() { Vec::new() } else { (0..page_count).map(label).collect() }
 }
 
 fn read_outline_level(

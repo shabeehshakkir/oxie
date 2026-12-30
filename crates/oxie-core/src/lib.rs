@@ -1,4 +1,7 @@
 pub mod annotations;
+pub mod citation;
+pub mod cited;
+pub mod preview;
 pub mod crop;
 pub mod diff;
 pub mod document;
@@ -21,6 +24,7 @@ pub mod tiling;
 pub mod viewport;
 
 pub use annotations::{AnnotationStore, HighlightColor, NoteKind, PageMarkup, StudyAnnotation};
+pub use citation::{CitationStyle, RefKind, Reference};
 pub use crop::{
     AutoCropMode, PageMargins, compute_move_pages_dest, detect_content_bounds_bgra,
     parse_margin_spec, split_groups_from_dividers, union_content_bounds, unrotate_page_rect,

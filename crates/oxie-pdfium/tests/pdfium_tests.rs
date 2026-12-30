@@ -37,7 +37,10 @@ fn build_synthetic_pdf() -> Vec<u8> {
     // 3: Page 0 (with URI link annot 10)
     objects.push(
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] \
-         /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R /Annots [10 0 R] >>"
+         /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R /Annots [10 0 R \
+         << /Type /Annot /Subtype /Link /Rect [130 20 150 30] /Dest [4 0 R /XYZ 20 134 null] >> \
+         << /Type /Annot /Subtype /Link /Rect [130 40 150 50] /Dest [5 0 R /Fit] >> \
+         << /Type /Annot /Subtype /Link /Rect [130 60 150 70] /A << /S /GoTo /D [5 0 R /FitH 150] >> >>] >>"
             .to_string(),
     );
     // 4: Page 1
@@ -144,6 +147,15 @@ fn pdfium_metadata_outline_links_and_text() {
         links.iter().any(|l| matches!(&l.target, LinkTarget::ExternalUri(u) if u == "https://oxie.dev/docs")),
         "missing auto-detected web link: {links:?}"
     );
+    let inner: Vec<_> = links
+        .iter()
+        .filter_map(|l| match l.target {
+            LinkTarget::InternalPage(page, at) => Some((page.0, at.map(|p| (p.x.round(), p.y.round())))),
+            LinkTarget::ExternalUri(_) => None,
+        })
+        .collect();
+    assert_eq!(inner, [(1, Some((20.0, 66.0))), (2, None), (2, Some((0.0, 50.0)))]);
+
     let annot_link = links
         .iter()
         .find(|l| matches!(&l.target, LinkTarget::ExternalUri(u) if u == "https://example.com/oxie"))

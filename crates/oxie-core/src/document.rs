@@ -157,6 +157,8 @@ pub struct DocumentMetadata {
     pub creator: Option<String>,
     pub producer: Option<String>,
     pub page_count: u32,
+    /// The numbers printed on the pages, such as "iv". Empty if the PDF does not say.
+    pub page_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,9 +168,10 @@ pub struct OutlineItem {
     pub children: Vec<OutlineItem>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LinkTarget {
-    InternalPage(PageIndex),
+    /// A page, and where on it if the link says so.
+    InternalPage(PageIndex, Option<PagePoint>),
     ExternalUri(String),
 }
 

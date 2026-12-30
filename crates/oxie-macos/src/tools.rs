@@ -113,7 +113,7 @@ pub fn prompt_scrub_metadata(ctrl: &Rc<RefCell<OxieWindowController>>) {
         let stem = doc_stem(&c.state.borrow().path);
         (MainThreadMarker::from(&*c.window), c.window.clone(), stem)
     };
-    if let Some(options) = ask_for_cleaning(mtm, &window, &stem)
+    if let Some(options) = ask_for_cleaning(mtm, &window)
         && let Some(dest_path) = ask_where_to_save(mtm, &format!("{stem} clean.pdf"))
         && let Ok(c) = ctrl.try_borrow()
     {
@@ -128,7 +128,7 @@ pub fn prompt_encrypt_pdf(ctrl: &Rc<RefCell<OxieWindowController>>) {
         let stem = doc_stem(&c.state.borrow().path);
         (MainThreadMarker::from(&*c.window), c.window.clone(), stem)
     };
-    if let Some(options) = ask_for_protection(mtm, &window, &stem)
+    if let Some(options) = ask_for_protection(mtm, &window)
         && let Some(dest_path) = ask_where_to_save(mtm, &format!("{stem} protected.pdf"))
         && let Ok(c) = ctrl.try_borrow()
     {

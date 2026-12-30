@@ -298,6 +298,7 @@ pub struct PdfiumFns {
     pub FPDF_GetPageBoundingBox: unsafe extern "C" fn(FPDF_PAGE, *mut FS_RECTF) -> FPDF_BOOL,
     pub FPDF_LoadPage: unsafe extern "C" fn(FPDF_DOCUMENT, c_int) -> FPDF_PAGE,
     pub FPDF_ClosePage: unsafe extern "C" fn(FPDF_PAGE),
+    pub FPDF_GetPageLabel: unsafe extern "C" fn(FPDF_DOCUMENT, c_int, *mut c_void, c_ulong) -> c_ulong,
     pub FPDF_GetMetaText:
         unsafe extern "C" fn(FPDF_DOCUMENT, *const c_char, *mut c_void, c_ulong) -> c_ulong,
 
@@ -341,6 +342,16 @@ pub struct PdfiumFns {
     pub FPDFAction_GetURIPath:
         unsafe extern "C" fn(FPDF_DOCUMENT, FPDF_ACTION, *mut c_void, c_ulong) -> c_ulong,
     pub FPDFDest_GetDestPageIndex: unsafe extern "C" fn(FPDF_DOCUMENT, FPDF_DEST) -> c_int,
+    pub FPDFDest_GetView: unsafe extern "C" fn(FPDF_DEST, *mut c_ulong, *mut f32) -> c_ulong,
+    pub FPDFDest_GetLocationInPage: unsafe extern "C" fn(
+        FPDF_DEST,
+        *mut FPDF_BOOL,
+        *mut FPDF_BOOL,
+        *mut FPDF_BOOL,
+        *mut f32,
+        *mut f32,
+        *mut f32,
+    ) -> FPDF_BOOL,
 
     pub FPDFText_LoadPage: unsafe extern "C" fn(FPDF_PAGE) -> FPDF_TEXTPAGE,
     pub FPDFText_ClosePage: unsafe extern "C" fn(FPDF_TEXTPAGE),
@@ -671,6 +682,7 @@ impl PdfiumLib {
             FPDF_GetPageBoundingBox: sym!(FPDF_GetPageBoundingBox),
             FPDF_LoadPage: sym!(FPDF_LoadPage),
             FPDF_ClosePage: sym!(FPDF_ClosePage),
+            FPDF_GetPageLabel: sym!(FPDF_GetPageLabel),
             FPDF_GetMetaText: sym!(FPDF_GetMetaText),
             FPDFBitmap_CreateEx: sym!(FPDFBitmap_CreateEx),
             FPDFBitmap_FillRect: sym!(FPDFBitmap_FillRect),
@@ -687,6 +699,8 @@ impl PdfiumLib {
             FPDFAction_GetDest: sym!(FPDFAction_GetDest),
             FPDFAction_GetURIPath: sym!(FPDFAction_GetURIPath),
             FPDFDest_GetDestPageIndex: sym!(FPDFDest_GetDestPageIndex),
+            FPDFDest_GetView: sym!(FPDFDest_GetView),
+            FPDFDest_GetLocationInPage: sym!(FPDFDest_GetLocationInPage),
             FPDFText_LoadPage: sym!(FPDFText_LoadPage),
             FPDFText_ClosePage: sym!(FPDFText_ClosePage),
             FPDFText_CountChars: sym!(FPDFText_CountChars),

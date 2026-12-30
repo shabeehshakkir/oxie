@@ -41,6 +41,7 @@ cp "${ROOT_DIR}/crates/oxie-macos/resources/Info.plist" "${CONTENTS}/Info.plist"
 plutil -replace CFBundleShortVersionString -string "${VERSION}" "${CONTENTS}/Info.plist"
 plutil -replace CFBundleVersion -string "$(git -C "${ROOT_DIR}" rev-list --count HEAD 2>/dev/null || echo 1)" "${CONTENTS}/Info.plist"
 # PDFium and the libraries in it ask for their licences to be passed on.
+"${ROOT_DIR}/scripts/build-ask.sh" "${CONTENTS}/Frameworks/libOxieAsk.dylib"
 mkdir -p "${CONTENTS}/Resources/Licenses"
 cp "${ROOT_DIR}/vendor/pdfium/LICENSE" "${CONTENTS}/Resources/Licenses/PDFium.txt"
 cp -R "${ROOT_DIR}/vendor/pdfium/licenses/." "${CONTENTS}/Resources/Licenses/"
@@ -59,7 +60,7 @@ install_name_tool -id @rpath/libpdfium.dylib "${CONTENTS}/Frameworks/libpdfium.d
 
 echo "Ad-hoc signing Oxie.app..."
 for part in "${SPARKLE}/Versions/B/Autoupdate" "${SPARKLE}/Versions/B/Updater.app" "${SPARKLE}" \
-  "${CONTENTS}/Frameworks/libpdfium.dylib" "${APP_DIR}"; do
+  "${CONTENTS}/Frameworks/libpdfium.dylib" "${CONTENTS}/Frameworks/libOxieAsk.dylib" "${APP_DIR}"; do
   codesign --force --sign - "${part}"
 done
 

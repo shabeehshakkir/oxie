@@ -334,6 +334,7 @@ pub fn ask_for_signature(mtm: MainThreadMarker) -> Option<Arc<SignatureArt>> {
         }
     }));
     handler.refresh();
+    panel.recalculateKeyViewLoop();
     panel.center();
     let answer = NSApplication::sharedApplication(mtm).runModalForWindow(&panel);
     let art = pad.art();

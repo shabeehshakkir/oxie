@@ -50,7 +50,9 @@ pub fn search_index_detailed(
     let needle = normalized_query.as_str();
     let mut matches = Vec::new();
 
-    for (&page, indexed) in index.pages() {
+    // Small letters are on the page wherever the exact ones are.
+    let folded: String = needle.chars().flat_map(char::to_lowercase).collect();
+    for (page, indexed) in index.pages_with(Some(&folded)) {
         let haystack = if options.case_sensitive {
             indexed.norm_text.as_str()
         } else {
@@ -71,7 +73,7 @@ pub fn search_index_detailed(
             let ce = indexed
                 .char_idx_for_byte(end_byte, options.case_sensitive)
                 .max(cs + 1);
-            matches.push(build_match(page, indexed, cs, ce));
+            matches.push(build_match(page, &indexed, cs, ce));
         }
     }
 
@@ -107,7 +109,7 @@ fn search_regex(
     };
 
     let mut matches = Vec::new();
-    for (&page, indexed) in index.pages() {
+    for (page, indexed) in index.pages_with(None) {
         let haystack = indexed.norm_text.as_str();
         for m in re.find_iter(haystack) {
             if m.start() == m.end() {
@@ -115,7 +117,7 @@ fn search_regex(
             }
             let cs = indexed.char_idx_for_byte(m.start(), true);
             let ce = indexed.char_idx_for_byte(m.end(), true).max(cs + 1);
-            matches.push(build_match(page, indexed, cs, ce));
+            matches.push(build_match(page, &indexed, cs, ce));
         }
     }
 

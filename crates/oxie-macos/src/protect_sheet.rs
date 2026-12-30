@@ -220,6 +220,8 @@ impl Sheet {
     fn run(&self, parent: &NSWindow, check: Check) -> bool {
         *self.handler.ivars().check.borrow_mut() = Some(check);
         self.handler.refresh();
+        // So that Tab moves from one field to the next.
+        self.panel.recalculateKeyViewLoop();
         parent.beginSheet_completionHandler(&self.panel, None);
         let answer = NSApplication::sharedApplication(self.mtm).runModalForWindow(&self.panel);
         parent.endSheet(&self.panel);
@@ -264,15 +266,15 @@ fn check_passwords(open: Option<(&str, &str)>, limits: Option<(&str, bool)>) -> 
     })
 }
 
-/// Ask how to protect a copy of `name`. `None` if the user changes their mind.
-pub fn ask_for_protection(mtm: MainThreadMarker, parent: &NSWindow, name: &str) -> Option<EncryptOptions> {
+/// Ask how to protect a copy of the document. `None` if the user changes their mind.
+pub fn ask_for_protection(mtm: MainThreadMarker, parent: &NSWindow) -> Option<EncryptOptions> {
     let (open_h, limit_h) = (ROW + 70.0, ROW + 100.0);
     let sheet = Sheet::new(
         mtm,
         open_h + 12.0 + limit_h + 8.0,
         "lock.doc",
         "Protect with Password",
-        &format!("Saves a locked copy of “{name}”. The original stays as it is."),
+        "Saves a locked copy. The original stays as it is.",
         "Save Copy…",
     )?;
 
@@ -333,15 +335,15 @@ pub fn ask_for_protection(mtm: MainThreadMarker, parent: &NSWindow, name: &str) 
     })
 }
 
-/// Ask what to leave out of a copy of `name`. `None` if the user changes their mind.
-pub fn ask_for_cleaning(mtm: MainThreadMarker, parent: &NSWindow, name: &str) -> Option<ScrubOptions> {
+/// Ask what to leave out of a copy of the document. `None` if the user changes their mind.
+pub fn ask_for_cleaning(mtm: MainThreadMarker, parent: &NSWindow) -> Option<ScrubOptions> {
     const STEP: f64 = ROW + 8.0;
     let sheet = Sheet::new(
         mtm,
         STEP * 4.0 + 16.0,
         "eraser",
         "Remove Hidden Data",
-        &format!("Saves a clean copy of “{name}”. The original stays as it is."),
+        "Saves a clean copy. The original stays as it is.",
         "Save Copy…",
     )?;
     sheet.group(HEAD, STEP * 4.0 + 4.0);

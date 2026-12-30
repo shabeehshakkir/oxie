@@ -45,6 +45,12 @@ objc2-foundation = { workspace = true, features = [
     "NSIndexPath",
     "NSSet",
     "NSUserDefaults",
+    "NSUserActivity",
+    "NSURLRequest",
+    "NSURLResponse",
+    "NSURLSession",
+    "NSURLCache",
+    "NSOperation",
 ] }
 objc2-app-kit = { workspace = true, features = [
     "NSApplication",
@@ -58,6 +64,11 @@ objc2-app-kit = { workspace = true, features = [
     "NSMenuItem",
     "NSToolbar",
     "NSProgressIndicator",
+    "NSPrintOperation",
+    "NSPrintInfo",
+    "NSPrintPanel",
+    "NSAttributedString",
+    "NSText",
     "NSToolbarItem",
     "NSSearchToolbarItem",
     "NSTitlebarAccessoryViewController",
@@ -126,6 +137,9 @@ objc2-app-kit = { workspace = true, features = [
     "NSImageRep",
     "block2",
     "NSBox",
+    "NSLayoutManager",
+    "NSTextContainer",
+    "NSTextStorage",
     "NSSplitViewController",
     "NSSplitViewItem",
     "NSViewController",
@@ -143,5 +157,7 @@ objc2-metal = { workspace = true, features = ["MTLDevice", "MTLPixelFormat", "MT
 objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFBase", "CFString", "CFArray", "CFDictionary", "CFAttributedString"] }
 objc2-core-graphics = { workspace = true, features = ["CGGeometry", "CGColor", "CGPath", "CGAffineTransform", "CGFont"] }
 objc2-core-text = { workspace = true, features = ["objc2-core-graphics", "CTFont", "CTLine", "CTRun", "CTStringAttributes", "CTFontDescriptor"] }
+objc2-pdf-kit.workspace = true
+objc2-core-spotlight.workspace = true
 dispatch2.workspace = true
 block2.workspace = true

@@ -1,13 +1,14 @@
 //! Finds the PDFs in the library's folders and reads their details and covers, off the main
 //! thread. What it learns is kept, so a file is read once and again only after it changes.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -17,7 +18,9 @@ use oxie_pdfium::PdfiumEngine;
 
 use crate::library::{join_fields, split_fields, useful_title, write_whole};
 use crate::library_text::{self, Reading};
+use crate::power;
 use crate::recent::support_dir;
+use crate::spotlight;
 
 const COVER_WIDTH_PX: u32 = 300;
 const MAX_DEPTH: usize = 16;
@@ -55,7 +58,8 @@ pub enum Update {
     Listing { files: Vec<Found>, unreadable: Vec<PathBuf> },
     Details(Vec<(PathBuf, Details)>),
     /// PDFs whose words have not been read yet, and those with scanned pages left to read.
-    Words { unread: usize, scans: usize },
+    /// `waiting` if the rest is put off to save energy.
+    Words { unread: usize, scans: usize, waiting: bool },
     Done,
 }
 
@@ -63,6 +67,8 @@ pub enum Update {
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 /// Held by the scan that is using the files below.
 static RUNNING: Mutex<()> = Mutex::new(());
+/// Wakes a scan that waits for power when a newer one begins.
+static NEWER: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 fn index_path() -> Option<PathBuf> {
     Some(support_dir()?.join("library-index.tsv"))
@@ -83,7 +89,11 @@ pub fn start(
     files: Vec<PathBuf>,
     send: impl Fn(Update) + Send + 'static,
 ) {
-    let turn = CURRENT.fetch_add(1, Ordering::SeqCst) + 1;
+    let turn = {
+        let _held = NEWER.0.lock().unwrap_or_else(|e| e.into_inner());
+        CURRENT.fetch_add(1, Ordering::SeqCst) + 1
+    };
+    NEWER.1.notify_all();
     let scan = move || {
         // Reading a whole library may take a while and should not be felt.
         unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
@@ -199,33 +209,87 @@ fn read_words(
         !f.offline && seen.contains(&f.path) && f.details.as_ref().is_some_and(|d| d.state == FileState::Readable)
     };
     let mut files: Vec<&Found> = index.values().filter(readable).collect();
+    for f in index.values().filter(|f| f.details.as_ref().is_some_and(|d| d.state == FileState::Locked)) {
+        library_text::forget(&f.path);
+    }
+    spotlight::sync(&library_text::with_notes(files.iter().map(|f| f.path.clone()).collect()));
     // The newest files are the ones most likely to be looked for.
     files.sort_by_key(|f| std::cmp::Reverse(f.modified));
     let state = |f: &Found| library_text::state_of(&f.path, f.size, f.modified);
     let mut last = Instant::now();
     for (wanted, scans) in [(Reading::Missing, false), (Reading::WithoutScans, true)] {
         let list: Vec<_> = files.iter().filter(|f| state(f) == wanted).collect();
-        let progress = |done: usize| {
+        let progress = |done: usize, waiting: bool| {
             let left = list.len() - done;
-            send(if scans { Update::Words { unread: 0, scans: left } } else { Update::Words { unread: left, scans: 0 } });
+            let (unread, scans) = if scans { (0, left) } else { (left, 0) };
+            send(Update::Words { unread, scans, waiting });
         };
-        progress(0);
-        for (i, f) in list.iter().enumerate() {
-            if stopped() {
-                return;
+        progress(0, false);
+        // Asked for on every page, so it is not looked up each time.
+        let checked = Cell::new((Instant::now(), power::now().puts_off(list.len(), scans)));
+        let put_off = || {
+            if checked.get().0.elapsed() > Duration::from_secs(5) {
+                checked.set((Instant::now(), power::now().puts_off(list.len(), scans)));
             }
-            let work = || library_text::read_file(engine, &f.path, f.size, f.modified, scans, stopped);
-            let _ = std::panic::catch_unwind(AssertUnwindSafe(|| autoreleasepool(|_| work())));
+            checked.get().1
+        };
+        for (i, f) in list.iter().enumerate() {
+            loop {
+                if put_off() {
+                    progress(i, true);
+                    while put_off() && !stopped() {
+                        wait_for_newer(stopped);
+                    }
+                    progress(i, false);
+                }
+                if stopped() {
+                    return;
+                }
+                let work = || library_text::read_file(engine, &f.path, f.size, f.modified, scans, &|| stopped() || put_off());
+                let read = std::panic::catch_unwind(AssertUnwindSafe(|| autoreleasepool(|_| work())));
+                if !scans && matches!(read, Ok(Some(()))) {
+                    spotlight::update(&f.path, library_text::notes_of(&f.path));
+                }
+                // Go on with this one if it was only interrupted to save energy.
+                if stopped() || !put_off() {
+                    break;
+                }
+            }
             if last.elapsed() > Duration::from_secs(2) {
-                progress(i + 1);
+                progress(i + 1, false);
                 last = Instant::now();
             }
             std::thread::sleep(Duration::from_millis(4));
         }
         if !stopped() {
-            progress(list.len());
+            progress(list.len(), false);
         }
     }
+}
+
+/// Sleep for a while, or until a newer scan begins.
+fn wait_for_newer(stopped: &dyn Fn() -> bool) {
+    let held = NEWER.0.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = NEWER.1.wait_timeout_while(held, Duration::from_secs(30), |()| !stopped());
+}
+
+/// Read a PDF again that was just saved, if it is in the library, so that its new notes are
+/// found right away.
+pub fn read_again(engine: PdfiumEngine, path: PathBuf) {
+    let read = move || {
+        if !load_index().contains_key(&path) {
+            return;
+        }
+        let Ok(meta) = fs::metadata(&path) else { return };
+        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        if library_text::read_file(&engine, &path, meta.len(), modified, false, &|| false).is_some() {
+            spotlight::update(&path, library_text::notes_of(&path));
+        }
+    };
+    let _ = std::thread::Builder::new().name("oxie-library-saved".into()).spawn(move || {
+        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+        autoreleasepool(|_| read());
+    });
 }
 
 /// Collect the PDFs under `folder`. False if it could not be read.
@@ -301,6 +365,17 @@ fn tidy_covers(index: &HashMap<PathBuf, Found>) {
 fn load_index() -> HashMap<PathBuf, Found> {
     let text = index_path().and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default();
     text.lines().filter_map(parse_row).map(|f| (f.path.clone(), f)).collect()
+}
+
+/// The files that were in the library when it was last looked through.
+pub fn known_files() -> Vec<PathBuf> {
+    load_index().into_keys().collect()
+}
+
+/// Those of them that can be read without a password.
+pub fn readable_files() -> Vec<PathBuf> {
+    let readable = |f: &Found| f.details.as_ref().is_some_and(|d| d.state == FileState::Readable);
+    load_index().into_values().filter(readable).map(|f| f.path).collect()
 }
 
 fn save_index(index: &HashMap<PathBuf, Found>) {

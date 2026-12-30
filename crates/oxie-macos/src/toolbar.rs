@@ -26,6 +26,7 @@ const ID_TOOLS: &str = "oxie.tools";
 const ID_FIND: &str = "oxie.find";
 const ID_BOOKMARK: &str = "oxie.bookmark";
 const ID_OPEN: &str = "oxie.open";
+const ID_ASK: &str = "oxie.ask";
 
 const MARKUP_SYMBOL: &str = "highlighter";
 const MARKUP_TIP: &str = "Highlight, Underline & Draw (Cmd+Shift+M)";
@@ -181,6 +182,13 @@ define_class!(
                     sel!(tbOpen:),
                     false,
                 )),
+                ID_ASK => Some(make_item(
+                    "sparkles",
+                    "Ask",
+                    "Ask This PDF (Cmd+Option+A)",
+                    sel!(tbAsk:),
+                    false,
+                )),
                 _ => None,
             }
         }
@@ -286,6 +294,15 @@ define_class!(
             }
         }
 
+        #[unsafe(method(tbAsk:))]
+        fn tb_ask(&self, _sender: Option<&NSToolbarItem>) {
+            if let Some(rc) = self.ivars().controller.borrow().upgrade()
+                && let Ok(mut c) = rc.try_borrow_mut()
+            {
+                c.toggle_ask();
+            }
+        }
+
         #[unsafe(method(tbOpen:))]
         fn tb_open(&self, _sender: Option<&NSToolbarItem>) {
             (self.ivars().on_open)();
@@ -298,7 +315,7 @@ fn toolbar_item_ids() -> Vec<Retained<NSToolbarItemIdentifier>> {
     let tracking_sep = unsafe { NSToolbarSidebarTrackingSeparatorItemIdentifier };
     let space = unsafe { NSToolbarSpaceItemIdentifier };
     let flex = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
-    vec![
+    let mut ids = vec![
         NSString::from_str(&toggle_sidebar.to_string()),
         NSString::from_str(&tracking_sep.to_string()),
         NSString::from_str(ID_BACK),
@@ -313,7 +330,15 @@ fn toolbar_item_ids() -> Vec<Retained<NSToolbarItemIdentifier>> {
         NSString::from_str(ID_TOOLS),
         NSString::from_str(&space.to_string()),
         NSString::from_str(ID_OPEN),
-    ]
+    ];
+    // At the far right, above the panel it opens.
+    if crate::ask::may_work() {
+        // Its name is spelled out because macOS 13 does not have it.
+        ids.push(NSString::from_str("NSToolbarInspectorTrackingSeparatorItemIdentifier"));
+        ids.push(NSString::from_str(&flex.to_string()));
+        ids.push(NSString::from_str(ID_ASK));
+    }
+    ids
 }
 
 impl OxieToolbarDelegate {

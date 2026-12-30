@@ -37,6 +37,7 @@ use oxie_core::NotesSection;
 use oxie_pdfium::PdfiumEngine;
 
 use crate::motion;
+use crate::references;
 use crate::tags;
 use crate::folder_art;
 use crate::glass::sf_symbol_sized;
@@ -51,6 +52,7 @@ use crate::library_scan::{self, FileState, Found, Update};
 use crate::library_text::{self, FileHits, Note};
 use crate::welcome::dragged_files;
 
+const PUT_OFF: &str = "Reading paused to save power";
 const WIDTH: f64 = 1080.0;
 const HEIGHT: f64 = 700.0;
 const SIDE: f64 = 240.0;
@@ -158,6 +160,8 @@ struct Data {
     scanning: bool,
     /// PDFs whose words, and whose scanned pages, are still to be read.
     unread: (usize, usize),
+    /// The rest is read when there is power.
+    put_off: bool,
     hits: Vec<FileHits>,
     /// PDFs of which every found page is listed.
     all_hits: HashSet<PathBuf>,
@@ -253,6 +257,13 @@ pub fn refresh() {
 }
 
 /// The library, if it is the window being used.
+/// Show titles and authors as they are now known.
+pub fn refresh_titles() {
+    if let Some(c) = current() {
+        c.update();
+    }
+}
+
 pub fn focused() -> Option<Retained<LibraryController>> {
     current().filter(|c| c.views().window.isKeyWindow())
 }
@@ -737,6 +748,45 @@ define_class!(
             }
         }
 
+        #[unsafe(method(gridCopyCitation:))]
+        fn copy_citation(&self, _s: Option<&AnyObject>) {
+            let picked = self.selection();
+            self.write_citations(&picked);
+            self.look_up(picked.clone(), move |c| {
+                if crate::quote::is_still_there() {
+                    c.write_citations(&picked);
+                }
+            });
+        }
+
+        #[unsafe(method(gridEditCitation:))]
+        fn edit_citation(&self, _s: Option<&AnyObject>) {
+            self.show_citation();
+        }
+
+        #[unsafe(method(gridExportBibtex:))]
+        fn export_bibtex(&self, _s: Option<&AnyObject>) {
+            let picked = self.selection();
+            let panel = objc2_app_kit::NSSavePanel::savePanel(self.mtm());
+            panel.setNameFieldStringValue(&NSString::from_str("References.bib"));
+            if panel.runModal() != NSModalResponseOK {
+                return;
+            }
+            let Some(file) = panel.URL().and_then(|u| u.path()).map(|p| PathBuf::from(p.to_string())) else { return };
+            self.look_up(picked.clone(), move |c| {
+                let references: Vec<_> = picked.iter().map(|p| c.reference(p)).collect();
+                match std::fs::write(&file, oxie_core::citation::bibtex(&references)) {
+                    Ok(()) => show_in_finder(std::slice::from_ref(&file)),
+                    Err(e) => {
+                        let alert = NSAlert::new(c.mtm());
+                        alert.setMessageText(&NSString::from_str("The References Were Not Saved"));
+                        alert.setInformativeText(&NSString::from_str(&e.to_string()));
+                        alert.runModal();
+                    }
+                }
+            });
+        }
+
         #[unsafe(method(gridAddToGroup:))]
         fn add_selected(&self, item: &NSMenuItem) {
             self.add_to_group(item.tag() as u32, &self.selection(), None);
@@ -1009,6 +1059,7 @@ impl LibraryController {
                 forward: Vec::new(),
                 scanning: false,
                 unread: (0, 0),
+                put_off: false,
                 hits: Vec::new(),
                 all_hits: HashSet::new(),
                 answered: String::new(),
@@ -1085,8 +1136,9 @@ impl LibraryController {
                     }
                 }
             }
-            Update::Words { unread, scans } => {
+            Update::Words { unread, scans, waiting } => {
                 d.unread = (unread, scans);
+                d.put_off = waiting;
                 drop(d);
                 self.update_grid();
                 self.look_inside();
@@ -1326,7 +1378,7 @@ impl LibraryController {
         }
         let d = self.ivars().data.borrow();
         let stored = d.files.get(path).and_then(|f| f.details.as_ref()?.title.clone());
-        stored.unwrap_or_else(|| stem(path))
+        stored.or_else(|| references::known(path).map(|r| r.title)).unwrap_or_else(|| stem(path))
     }
 
     fn pages(&self, path: &Path) -> u32 {
@@ -1378,7 +1430,8 @@ impl LibraryController {
 
     fn author(&self, path: &Path) -> String {
         let d = self.ivars().data.borrow();
-        d.files.get(path).and_then(|f| f.details.as_ref()?.author.clone()).unwrap_or_default()
+        let stored = d.files.get(path).and_then(|f| f.details.as_ref()?.author.clone());
+        stored.or_else(|| references::known(path).map(|r| r.authors_line())).unwrap_or_default()
     }
 
     fn update_grid(&self) {
@@ -1799,9 +1852,9 @@ impl LibraryController {
 
     fn show_hits(&self, from_top: bool) {
         let v = self.views();
-        let (hits, all, unread, waiting, query) = {
+        let (hits, all, unread, put_off, waiting, query) = {
             let d = self.ivars().data.borrow();
-            (d.hits.clone(), d.all_hits.clone(), d.unread, d.answered != d.search, d.search.trim().to_string())
+            (d.hits.clone(), d.all_hits.clone(), d.unread, d.put_off, d.answered != d.search, d.search.trim().to_string())
         };
         let mut rows = Vec::new();
         for f in &hits {
@@ -1830,6 +1883,7 @@ impl LibraryController {
         };
         let still = match unread {
             (0, 0) => None,
+            _ if put_off => Some(PUT_OFF.to_string()),
             (0, n) => Some(format!("Reading scanned pages in {}", counted(n, "PDF"))),
             (n, _) => Some(format!("Reading {n} more")),
         };
@@ -1840,7 +1894,12 @@ impl LibraryController {
         if !rows.is_empty() || waiting {
             v.empty.setHidden(true);
         } else if still.is_some() {
-            self.show_empty("Nothing Found Yet", "Oxie is still reading your PDFs. More may turn up.", false);
+            let why = if put_off {
+                "Oxie has not read all your PDFs. It goes on when your Mac is plugged in and not in Low Power Mode."
+            } else {
+                "Oxie is still reading your PDFs. More may turn up."
+            };
+            self.show_empty("Nothing Found Yet", why, false);
         } else {
             self.show_empty("No Matches", &format!("None of these PDFs contains “{query}”."), false);
         }
@@ -1941,9 +2000,9 @@ impl LibraryController {
                 }
             }
         }
-        let (source, unread, searching) = {
+        let (source, unread, put_off, searching) = {
             let d = self.ivars().data.borrow();
-            (d.notes_in.clone(), d.unread.0, !d.search.trim().is_empty())
+            (d.notes_in.clone(), d.unread.0, d.put_off, !d.search.trim().is_empty())
         };
         let at = menu.iter().position(|e| e.as_ref().is_some_and(|e| e.0 == source));
         v.notes_in.selectItemAtIndex(at.unwrap_or(0) as isize);
@@ -1956,7 +2015,8 @@ impl LibraryController {
             format!("{} in {}", counted(total, "note"), counted(notes.len(), "PDF"))
         };
         if unread > 0 {
-            count.push_str(&format!("  ·  Reading {unread} more"));
+            count.push_str("  ·  ");
+            count.push_str(&if put_off { PUT_OFF.to_string() } else { format!("Reading {unread} more") });
         }
         v.window.setSubtitle(&NSString::from_str(&count));
         self.enable_item(ID_EXPORT, total > 0);
@@ -2176,6 +2236,42 @@ impl LibraryController {
         if new { self.refresh() } else { self.update() }
     }
 
+    fn reference(&self, path: &Path) -> oxie_core::Reference {
+        references::known(path)
+            .unwrap_or_else(|| oxie_core::Reference::guess(&self.title(path), Some(&self.author(path))))
+    }
+
+    /// Look up what is missing to cite `paths`, then go on.
+    fn look_up(&self, paths: Vec<PathBuf>, then: impl FnOnce(&Self) + 'static) {
+        if references::looks_up() && paths.iter().any(|p| references::known(p).is_none()) {
+            self.views().window.setSubtitle(&NSString::from_str("Looking up citations…"));
+        }
+        references::complete(self.ivars().engine.clone(), paths, move || {
+            if let Some(c) = current() {
+                c.update();
+                then(&c);
+            }
+        });
+    }
+
+    fn write_citations(&self, paths: &[PathBuf]) {
+        let style = references::style();
+        let mut entries: Vec<_> = paths.iter().map(|p| self.reference(p).cite(style)).collect();
+        entries.sort_by_cached_key(|e| NaturalKey(oxie_core::citation::plain_text(e)));
+        let plain: Vec<_> = entries.iter().map(|e| oxie_core::citation::plain_text(e)).collect();
+        let rich: Vec<_> = entries.into_iter().map(crate::quote::pieces).collect();
+        crate::quote::copy(&rich, &plain.join("\n"));
+    }
+
+    /// Show how the selected PDF is cited.
+    pub fn show_citation(&self) {
+        if let [path] = &self.selection()[..] {
+            let guess = self.reference(path);
+            let changed = Box::new(refresh_titles);
+            crate::reference_sheet::show(self.mtm(), &self.views().window, self.ivars().engine.clone(), path, guess, changed);
+        }
+    }
+
     /// The PDFs a new group starts with: the selected ones, if it was made from their menu.
     fn files_for(&self, item: Option<&NSMenuItem>) -> Vec<PathBuf> {
         if item.is_some_and(|i| i.tag() == WITH_SELECTION) { self.selection() } else { Vec::new() }
@@ -2305,6 +2401,17 @@ impl LibraryController {
         let holder = NSMenuItem::new(mtm);
         holder.setTitle(&NSString::from_str("Add to Group"));
         holder.setSubmenu(Some(&groups));
+        menu.addItem(&holder);
+        let cite = NSMenu::new(mtm);
+        let title = if picked.len() > 1 { "Copy Citations" } else { "Copy Citation" };
+        self.add_item(&cite, title, sel!(gridCopyCitation:));
+        self.add_item(&cite, "Export as BibTeX…", sel!(gridExportBibtex:));
+        if picked.len() == 1 {
+            self.add_item(&cite, "Edit Citation…", sel!(gridEditCitation:));
+        }
+        let holder = NSMenuItem::new(mtm);
+        holder.setTitle(&NSString::from_str("Cite"));
+        holder.setSubmenu(Some(&cite));
         menu.addItem(&holder);
         if picked.len() == 1 {
             self.add_item(&menu, "Edit Title…", sel!(gridEditTitle:));

@@ -29,6 +29,7 @@ use crate::inspector::InspectorPanel;
 use crate::mark_bar::{self, MarkBar};
 use crate::motion::set_shown;
 use crate::notes::{NoteRef, markup_color};
+use crate::ask_panel::AskPanel;
 use crate::redact_panel::RedactPanel;
 use crate::organizer::{OrganizerCallbacks, PageOrganizerView};
 use crate::pdf_view::{OxiePdfView, PdfViewCallbacks, existing_note_target, write_pasteboard};
@@ -75,6 +76,11 @@ pub struct OxieWindowController {
     organizer: PageOrganizerView,
     organizer_hid_sidebar: bool,
     redact: Option<RedactPanel>,
+    /// Made when it is first opened.
+    ask: Option<AskPanel>,
+    /// The place for it at the right edge, if this Mac can have it.
+    ask_hid_sidebar: bool,
+    ask_place: Option<(Retained<NSView>, Retained<NSSplitViewItem>)>,
     diff_view: PdfDiffView,
     inspector: InspectorPanel,
     understand: UnderstandPopover,
@@ -636,6 +642,20 @@ impl OxieWindowController {
         let main_item = NSSplitViewItem::splitViewItemWithViewController(&main_vc);
         main_item.setMinimumThickness(420.0);
         split_vc.addSplitViewItem(&main_item);
+        let ask_place = crate::ask::may_work().then(|| {
+            let size = NSSize::new(320.0, win_h);
+            let place = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::new(0.0, 0.0), size));
+            let vc = NSViewController::new(mtm);
+            vc.setView(&place);
+            let item = NSSplitViewItem::inspectorWithViewController(&vc);
+            item.setAllowsFullHeightLayout(true);
+            item.setCanCollapse(true);
+            item.setMinimumThickness(280.0);
+            item.setMaximumThickness(460.0);
+            item.setCollapsed(true);
+            split_vc.addSplitViewItem(&item);
+            (place, item)
+        });
 
         window.setContentViewController(Some(&split_vc));
 
@@ -734,6 +754,9 @@ impl OxieWindowController {
             organizer,
             organizer_hid_sidebar: false,
             redact: None,
+            ask: None,
+            ask_place,
+            ask_hid_sidebar: false,
             diff_view,
             inspector,
             understand,
@@ -804,6 +827,16 @@ impl OxieWindowController {
         if std::mem::take(&mut self.state.borrow_mut().sign_ready) {
             self.signing.soon(sel!(signFinish:));
         }
+        if self.state.borrow().print_copy.as_ref().is_some_and(|c| c.1) {
+            let app = NSApplication::sharedApplication(MainThreadMarker::from(&*self.window));
+            // From the run loop, because printing needs this controller.
+            let window: &AnyObject = &self.window;
+            unsafe {
+                if let Some(delegate) = app.delegate() {
+                    let _: () = msg_send![&*delegate, performSelector: sel!(printReady:), withObject: window, afterDelay: 0.0_f64];
+                }
+            }
+        }
         let reveal_path = self.state.borrow_mut().pending_reveal_path.take();
         if let Some(path) = reveal_path {
             let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
@@ -824,8 +857,12 @@ impl OxieWindowController {
             }
         }
         if !ready_pages.is_empty() {
+            if let Some(panel) = &self.ask {
+                panel.pages_read();
+            }
             self.pdf_view.fulfill_pending_understand(&ready_pages);
         }
+        self.pdf_view.show_preview();
         if visual {
             self.pdf_view.render_now();
             self.refresh_status();
@@ -1044,6 +1081,9 @@ impl OxieWindowController {
         self.sidebar.sync_top_inset(top_chrome);
         self.organizer.set_top_chrome(top_chrome);
         self.diff_view.set_top_chrome(top_chrome);
+        if let Some(panel) = &self.ask {
+            panel.set_top_chrome(top_chrome);
+        }
 
         let prev = self.last_top_chrome.get();
         if (top_chrome - prev).abs() > 0.5 {
@@ -1077,6 +1117,12 @@ impl OxieWindowController {
 
     pub fn toggle_sidebar(&mut self) {
         unsafe { self.split_vc.toggleSidebar(None) };
+    }
+
+    pub fn hide_sidebar(&self) {
+        if let Some(sidebar) = self.split_vc.splitViewItems().firstObject() {
+            sidebar.setCollapsed(true);
+        }
     }
 
     pub fn toggle_find(&mut self) {
@@ -1238,6 +1284,63 @@ impl OxieWindowController {
         }
         if let Some(panel) = &self.redact {
             panel.open(&self.window, self.top_chrome_height());
+        }
+    }
+
+    /// Slide the Ask panel in at the right, or out again.
+    pub fn toggle_ask(&mut self) {
+        let open = !self.ask_is_open();
+        self.set_ask_open(open);
+    }
+
+    fn ask_is_open(&self) -> bool {
+        self.ask_place.as_ref().is_some_and(|(_, item)| !item.isCollapsed())
+    }
+
+    fn set_ask_open(&mut self, open: bool) {
+        if open == self.ask_is_open() {
+            return;
+        }
+        if open {
+            self.close_redact_panel();
+            self.set_organizer_open(false);
+        }
+        let top = self.top_chrome_height();
+        let Some((place, item)) = &self.ask_place else { return };
+        if self.ask.is_none() {
+            let mtm = MainThreadMarker::from(&*self.window);
+            let panel = AskPanel::new(mtm, self.state.clone(), self.pdf_view.clone());
+            panel.view.setFrame(place.bounds());
+            panel.view.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            place.addSubview(&panel.view);
+            self.ask = Some(panel);
+        }
+        // In a small window the page would be squeezed between the two.
+        const ROOM_FOR_BOTH: f64 = 1020.0;
+        if let Some(sidebar) = self.split_vc.splitViewItems().firstObject() {
+            if open && !sidebar.isCollapsed() && self.window.frame().size.width < ROOM_FOR_BOTH {
+                self.ask_hid_sidebar = true;
+                sidebar.animator().setCollapsed(true);
+            } else if !open && std::mem::take(&mut self.ask_hid_sidebar) {
+                sidebar.animator().setCollapsed(false);
+            }
+        }
+        if let Some(panel) = &self.ask {
+            panel.set_top_chrome(top);
+            item.animator().setCollapsed(!open);
+            if open {
+                panel.begin();
+            } else {
+                panel.end();
+            }
+        }
+    }
+
+    pub fn stop_asking(&self) {
+        if let Some(panel) = &self.ask {
+            panel.end();
         }
     }
 
@@ -1554,6 +1657,59 @@ impl OxieWindowController {
         self.pdf_view.copy_raw_selection_to_pasteboard();
     }
 
+    /// Copy the selected text as a quote, with its source and a link back to it. What is not
+    /// known about the source is looked up, and the copy is completed when it arrives.
+    pub fn copy_with_citation(this: &Rc<RefCell<Self>>) {
+        if !this.borrow().write_quote() {
+            return;
+        }
+        let (path, engine) = {
+            let c = this.borrow();
+            let st = c.state.borrow();
+            (st.path.clone(), st.shared.borrow().pdf_engine.clone())
+        };
+        let known = crate::references::known(&path).is_some();
+        let weak = Rc::downgrade(this);
+        let selection = this.borrow().state.borrow().selection;
+        crate::references::complete(engine, vec![path.clone()], move || {
+            let Some(c) = weak.upgrade() else { return };
+            let c = c.borrow();
+            let same = c.state.borrow().selection == selection;
+            if !known && same && crate::quote::is_still_there() && crate::references::known(&path).is_some() {
+                c.write_quote();
+            }
+        });
+    }
+
+    fn write_quote(&self) -> bool {
+        let (text, citation, link) = {
+            let st = self.state.borrow();
+            let (Some(text), Some((first, last, point))) = (st.selected_clean_text(), st.selected_place()) else {
+                return false;
+            };
+            let reference = st.reference();
+            let count = st.page_sizes.len() as u32;
+            let printed = |p: PageIndex| reference.printed_page(p.0, count, &st.metadata.page_labels);
+            let pages = if first == last { printed(first) } else { format!("{}–{}", printed(first), printed(last)) };
+            let citation = reference.in_text(crate::references::style(), &pages);
+            (text, citation, crate::links::make(&st.path, first, point))
+        };
+        self.state.borrow_mut().status_flash = Some(format!("Copied with {citation}"));
+        let (rich, plain) = crate::quote::quoted(&text, &citation, &link);
+        crate::quote::copy(&[rich], &plain);
+        self.refresh_status();
+        true
+    }
+
+    pub fn show_citation(&self) {
+        let st = self.state.borrow();
+        let engine = st.shared.borrow().pdf_engine.clone();
+        let (path, guess) = (st.path.clone(), st.reference());
+        drop(st);
+        let mtm = MainThreadMarker::from(&*self.window);
+        crate::reference_sheet::show(mtm, &self.window, engine, &path, guess, Box::new(crate::library_window::refresh_titles));
+    }
+
     pub fn lookup_selection(&self) {
         self.pdf_view.lookup_current_or_hover();
     }
@@ -1721,7 +1877,7 @@ impl OxieWindowController {
                 let vis = st.layout.visible_pages(st.viewport.visible_doc_rect());
                 for p in vis {
                     let pg = PageIndex::new(p as u32);
-                    if st.search_index.page_text(pg).is_some() {
+                    if st.search_index.has_page(pg) {
                         if !st.pending_text_refresh.contains(&pg)
                             && (!st.form_has_text.contains(&pg) || !st.form_layouts.contains_key(&pg))
                         {

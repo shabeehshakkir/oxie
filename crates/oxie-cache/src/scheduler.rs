@@ -12,6 +12,7 @@ use oxie_core::{
     PageMarkup, PageRotation, PageText, PdfDocumentSession, PixelSize, RenderOutcome, SaveMode,
     SaveOutcome, TileKey, TileRenderRequest,
 };
+use oxie_core::preview::{Spot, meant_by, preview_area};
 use parking_lot::{Condvar, Mutex};
 
 use crate::pool::TileBufferPool;
@@ -36,6 +37,8 @@ pub enum JobKey {
     Tile(TileKey),
     Overview(DocumentId, PageIndex),
     Thumbnail(DocumentId, PageIndex),
+    /// The number is that of the visit.
+    Preview(DocumentId, u64),
     Text(DocumentId, PageIndex),
     Links(DocumentId, PageIndex),
     Markups(DocumentId, PageIndex),
@@ -62,6 +65,14 @@ pub enum SchedulerRequest {
         doc_id: DocumentId,
         page: PageIndex,
         target_width_px: u32,
+    },
+    /// Draw what a link leads to.
+    RenderPreview {
+        doc_id: DocumentId,
+        spot: Spot,
+        /// Which of the asked previews this is.
+        visit: u64,
+        backing_scale: f32,
     },
     ExtractText {
         doc_id: DocumentId,
@@ -93,6 +104,7 @@ impl SchedulerRequest {
             Self::RenderTile { key, .. } => JobKey::Tile(key),
             Self::RenderOverview { doc_id, page, .. } => JobKey::Overview(doc_id, page),
             Self::RenderThumbnail { doc_id, page, .. } => JobKey::Thumbnail(doc_id, page),
+            Self::RenderPreview { doc_id, visit, .. } => JobKey::Preview(doc_id, visit),
             Self::ExtractText { doc_id, page, .. } => JobKey::Text(doc_id, page),
             Self::ExtractLinks { doc_id, page } => JobKey::Links(doc_id, page),
             Self::ExtractMarkups { doc_id, page } => JobKey::Markups(doc_id, page),
@@ -117,7 +129,7 @@ impl SchedulerRequest {
             Self::RenderThumbnail { .. } => JobPriority::Thumbnail,
             Self::ExtractText { priority, .. } => priority,
             Self::ExtractLinks { .. } | Self::ExtractMarkups { .. } => JobPriority::LinksExtract,
-            Self::ExtractFormLayout { .. } => JobPriority::VisibleText,
+            Self::ExtractFormLayout { .. } | Self::RenderPreview { .. } => JobPriority::VisibleText,
             Self::ApplyCommand(_) | Self::Undo | Self::Redo | Self::Save(_) => {
                 JobPriority::Mutation
             }
@@ -152,6 +164,13 @@ pub enum SchedulerEvent {
         size: PixelSize,
         bytes: Vec<u8>,
     },
+    PreviewReady {
+        visit: u64,
+        size: PixelSize,
+        bytes: Vec<u8>,
+        /// Pixels for each point on the screen.
+        backing_scale: f32,
+    },
     TextReady {
         doc_id: DocumentId,
         page: PageIndex,
@@ -180,6 +199,9 @@ pub enum SchedulerEvent {
         message: String,
     },
 }
+
+/// How wide a preview gets on the screen, in points.
+const PREVIEW_WIDTH: f32 = 440.0;
 
 struct QueuedJob {
     priority: JobPriority,
@@ -480,6 +502,36 @@ fn worker_loop(
                         job: key,
                         message: e.to_string(),
                     }),
+                }
+            }
+            SchedulerRequest::RenderPreview { spot, visit, backing_scale, .. } => {
+                let sizes = session.page_sizes();
+                let read = |page: PageIndex| session.extract_page_text(page).ok();
+                let (page, area) = match meant_by(&spot, sizes, read) {
+                    Some(meant) => meant,
+                    None => {
+                        let size = *sizes.get(spot.to.as_usize())?;
+                        (spot.to, preview_area(spot.at, read(spot.to).as_ref(), size))
+                    }
+                };
+                // Narrow columns are shown a little larger than on paper, wide ones to fit.
+                let scale = (PREVIEW_WIDTH / area.width).clamp(0.5, 1.4) * backing_scale;
+                let pixel_size = PixelSize::new((area.width * scale) as u32, (area.height * scale) as u32);
+                let request = TileRenderRequest {
+                    page,
+                    scale_px_per_pt: scale,
+                    page_clip_pt: area,
+                    pixel_size,
+                    tile_origin_px: (area.x * scale, area.y * scale),
+                    rotation: PageRotation::Deg0,
+                };
+                let mut bytes = vec![0; pixel_size.byte_len_rgba8()];
+                let cancel = || shared.cancel_all.load(AtomicOrdering::Acquire);
+                match session.render_tile(&request, &mut bytes, &cancel) {
+                    Ok(RenderOutcome::Completed) => {
+                        Some(SchedulerEvent::PreviewReady { visit, size: pixel_size, bytes, backing_scale })
+                    }
+                    _ => None,
                 }
             }
             SchedulerRequest::ExtractText {

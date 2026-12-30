@@ -40,8 +40,9 @@ pub struct ViewportState {
     /// The page last jumped to or clicked: the one shown in `LayoutMode::SinglePage`,
     /// and the one meant when two pages share a row.
     current_page: PageIndex,
-    back_stack: Vec<PageIndex>,
-    forward_stack: Vec<PageIndex>,
+    /// Pages with how far down on them the view began, in points.
+    back_stack: Vec<(PageIndex, f32)>,
+    forward_stack: Vec<(PageIndex, f32)>,
 }
 
 impl Default for ViewportState {
@@ -318,7 +319,7 @@ impl ViewportState {
             && let Some(cur) = self.active_page(layout)
             && cur != page
         {
-            self.back_stack.push(cur);
+            self.back_stack.push((cur, self.offset_on(cur, layout)));
             self.forward_stack.clear();
         }
         if let Some(p) = layout.page(page) {
@@ -340,21 +341,46 @@ impl ViewportState {
         }
     }
 
+    /// Follow a link to a point, which ends up near the top. The way back is kept.
+    pub fn follow_to(&mut self, page: PageIndex, pt: PagePoint, layout: &LayoutEngine) {
+        let from = self.active_page(layout).map(|p| (p, self.offset_on(p, layout)));
+        self.jump_to_page(page, layout, false);
+        self.return_to(page, pt.y - 60.0, layout);
+        if let Some(from) = from {
+            self.back_stack.push(from);
+            self.forward_stack.clear();
+        }
+    }
+
+    fn offset_on(&self, page: PageIndex, layout: &LayoutEngine) -> f32 {
+        layout.page(page).map_or(0.0, |p| (self.scroll_y + self.top_inset_pt) / self.zoom - p.rect.y)
+    }
+
+    fn return_to(&mut self, page: PageIndex, offset: f32, layout: &LayoutEngine) {
+        if let Some(p) = layout.page(page) {
+            self.current_page = page;
+            self.scroll_y = (p.rect.y + offset) * self.zoom - self.top_inset_pt;
+            self.clamp_scroll(layout);
+        }
+    }
+
     pub fn go_back(&mut self, layout: &LayoutEngine) -> Option<PageIndex> {
-        let target = self.back_stack.pop()?;
+        let (target, offset) = self.back_stack.pop()?;
         if let Some(cur) = self.active_page(layout) {
-            self.forward_stack.push(cur);
+            self.forward_stack.push((cur, self.offset_on(cur, layout)));
         }
         self.jump_to_page(target, layout, false);
+        self.return_to(target, offset, layout);
         Some(target)
     }
 
     pub fn go_forward(&mut self, layout: &LayoutEngine) -> Option<PageIndex> {
-        let target = self.forward_stack.pop()?;
+        let (target, offset) = self.forward_stack.pop()?;
         if let Some(cur) = self.active_page(layout) {
-            self.back_stack.push(cur);
+            self.back_stack.push((cur, self.offset_on(cur, layout)));
         }
         self.jump_to_page(target, layout, false);
+        self.return_to(target, offset, layout);
         Some(target)
     }
 
@@ -435,5 +461,33 @@ impl PageTurner {
             self.past_edge = 0.0;
             self.turned_at = self.turned.then_some(time);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::PageSize;
+    use crate::layout::LayoutConfig;
+
+    #[test]
+    fn going_back_returns_to_the_line_that_was_read() {
+        let pages = [PageSize { width_pt: 612.0, height_pt: 792.0 }; 10];
+        let layout = LayoutEngine::build(&pages, LayoutMode::ContinuousSingle, LayoutConfig::default());
+        let mut v = ViewportState { zoom: 1.5, ..ViewportState::default() };
+        v.jump_to_page(PageIndex::new(2), &layout, false);
+        v.scroll_y += 333.0;
+        let reading = v.scroll_y;
+
+        v.follow_to(PageIndex::new(8), PagePoint::new(300.0, 500.0), &layout);
+        let page = layout.page(PageIndex::new(8)).unwrap().rect;
+        let shown = v.doc_to_screen(DocPoint::new(page.x + 300.0, page.y + 500.0));
+        assert!((shown.y - 90.0).abs() < 1.0, "{shown:?}");
+        let followed = v.scroll_y;
+
+        v.go_back(&layout);
+        assert!((v.scroll_y - reading).abs() < 1.0, "{} {reading}", v.scroll_y);
+        v.go_forward(&layout);
+        assert!((v.scroll_y - followed).abs() < 1.0, "{} {followed}", v.scroll_y);
     }
 }

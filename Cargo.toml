@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -32,6 +32,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 libc = "0.2"
 regex = "1"
+serde_json = "1"
 
 objc2 = "0.6.5"
 objc2-foundation = "0.3.2"
@@ -42,6 +43,8 @@ objc2-core-foundation = "0.3.2"
 objc2-core-graphics = "0.3.2"
 objc2-core-text = "0.3.2"
 objc2-security = "0.3.2"
+objc2-pdf-kit = "0.3.2"
+objc2-core-spotlight = "0.3.2"
 lopdf = { version = "0.48", default-features = false }
 dispatch2 = "0.3.1"
 block2 = "0.6.2"

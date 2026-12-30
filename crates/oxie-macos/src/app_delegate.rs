@@ -5,14 +5,14 @@ use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSMenuItem, NSWindowOcclusionState,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSMenu, NSMenuDelegate, NSMenuItem, NSWindowOcclusionState,
     NSModalResponseOK, NSOpenPanel, NSSecureTextField, NSTextField, NSTextView, NSWindow, NSWindowDelegate,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSRect, NSString, NSURL,
+    MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSRect, NSString, NSURL, NSUserActivity,
 };
 use oxie_core::{EngineError, LayoutMode, PageIndex, ReadingTheme};
 use tracing::info;
@@ -43,6 +43,7 @@ unsafe extern "C" {
     fn dispatch_resume(object: *mut std::ffi::c_void);
     fn dispatch_release(object: *mut std::ffi::c_void);
     static _dispatch_main_q: libc::c_char;
+    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
 }
 
 struct MemoryPressureGuard(*mut std::ffi::c_void);
@@ -62,7 +63,18 @@ pub struct AppDelegateIvars {
     windows: RefCell<Vec<Rc<RefCell<OxieWindowController>>>>,
     welcome: RefCell<Option<WelcomeWindow>>,
     initial_paths: RefCell<Vec<PathBuf>>,
+    /// A link that Oxie was started to open.
+    initial_link: RefCell<Option<crate::links::Link>>,
     _memory_pressure: RefCell<Option<MemoryPressureGuard>>,
+}
+
+/// The note that was chosen in Spotlight.
+fn chosen_note(activity: &NSUserActivity) -> Option<crate::links::Link> {
+    if activity.activityType().to_string() != crate::spotlight::ACTIVITY {
+        return None;
+    }
+    let item = activity.userInfo()?.objectForKey(&NSString::from_str(crate::spotlight::ACTIVITY_ITEM))?;
+    crate::links::parse(&item.downcast::<NSString>().ok()?.to_string())
 }
 
 define_class!(
@@ -79,7 +91,7 @@ define_class!(
         fn did_finish_launching(&self, _notif: &NSNotification) {
             let mtm = MainThreadMarker::from(self);
             let app = NSApplication::sharedApplication(mtm);
-            build_main_menu(mtm, &app);
+            build_main_menu(mtm, &app, ProtocolObject::from_ref(self));
             crate::rename::watch_titles();
             NSWindow::setAllowsAutomaticWindowTabbing(true, mtm);
 
@@ -104,14 +116,51 @@ define_class!(
                     self.open_file_path(mtm, p);
                 }
             }
+            if let Some(link) = self.ivars().initial_link.take() {
+                self.follow(mtm, &link);
+            }
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
+        }
+
+        #[unsafe(method(toggleSpotlight:))]
+        fn toggle_spotlight(&self, item: &NSMenuItem) {
+            let on = !crate::spotlight::is_on();
+            crate::spotlight::set_on(on);
+            item.setState(isize::from(on));
+        }
+
+        /// A note was chosen in Spotlight.
+        #[unsafe(method(application:continueUserActivity:restorationHandler:))]
+        fn continue_activity(&self, _app: &NSApplication, activity: &NSUserActivity, _restore: &AnyObject) -> bool {
+            let link = chosen_note(activity);
+            let known = link.is_some();
+            if let Some(link) = link {
+                if self.ivars().shared.borrow().is_some() {
+                    self.follow(MainThreadMarker::from(self), &link);
+                } else {
+                    self.ivars().initial_link.replace(Some(link));
+                }
+            }
+            known
         }
 
         #[unsafe(method(application:openURLs:))]
         fn open_urls(&self, _app: &NSApplication, urls: &NSArray<NSURL>) {
             let mtm = MainThreadMarker::from(self);
             for url in urls.iter() {
+                let link = url.absoluteString().and_then(|u| crate::links::parse(&u.to_string()));
+                if let Some(link) = link {
+                    if self.ivars().shared.borrow().is_some() {
+                        self.follow(mtm, &link);
+                    } else {
+                        self.ivars().initial_link.replace(Some(link));
+                    }
+                    continue;
+                }
+                if !url.isFileURL() {
+                    continue;
+                }
                 if let Some(path) = url.path() {
                     let p = PathBuf::from(path.to_string());
                     if self.ivars().shared.borrow().is_some() {
@@ -156,12 +205,12 @@ define_class!(
     impl OxieAppDelegate {
         #[unsafe(method(openDocument:))]
         fn action_open(&self, _sender: Option<&AnyObject>) {
-            self.open_panel(MainThreadMarker::from(self));
+            self.open_panel(MainThreadMarker::from(self), true);
         }
 
         #[unsafe(method(newTab:))]
         fn action_new_tab(&self, _sender: Option<&AnyObject>) {
-            self.open_panel(MainThreadMarker::from(self));
+            self.open_panel(MainThreadMarker::from(self), true);
         }
 
         #[unsafe(method(showWelcome:))]
@@ -214,6 +263,70 @@ define_class!(
             }
             if let Some(c) = self.active_controller() {
                 c.borrow().copy_exact_selection();
+            }
+        }
+
+        #[unsafe(method(copyWithCitation:))]
+        fn action_copy_with_citation(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                OxieWindowController::copy_with_citation(&c);
+            }
+        }
+
+        #[unsafe(method(showCitation:))]
+        fn action_citation(&self, _sender: Option<&AnyObject>) {
+            if let Some(library) = library_window::focused() {
+                library.show_citation();
+            } else if let Some(c) = self.active_controller() {
+                c.borrow().show_citation();
+            }
+        }
+
+        #[unsafe(method(placeBeside:))]
+        fn action_place_beside(&self, sender: &NSMenuItem) {
+            let Some(front) = self.active_controller() else { return };
+            let find = |id: isize| {
+                let windows = self.ivars().windows.borrow();
+                windows.iter().find(|c| c.borrow().state.borrow().doc_id.0 as isize == id).cloned()
+            };
+            let other = if sender.tag() >= 0 {
+                find(sender.tag())
+            } else {
+                let mtm = MainThreadMarker::from(self);
+                self.open_panel(mtm, false).first().and_then(|path| self.window_showing(path))
+            };
+            if let Some(other) = other.filter(|o| !Rc::ptr_eq(o, &front)) {
+                place_beside(&front, &other);
+                self.sync_all_windows_chrome_soon();
+            }
+        }
+
+        #[unsafe(method(printDocument:))]
+        fn action_print(&self, _sender: Option<&AnyObject>) {
+            let Some(c) = self.active_controller() else { return };
+            let c = c.borrow();
+            let mut st = c.state.borrow_mut();
+            if !st.has_changes() {
+                let path = st.path.clone();
+                drop(st);
+                self.print(&c, &path);
+            } else if st.print_copy.is_none() {
+                // The worker writes out the edited document first; `printReady:` follows.
+                let copy = std::env::temp_dir().join(format!("oxie-print-{}-{}.pdf", std::process::id(), st.doc_id.0));
+                st.print_copy = Some((copy.clone(), false));
+                st.submit_save(oxie_core::SaveMode::SaveAs { path: copy });
+            }
+        }
+
+        #[unsafe(method(printReady:))]
+        fn print_ready(&self, window: &NSWindow) {
+            let found = self.ivars().windows.borrow().iter().find(|c| *c.borrow().window == *window).cloned();
+            let Some(c) = found else { return };
+            let c = c.borrow();
+            let copy = c.state.borrow_mut().print_copy.take();
+            if let Some((copy, _)) = copy {
+                self.print(&c, &copy);
+                let _ = std::fs::remove_file(copy);
             }
         }
 
@@ -463,6 +576,13 @@ define_class!(
         fn action_tools_compare(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {
                 crate::tools::prompt_compare_pdf(&c);
+            }
+        }
+
+        #[unsafe(method(askThisPdf:))]
+        fn action_ask(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                c.borrow_mut().toggle_ask();
             }
         }
 
@@ -801,6 +921,39 @@ define_class!(
         }
     }
 
+    unsafe impl NSMenuDelegate for OxieAppDelegate {
+        #[unsafe(method(menuNeedsUpdate:))]
+        fn fill_beside_menu(&self, menu: &NSMenu) {
+            let mtm = MainThreadMarker::from(self);
+            menu.removeAllItems();
+            let front = self.active_controller();
+            // Windows cannot be put next to each other in full screen.
+            let can = front.as_ref().is_some_and(|c| !is_full_screen(&c.borrow().window));
+            let add = |title: &str, tag: isize| {
+                let item = NSMenuItem::new(mtm);
+                item.setTitle(&NSString::from_str(title));
+                item.setTag(tag);
+                item.setEnabled(can);
+                unsafe {
+                    item.setTarget(Some(self));
+                    item.setAction(Some(sel!(placeBeside:)));
+                }
+                menu.addItem(&item);
+            };
+            for c in self.ivars().windows.borrow().iter() {
+                if front.as_ref().is_some_and(|f| !Rc::ptr_eq(f, c)) {
+                    let c = c.borrow();
+                    let st = c.state.borrow();
+                    add(&st.title, st.doc_id.0 as isize);
+                }
+            }
+            if menu.numberOfItems() > 0 {
+                menu.addItem(&NSMenuItem::separatorItem(mtm));
+            }
+            add("Choose PDF…", -1);
+        }
+    }
+
     unsafe impl NSWindowDelegate for OxieAppDelegate {
         #[unsafe(method(windowShouldClose:))]
         fn window_should_close(&self, sender: &NSWindow) -> bool {
@@ -862,10 +1015,25 @@ define_class!(
                 let shown = c.window.occlusionState().contains(NSWindowOcclusionState::Visible);
                 if shown && Retained::as_ptr(&c.window) as usize == ptr {
                     // Its images may have been released while it was out of sight.
+                    c.pdf_view.sync_drawable_size();
                     c.state.borrow_mut().bump_and_request();
                     c.pdf_view.render_now();
                 }
             }
+            self.rest_soon();
+        }
+
+        #[unsafe(method(restHidden))]
+        fn rest_hidden(&self) {
+            for c in self.ivars().windows.borrow().iter() {
+                if let Ok(c) = c.try_borrow()
+                    && !c.window.occlusionState().contains(NSWindowOcclusionState::Visible)
+                {
+                    c.pdf_view.rest();
+                }
+            }
+            // SAFETY: This only hands free pages back to the system.
+            unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
         }
 
         #[unsafe(method(windowWillClose:))]
@@ -879,6 +1047,7 @@ define_class!(
                     && Retained::as_ptr(&c.window) as usize == closing_ptr
                 {
                     c.close_redact_panel();
+                    c.stop_asking();
                 }
             }
             let removed = {
@@ -906,9 +1075,39 @@ impl OxieAppDelegate {
             windows: RefCell::new(Vec::new()),
             welcome: RefCell::new(None),
             initial_paths: RefCell::new(initial_paths),
+            initial_link: RefCell::new(None),
             _memory_pressure: RefCell::new(None),
         });
         unsafe { msg_send![super(this), init] }
+    }
+
+    /// Print the PDF at `file`, which is the document of `c` with its latest edits.
+    fn print(&self, c: &OxieWindowController, file: &Path) {
+        let mtm = MainThreadMarker::from(self);
+        let (path, title) = {
+            let st = c.state.borrow();
+            (st.path.clone(), st.title.clone())
+        };
+        let ask = |again| ask_for_password(mtm, &path, again);
+        if let Err(message) = crate::printing::print(mtm, &c.window, file, &title, ask) {
+            show_error_alert(mtm, "Could Not Print", &message);
+        }
+    }
+
+    /// Open the PDF of a link at its page.
+    fn follow(&self, mtm: MainThreadMarker, link: &crate::links::Link) {
+        let Some(path) = crate::links::find(link) else {
+            show_error_alert(
+                mtm,
+                "The PDF for This Link Was Not Found",
+                "It may have been renamed or deleted, or the link was made on another Mac.",
+            );
+            return;
+        };
+        self.open_file_path(mtm, path.clone());
+        if let Some(c) = self.window_showing(&path) {
+            c.borrow_mut().show_place(&link.place);
+        }
     }
 
     /// The PDFs that are open, with the one in front last, so that it is in front again when
@@ -1225,21 +1424,34 @@ impl OxieAppDelegate {
         list.last().cloned()
     }
 
-    fn open_panel(&self, mtm: MainThreadMarker) {
+    /// Let the user choose PDFs, open them, and say which they were.
+    fn open_panel(&self, mtm: MainThreadMarker, several: bool) -> Vec<PathBuf> {
         let panel = NSOpenPanel::openPanel(mtm);
         panel.setCanChooseFiles(true);
         panel.setCanChooseDirectories(false);
-        panel.setAllowsMultipleSelection(true);
+        panel.setAllowsMultipleSelection(several);
         #[allow(deprecated)]
         panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
             NSString::from_str("pdf"),
         ])));
-        if panel.runModal() == NSModalResponseOK {
-            for url in panel.URLs().iter() {
-                if let Some(path) = url.path() {
-                    self.open_file_path(mtm, PathBuf::from(path.to_string()));
-                }
-            }
+        if panel.runModal() != NSModalResponseOK {
+            return Vec::new();
+        }
+        let paths: Vec<_> =
+            panel.URLs().iter().filter_map(|url| Some(PathBuf::from(url.path()?.to_string()))).collect();
+        for path in &paths {
+            self.open_file_path(mtm, path.clone());
+        }
+        paths
+    }
+
+    /// Let the documents behind others rest, but not at once: tabs are often left for a
+    /// moment only.
+    fn rest_soon(&self) {
+        let (action, none) = (sel!(restHidden), None::<&AnyObject>);
+        unsafe {
+            let _: () = msg_send![objc2::class!(NSObject), cancelPreviousPerformRequestsWithTarget: self, selector: action, object: none];
+            let _: () = msg_send![self, performSelector: action, withObject: none, afterDelay: 20.0_f64];
         }
     }
 
@@ -1261,7 +1473,7 @@ impl OxieAppDelegate {
             }),
             on_open_panel: Rc::new(move || {
                 let delegate = unsafe { &*(self_ptr as *const Self) };
-                delegate.open_panel(MainThreadMarker::from(delegate));
+                delegate.open_panel(MainThreadMarker::from(delegate), true);
             }),
             on_goto_dialog: Rc::new(move || {
                 let delegate = unsafe { &*(self_ptr as *const Self) };
@@ -1303,11 +1515,46 @@ impl OxieAppDelegate {
                     );
                 }
                 self.sync_all_windows_chrome_soon();
+                self.rest_soon();
             }
             Err(err) => {
                 show_error_alert(mtm, "Could Not Open PDF", &format!("Could not open {}: {err}", path.display()));
             }
         }
+    }
+}
+
+fn is_full_screen(window: &NSWindow) -> bool {
+    window.styleMask().contains(objc2_app_kit::NSWindowStyleMask::FullScreen)
+}
+
+/// Give each of two PDFs half of the screen, the one in front on the left.
+fn place_beside(front: &Rc<RefCell<OxieWindowController>>, other: &Rc<RefCell<OxieWindowController>>) {
+    let window = |c: &Rc<RefCell<OxieWindowController>>| c.borrow().window.clone();
+    let (left, right) = (window(front), window(other));
+    let Some(screen) = left.screen() else { return };
+    if is_full_screen(&right) {
+        return;
+    }
+    // Tabs share one window, so the other PDF needs one of its own.
+    if left.tabbedWindows().is_some_and(|tabs| tabs.containsObject(&right)) {
+        right.moveTabToNewWindow(None);
+    }
+    let all = screen.visibleFrame();
+    let half = (all.size.width / 2.0).floor();
+    for (c, window, x) in [(other, &right, half), (front, &left, 0.0)] {
+        let frame = NSRect::new(
+            objc2_foundation::NSPoint::new(all.origin.x + x, all.origin.y),
+            objc2_foundation::NSSize::new(half, all.size.height),
+        );
+        window.setFrame_display(frame, true);
+        window.makeKeyAndOrderFront(None);
+        let mut c = c.borrow_mut();
+        // The pages need the room more than the list of them.
+        if half < 1000.0 {
+            c.hide_sidebar();
+        }
+        c.fit_width();
     }
 }
 
