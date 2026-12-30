@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Instant;
 
 use objc2::AnyThread;
 use objc2::rc::Retained;
@@ -34,7 +35,8 @@ use oxie_search::{
 use crate::annotations_io;
 use crate::notes::NoteRef;
 use crate::inspector::{InspectorSnapshot, format_bytes};
-use crate::reading_state::{self, SavedDocState};
+use crate::library::{self, Mark};
+use crate::reading_state::{self, PageWatch, SavedDocState};
 use crate::recent;
 use crate::signing::SignJob;
 
@@ -384,6 +386,7 @@ pub struct DocumentTabState {
     pub text_pages_ready: Vec<PageIndex>,
     pub shared: SharedGraphicsHandle,
     pub initial_saved_page: Option<PageIndex>,
+    page_watch: PageWatch,
     next_index_page: u32,
     /// Somebody needs the text of every page.
     read_all: bool,
@@ -428,6 +431,7 @@ impl DocumentTabState {
         let wake_for_checks = Arc::clone(&wake);
         let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let saved = reading_state::load_doc_state(path);
+        let page_watch = PageWatch::new(saved.as_ref());
         // A PDF with a password leaves nothing behind.
         let stamp = if password.is_none() { crate::kept_text::Stamp::of(path) } else { None };
 
@@ -568,6 +572,7 @@ impl DocumentTabState {
             pending_reveal_path: None,
             shared,
             initial_saved_page,
+            page_watch,
             next_index_page: 0,
             read_all: false,
             may_read_ahead: None,
@@ -601,8 +606,44 @@ impl DocumentTabState {
             theme: self.viewport.theme,
             rotation: self.rotation,
             bookmarks: self.bookmarks.iter().map(|p| p.0).collect(),
+            seen: Some(self.page_watch.pages(Instant::now(), self.page_count())),
         };
+        self.leave_want_to_read(&saved);
         reading_state::save_doc_state(&self.path, &saved);
+    }
+
+    /// Take the PDF off Want to Read once it was read to the end. One that was finished before
+    /// stays, as it was put there to be read again.
+    fn leave_want_to_read(&self, now: &SavedDocState) {
+        let path = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
+        let mark = library::read(|l| l.mark_of(&path));
+        if mark != Some(Mark::WantToRead) {
+            return;
+        }
+        let before = reading_state::load_doc_state(&path).map(|s| s.place());
+        if reading_state::just_finished(before, now.place(), self.page_count()) {
+            library::edit(|l| l.set_mark(&[path], None));
+        }
+    }
+
+    /// Take note of what is being read, whenever that may have changed.
+    pub fn watch_page(&mut self, in_front: bool) {
+        let mut shown = self.layout.row(self.active_page());
+        // Slides often fit several at a time. More than a few are an overview.
+        let view = self.viewport.visible_doc_rect();
+        let whole = |i: &usize| {
+            let r = self.layout.pages()[*i].rect;
+            r.y >= view.y && r.y + r.height <= view.y + view.height
+        };
+        let mut wholes = self.layout.visible_pages(view).filter(whole);
+        if let Some(first) = wholes.next() {
+            let last = wholes.next_back().unwrap_or(first);
+            if last - first < 4 {
+                shown = shown.start.min(first)..shown.end.max(last + 1);
+            }
+        }
+        let pages = if in_front { shown.start as u32..shown.end as u32 } else { 0..0 };
+        self.page_watch.show(pages, Instant::now(), self.page_count());
     }
 
     pub fn page_count(&self) -> u32 {

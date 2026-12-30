@@ -797,6 +797,7 @@ impl OxieWindowController {
             c.window.center();
             c.window.makeKeyAndOrderFront(None);
             c.sync_top_chrome();
+            c.sync_library_button();
         }
 
         Ok(controller)
@@ -923,7 +924,15 @@ impl OxieWindowController {
         }
     }
 
+    /// Take note of the page on show, to know what has been read.
+    pub fn watch_page(&self, in_front: bool) {
+        if let Ok(mut st) = self.state.try_borrow_mut() {
+            st.watch_page(in_front);
+        }
+    }
+
     pub fn refresh_status(&self) {
+        self.watch_page(self.window.isMainWindow());
         let (
             active_page,
             total,
@@ -1047,6 +1056,12 @@ impl OxieWindowController {
             is_bookmarked,
             self.organizer.is_open(),
         );
+    }
+
+    pub fn sync_library_button(&self) {
+        if let Ok(path) = self.state.try_borrow().map(|s| s.path.clone()) {
+            self.toolbar_delegate.sync_library(crate::library_menu::is_kept(&path));
+        }
     }
 
     pub fn handle_view_state_change(&mut self) {
@@ -2013,6 +2028,7 @@ impl OxieWindowController {
         crate::library_window::refresh();
         self.plan_draft();
         self.refresh_status();
+        self.sync_library_button();
     }
 
     /// Have the latest edits kept on the side soon. Larger files take longer to write, so they

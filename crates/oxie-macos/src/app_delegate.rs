@@ -18,6 +18,7 @@ use oxie_core::{DocumentCommand, EngineError, LayoutMode, PageIndex, ReadingThem
 use tracing::info;
 
 use crate::menus::build_main_menu;
+use crate::library_menu::LibraryMenu;
 use crate::library_window;
 use crate::recent;
 use crate::state::{AfterSave, ToolGroup, SharedGraphics, SharedGraphicsHandle};
@@ -66,6 +67,8 @@ pub struct AppDelegateIvars {
     /// A link that Oxie was started to open.
     initial_link: RefCell<Option<crate::links::Link>>,
     _memory_pressure: RefCell<Option<MemoryPressureGuard>>,
+    /// Fills the Library menu in the menu bar, which does not keep it alive.
+    library_menu: std::cell::OnceCell<Retained<LibraryMenu>>,
 }
 
 /// The note that was chosen in Spotlight.
@@ -91,7 +94,11 @@ define_class!(
         fn did_finish_launching(&self, _notif: &NSNotification) {
             let mtm = MainThreadMarker::from(self);
             let app = NSApplication::sharedApplication(mtm);
-            build_main_menu(mtm, &app, ProtocolObject::from_ref(self));
+            let self_ptr = self as *const Self as usize;
+            // SAFETY: The delegate lives as long as the app, and menus open on the main thread.
+            let front = move || unsafe { &*(self_ptr as *const Self) }.front_document();
+            let library = self.ivars().library_menu.get_or_init(|| LibraryMenu::new(mtm, Box::new(front)));
+            build_main_menu(mtm, &app, ProtocolObject::from_ref(self), &library.menu());
             crate::rename::watch_titles();
             NSWindow::setAllowsAutomaticWindowTabbing(true, mtm);
 
@@ -1053,6 +1060,17 @@ define_class!(
         fn window_did_become_key(&self, notif: &NSNotification) {
             self.sync_window_for_notif(notif);
             self.follow_file(notif);
+            self.library_changed();
+        }
+
+        #[unsafe(method(windowDidBecomeMain:))]
+        fn window_did_become_main(&self, notif: &NSNotification) {
+            self.watch_page(notif, true);
+        }
+
+        #[unsafe(method(windowDidResignMain:))]
+        fn window_did_resign_main(&self, notif: &NSNotification) {
+            self.watch_page(notif, false);
         }
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
@@ -1132,6 +1150,7 @@ impl OxieAppDelegate {
             initial_paths: RefCell::new(initial_paths),
             initial_link: RefCell::new(None),
             _memory_pressure: RefCell::new(None),
+            library_menu: std::cell::OnceCell::new(),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -1431,6 +1450,16 @@ impl OxieAppDelegate {
         }
     }
 
+    /// Only pages in the window in front count as read.
+    fn watch_page(&self, notif: &NSNotification, in_front: bool) {
+        let (Some(window), Ok(windows)) = (notif.object(), self.ivars().windows.try_borrow()) else { return };
+        for c in windows.iter().filter_map(|c| c.try_borrow().ok()) {
+            if std::ptr::eq(Retained::as_ptr(&c.window).cast::<AnyObject>(), &*window) {
+                c.watch_page(in_front);
+            }
+        }
+    }
+
     /// The file may have been renamed in Finder while the window was behind.
     fn follow_file(&self, notif: &NSNotification) {
         let Some(window) = notif.object() else { return };
@@ -1495,6 +1524,19 @@ impl OxieAppDelegate {
             return Some(found.clone());
         }
         list.last().cloned()
+    }
+
+    /// Like `active_controller`, but not one behind another window, such as the welcome screen.
+    fn front_document(&self) -> Option<Rc<RefCell<OxieWindowController>>> {
+        self.active_controller().filter(|c| c.try_borrow().is_ok_and(|c| c.window.isMainWindow()))
+    }
+
+    /// Have the library buttons of the open PDFs show what is in the library now.
+    fn library_changed(&self) {
+        let windows = self.ivars().windows.borrow().clone();
+        for c in windows.iter().filter_map(|c| c.try_borrow().ok()) {
+            c.sync_library_button();
+        }
     }
 
     /// Let the user choose PDFs, open them, and say which they were.
@@ -1571,6 +1613,7 @@ impl OxieAppDelegate {
             }),
         };
 
+        crate::moved::follow_opened(&path);
         let mut password: Option<String> = None;
         let opened = loop {
             match OxieWindowController::open(mtm, shared.clone(), &path, password.as_deref(), callbacks()) {
@@ -1617,14 +1660,25 @@ impl OxieAppDelegate {
     }
 }
 
+fn with_delegate<R>(mtm: MainThreadMarker, f: impl FnOnce(&OxieAppDelegate) -> R) -> Option<R> {
+    let delegate = NSApplication::sharedApplication(mtm).delegate()?;
+    let delegate: &AnyObject = (*delegate).as_ref();
+    delegate.downcast_ref::<OxieAppDelegate>().map(f)
+}
+
 /// Whether one of the windows shows the PDF at `path`.
 pub fn is_open(mtm: MainThreadMarker, path: &Path) -> bool {
-    let delegate = NSApplication::sharedApplication(mtm).delegate();
-    let delegate = delegate.as_ref().and_then(|d| {
-        let d: &AnyObject = d.as_ref();
-        d.downcast_ref::<OxieAppDelegate>()
-    });
-    delegate.is_some_and(|d| d.window_showing(path).is_some())
+    with_delegate(mtm, |d| d.window_showing(path).is_some()).unwrap_or(false)
+}
+
+/// Bring the library forward.
+pub fn show_library(mtm: MainThreadMarker) {
+    with_delegate(mtm, |d| d.show_library(mtm));
+}
+
+/// Show in the open PDFs what changed in the library.
+pub fn library_changed(mtm: MainThreadMarker) {
+    with_delegate(mtm, OxieAppDelegate::library_changed);
 }
 
 fn is_full_screen(window: &NSWindow) -> bool {

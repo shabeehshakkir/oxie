@@ -6,6 +6,8 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::moved::{self, Moves};
+
 const MAX_RECENT: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,21 +26,46 @@ fn store_path() -> Option<PathBuf> {
     Some(support_dir()?.join("recent.txt"))
 }
 
+/// Those that are there, wherever they were moved to.
 pub fn load_recent() -> Vec<RecentFile> {
+    let paths: Vec<_> = listed().into_iter().map(|r| r.path).collect();
+    moved::follow_missing(&paths);
     store_path().map(|file| load_recent_from(&file)).unwrap_or_default()
+}
+
+/// All that are listed, there or not.
+pub fn listed() -> Vec<RecentFile> {
+    store_path().map(|file| read_rows(&file)).unwrap_or_default()
+}
+
+/// PDFs were moved. They keep their place in the list.
+pub fn repath(file: &Path, moves: &Moves) {
+    let mut list = read_rows(file);
+    if !list.iter().any(|r| moves.to(&r.path).is_some()) {
+        return;
+    }
+    let mut seen = std::collections::HashSet::new();
+    for r in &mut list {
+        r.path = moves.new_or_same(std::mem::take(&mut r.path));
+    }
+    list.retain(|r| seen.insert(r.path.clone()));
+    write_recent(file, &list);
 }
 
 pub fn record_recent(path: &Path) {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).ok();
     if let Some(file) = store_path() {
+        // Writing the list drops what is missing, so what only moved is followed first.
+        load_recent();
         record_recent_in(&file, path, now);
         tidy_covers();
+        moved::note(path);
     }
 }
 
 pub fn forget_recent(path: &Path) {
     if let Some(file) = store_path() {
-        let mut list = load_recent_from(&file);
+        let mut list = rows_to_keep(&file);
         list.retain(|r| r.path != path);
         write_recent(&file, &list);
         tidy_covers();
@@ -81,9 +108,9 @@ pub fn save_cover(path: &Path, png: &[u8]) {
 
 /// Delete the pictures and the text of files that are no longer listed.
 fn tidy_covers() {
-    crate::kept_text::tidy(&load_recent());
+    crate::kept_text::tidy(&listed());
     let Some(entries) = covers_dir().and_then(|d| fs::read_dir(d).ok()) else { return };
-    let kept: Vec<_> = load_recent().iter().filter_map(|r| cover_path(&r.path)).collect();
+    let kept: Vec<_> = listed().iter().filter_map(|r| cover_path(&r.path)).collect();
     for entry in entries.flatten() {
         if !kept.contains(&entry.path()) {
             let _ = fs::remove_file(entry.path());
@@ -106,8 +133,21 @@ pub fn display_parent(path: &Path) -> String {
     raw.to_string()
 }
 
-/// One file per line: its path, then a tab and the time it was opened.
 pub fn load_recent_from(file: &Path) -> Vec<RecentFile> {
+    let mut list = read_rows(file);
+    list.retain(|r| r.path.exists());
+    list
+}
+
+/// Those that are there, and those on a disk that is not plugged in.
+fn rows_to_keep(file: &Path) -> Vec<RecentFile> {
+    let mut list = read_rows(file);
+    list.retain(|r| r.path.exists() || moved::is_out_of_reach(&r.path));
+    list
+}
+
+/// One file per line: its path, then a tab and the time it was opened.
+fn read_rows(file: &Path) -> Vec<RecentFile> {
     let Ok(text) = fs::read_to_string(file) else {
         return Vec::new();
     };
@@ -118,7 +158,7 @@ pub fn load_recent_from(file: &Path) -> Vec<RecentFile> {
             _ => (line, None),
         };
         let path = PathBuf::from(path.trim());
-        if path.exists() && !out.iter().any(|r| r.path == path) {
+        if !path.as_os_str().is_empty() && !out.iter().any(|r| r.path == path) {
             out.push(RecentFile { path, opened });
         }
         if out.len() >= MAX_RECENT {
@@ -130,7 +170,7 @@ pub fn load_recent_from(file: &Path) -> Vec<RecentFile> {
 
 pub fn record_recent_in(file: &Path, path: &Path, opened: Option<u64>) {
     let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut list = load_recent_from(file);
+    let mut list = rows_to_keep(file);
     list.retain(|r| r.path != path);
     list.insert(0, RecentFile { path, opened });
     list.truncate(MAX_RECENT);

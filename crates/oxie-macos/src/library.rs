@@ -28,6 +28,20 @@ pub struct Group {
     pub members: Vec<PathBuf>,
 }
 
+/// What the user said about reading a PDF. It counts for more than what Oxie saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    WantToRead,
+    Finished,
+    /// Not finished, though it looked that way.
+    Unfinished,
+}
+
+impl Mark {
+    const NAMES: [(Mark, &str); 3] =
+        [(Mark::WantToRead, "want"), (Mark::Finished, "finished"), (Mark::Unfinished, "unfinished")];
+}
+
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Library {
     pub folders: Vec<PathBuf>,
@@ -37,6 +51,7 @@ pub struct Library {
     pub favorites: BTreeSet<PathBuf>,
     /// Titles typed by the user.
     pub titles: HashMap<PathBuf, String>,
+    pub marks: HashMap<PathBuf, Mark>,
 }
 
 thread_local! {
@@ -130,6 +145,11 @@ impl Library {
                 ["title", path, title] => {
                     library.titles.insert(path.into(), title.to_string());
                 }
+                ["mark", path, name] => {
+                    if let Some((mark, _)) = Mark::NAMES.iter().find(|m| m.1 == name) {
+                        library.marks.insert(path.into(), *mark);
+                    }
+                }
                 [kind @ ("collection" | "series"), id, name] => {
                     if let Ok(id) = id.parse() {
                         let kind = if kind == "series" { GroupKind::Series } else { GroupKind::Collection };
@@ -182,6 +202,13 @@ impl Library {
         for (path, title) in titles {
             add(&["title", &path.to_string_lossy(), title]);
         }
+        for (mark, name) in Mark::NAMES {
+            let mut marked: Vec<_> = self.marks.iter().filter(|m| *m.1 == mark).map(|m| m.0).collect();
+            marked.sort();
+            for path in marked {
+                add(&["mark", &path.to_string_lossy(), name]);
+            }
+        }
         lines.join("\n")
     }
 
@@ -198,9 +225,14 @@ impl Library {
         !self.folders.iter().any(|f| path.starts_with(f))
     }
 
-    /// What is in a group or a favorite stays in the library when it leaves the group.
+    /// Whether a PDF is in the library, by itself or through a folder.
+    pub fn contains(&self, path: &Path) -> bool {
+        self.files.contains(path) || !self.is_single(path)
+    }
+
+    /// What is in a group, a favorite or marked stays in the library when it leaves the group.
     fn keep_grouped(&mut self) {
-        let grouped = self.groups.iter().flat_map(|g| &g.members).chain(&self.favorites);
+        let grouped = self.groups.iter().flat_map(|g| &g.members).chain(&self.favorites).chain(self.marks.keys());
         let single: Vec<PathBuf> = grouped.filter(|p| self.is_single(p)).cloned().collect();
         self.files.extend(single);
     }
@@ -211,6 +243,7 @@ impl Library {
             self.files.remove(p);
             self.favorites.remove(p);
             self.titles.remove(p);
+            self.marks.remove(p);
         }
         let gone: HashSet<&PathBuf> = paths.iter().collect();
         for g in &mut self.groups {
@@ -303,6 +336,35 @@ impl Library {
     pub fn unused_color(&self) -> u8 {
         let used = |c: &u8| self.groups.iter().any(|g| g.kind == GroupKind::Tag(*c));
         (0..crate::tags::COLORS).find(|c| !used(c)).unwrap_or(0)
+    }
+
+    pub fn mark_of(&self, path: &Path) -> Option<Mark> {
+        self.marks.get(path).copied()
+    }
+
+    /// Mark `paths`, or take their marks off.
+    pub fn set_mark(&mut self, paths: &[PathBuf], mark: Option<Mark>) {
+        for p in paths {
+            match mark {
+                Some(mark) => self.marks.insert(p.clone(), mark),
+                None => self.marks.remove(p),
+            };
+        }
+    }
+
+    /// Go on with everything known about the files and folders that `moved` has a new place for.
+    pub fn repath(&mut self, moved: &dyn Fn(&Path) -> Option<PathBuf>) {
+        let new = |p: PathBuf| moved(&p).unwrap_or(p);
+        self.folders = std::mem::take(&mut self.folders).into_iter().map(new).collect();
+        self.files = std::mem::take(&mut self.files).into_iter().map(new).collect();
+        self.favorites = std::mem::take(&mut self.favorites).into_iter().map(new).collect();
+        self.titles = std::mem::take(&mut self.titles).into_iter().map(|(p, t)| (new(p), t)).collect();
+        self.marks = std::mem::take(&mut self.marks).into_iter().map(|(p, m)| (new(p), m)).collect();
+        for g in &mut self.groups {
+            let mut seen = HashSet::new();
+            let members = std::mem::take(&mut g.members).into_iter().map(new);
+            g.members = members.filter(|m| seen.insert(m.clone())).collect();
+        }
     }
 
     pub fn set_favorite(&mut self, path: &Path, on: bool) {
@@ -442,30 +504,58 @@ pub enum Progress {
     Finished,
 }
 
-/// How far someone has read who left off on `last_page`, counted from 0.
-pub fn progress(last_page: Option<u32>, pages: u32) -> Progress {
-    match last_page {
-        None => Progress::New,
-        Some(0) if pages != 1 => Progress::New,
-        // The page in the middle of the window is often the one before the last.
-        Some(p) if p + 1 >= pages || (pages >= 4 && p + 2 >= pages) => Progress::Finished,
-        Some(p) => Progress::Reading(p + 1),
+/// Where someone left off in a PDF.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Place {
+    /// Counted from 0.
+    pub last_page: u32,
+    /// How many pages they stayed on long enough to read. Older versions did not count them.
+    pub seen: Option<u32>,
+}
+
+/// How far someone has read, by their own mark or else by where they left off.
+pub fn progress(mark: Option<Mark>, place: Option<Place>, pages: u32) -> Progress {
+    let seen = place_progress(place, pages);
+    match mark {
+        Some(Mark::Finished) => Progress::Finished,
+        Some(Mark::Unfinished) if seen == Progress::Finished => {
+            Progress::Reading(place.map_or(1, |p| p.last_page + 1))
+        }
+        _ => seen,
+    }
+}
+
+fn place_progress(place: Option<Place>, pages: u32) -> Progress {
+    let Some(Place { last_page: p, seen }) = place else { return Progress::New };
+    // The page in the middle of the window is often the one before the last.
+    let at_end = p + 1 >= pages || (pages >= 4 && p + 2 >= pages);
+    match seen {
+        // Looking something up later does not undo it.
+        Some(seen) if seen >= pages => Progress::Finished,
+        // Going to the end to look something up is not reading it.
+        Some(seen) if at_end && seen * 2 >= pages => Progress::Finished,
+        // Going back to the start does not undo what was read.
+        Some(seen) if p > 0 || seen > 1 => Progress::Reading(p + 1),
+        Some(_) => Progress::New,
+        None if p == 0 && pages != 1 => Progress::New,
+        None if at_end => Progress::Finished,
+        None => Progress::Reading(p + 1),
     }
 }
 
 /// Where the user left off in each file, most recent first.
-pub struct ReadingLog(HashMap<PathBuf, (usize, u32)>);
+pub struct ReadingLog(HashMap<PathBuf, (usize, Place)>);
 
 impl ReadingLog {
     pub fn load() -> Self {
-        Self::new(reading_state::last_pages())
+        Self::new(reading_state::places())
     }
 
-    fn new(list: Vec<(PathBuf, u32)>) -> Self {
-        Self(list.into_iter().enumerate().map(|(i, (path, page))| (path, (i, page))).collect())
+    fn new(list: Vec<(PathBuf, Place)>) -> Self {
+        Self(list.into_iter().enumerate().map(|(i, (path, place))| (path, (i, place))).collect())
     }
 
-    pub fn last_page(&self, path: &Path) -> Option<u32> {
+    pub fn place(&self, path: &Path) -> Option<Place> {
         self.0.get(path).map(|e| e.1)
     }
 
@@ -507,6 +597,8 @@ mod tests {
         lib.add_group("Thesis", GroupKind::Collection, &paths(&["/x/b.pdf", "/x/a.pdf"]));
         lib.set_favorite(Path::new("/x/a.pdf"), true);
         lib.titles.insert("/x/a.pdf".into(), "A better\ttitle".into());
+        lib.set_mark(&paths(&["/x/a.pdf"]), Some(Mark::WantToRead));
+        lib.set_mark(&paths(&["/x/b.pdf"]), Some(Mark::Finished));
         assert_eq!(Library::parse(&lib.to_text()), lib);
         assert_eq!(lib.group(id).unwrap().members, paths(&["/x/Vol 2.pdf", "/x/Vol 10.pdf"]));
         assert_eq!(lib.groups[1].members, paths(&["/x/b.pdf", "/x/a.pdf"]), "a collection keeps its order");
@@ -594,14 +686,40 @@ mod tests {
     }
 
     #[test]
+    fn everything_known_goes_along_when_files_move() {
+        let mut lib = Library { folders: paths(&["/a"]), ..Default::default() };
+        let id = lib.add_group("G", GroupKind::Collection, &paths(&["/a/1.pdf", "/z.pdf"]));
+        lib.set_favorite(Path::new("/a/1.pdf"), true);
+        lib.titles.insert("/a/1.pdf".into(), "One".into());
+        lib.set_mark(&paths(&["/a/1.pdf"]), Some(Mark::Finished));
+        lib.repath(&|p| p.strip_prefix("/a").ok().map(|rest| if rest.as_os_str().is_empty() { "/b".into() } else { Path::new("/b").join(rest) }));
+        assert_eq!(lib.folders, paths(&["/b"]));
+        assert_eq!(lib.group(id).unwrap().members, paths(&["/b/1.pdf", "/z.pdf"]));
+        assert!(lib.favorites.contains(Path::new("/b/1.pdf")));
+        assert_eq!(lib.titles.get(Path::new("/b/1.pdf")).unwrap(), "One");
+        assert_eq!(lib.mark_of(Path::new("/b/1.pdf")), Some(Mark::Finished));
+    }
+
+    #[test]
     fn progress_and_what_comes_next() {
         use Progress::{Finished, New, Reading};
-        assert_eq!(progress(None, 10), New);
-        assert_eq!(progress(Some(0), 10), New);
-        assert_eq!(progress(Some(4), 10), Reading(5));
-        assert_eq!(progress(Some(8), 10), Finished);
-        assert_eq!(progress(Some(0), 1), Finished);
-        assert_eq!(progress(None, 1), New);
+        let old = |page, pages| progress(None, Some(Place { last_page: page, seen: None }), pages);
+        assert_eq!(progress(None, None, 10), New);
+        assert_eq!(old(0, 10), New);
+        assert_eq!(old(4, 10), Reading(5));
+        assert_eq!(old(8, 10), Finished);
+        assert_eq!(old(0, 1), Finished);
+        assert_eq!(progress(None, None, 1), New);
+
+        let at = |page, seen| Some(Place { last_page: page, seen: Some(seen) });
+        assert_eq!(progress(None, at(9, 2), 10), Reading(10), "only had a look at the end");
+        assert_eq!(progress(None, at(9, 5), 10), Finished);
+        assert_eq!(progress(None, at(0, 6), 10), Reading(1), "went back to the start");
+        assert_eq!(progress(None, at(0, 1), 10), New);
+        assert_eq!(progress(None, at(3, 10), 10), Finished, "looked something up again");
+        assert_eq!(progress(Some(Mark::Finished), at(2, 3), 10), Finished);
+        assert_eq!(progress(Some(Mark::Unfinished), at(9, 9), 10), Reading(10));
+        assert_eq!(progress(Some(Mark::Unfinished), at(0, 0), 10), New);
 
         let series = Some(GroupKind::Series);
         assert_eq!(up_next(&[(Finished, 1), (New, 9), (New, 9)], series), Some(1));

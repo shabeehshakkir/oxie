@@ -9,6 +9,7 @@ pub fn build_main_menu(
     mtm: MainThreadMarker,
     app: &NSApplication,
     beside: &ProtocolObject<dyn NSMenuDelegate>,
+    library: &NSMenu,
 ) {
     let main_menu = NSMenu::new(mtm);
 
@@ -72,6 +73,9 @@ pub fn build_main_menu(
         "l",
         NSEventModifierFlags::Command | NSEventModifierFlags::Option,
     );
+    // For the PDF in front.
+    let library_item = add_item(mtm, &file_menu, "Organize in Library", None, "");
+    library_item.setSubmenu(Some(library));
     add_item(mtm, &file_menu, "New Tab", Some(sel!(newTab:)), "t");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file_menu, "Save", Some(sel!(saveDocument:)), "s");

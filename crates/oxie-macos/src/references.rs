@@ -22,6 +22,7 @@ use oxie_core::{OcrMode, PageIndex, PdfEngine};
 use oxie_pdfium::PdfiumEngine;
 
 use crate::library::{join_fields, split_fields, write_whole};
+use crate::moved::Moves;
 use crate::recent::support_dir;
 
 const STYLE: &str = "CitationStyle";
@@ -67,8 +68,19 @@ pub fn keep(found: Vec<(PathBuf, Reference)>) {
     if found.is_empty() {
         return;
     }
+    with(|k| k.extend(found));
+    save();
+}
+
+/// Go on with the details of PDFs that were moved.
+pub fn repath(moves: &Moves) {
+    if with(|k| moves.rekey(k)) {
+        save();
+    }
+}
+
+fn save() {
     let text = with(|k| {
-        k.extend(found);
         let mut rows: Vec<String> = k.iter().map(|(p, r)| row(p, r)).collect();
         rows.sort();
         rows.join("\n")

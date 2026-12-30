@@ -17,6 +17,7 @@ use oxie_search::{Finder, IndexedPage, PageHit};
 
 use crate::annotations_io;
 use crate::library::{join_fields, split_fields};
+use crate::moved::Moves;
 use crate::notes::merge_notes;
 use crate::recent::{path_hash, support_dir};
 
@@ -229,6 +230,13 @@ pub fn notes_of(path: &Path) -> Vec<Note> {
 /// The PDFs that have been read, with their highlights and notes.
 pub fn with_notes(files: Vec<PathBuf>) -> Vec<(PathBuf, Vec<Note>)> {
     files.into_iter().map(|p| (notes_of(&p), p)).map(|(n, p)| (p, n)).collect()
+}
+
+/// PDFs were moved. Their words need not be read again.
+pub fn repath(moves: &Moves) {
+    if let Some(dir) = dir() {
+        moves.rename_kept(&dir, "txt", true);
+    }
 }
 
 /// Forget the words of one PDF.

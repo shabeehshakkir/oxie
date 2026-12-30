@@ -249,14 +249,19 @@ fn put_at(ctrl: &Ctrl, path: PathBuf) {
 /// Go on with the file after it was moved or renamed in Finder.
 pub fn follow(ctrl: &Ctrl, path: PathBuf) {
     let c = ctrl.borrow();
-    let old = std::mem::take(&mut c.state.borrow_mut().path);
-    crate::recent::forget_recent(&old);
+    let (old, edited) = {
+        let st = c.state.borrow();
+        (st.path.clone(), st.has_changes())
+    };
+    crate::moved::apply(&crate::moved::Moves::one(old.clone(), path.clone()));
     // Where its unsaved edits are kept depends on the name.
-    if let Some(drafts) = crate::drafts::all() {
+    if let Some(drafts) = crate::drafts::all()
+        && !drafts.follow(&old, &path)
+        && edited
+    {
         drafts.forget(&old);
     }
     let mut st = c.state.borrow_mut();
-    st.path = old;
     st.adopt(path);
     st.draft_due |= st.is_dirty;
     drop(st);

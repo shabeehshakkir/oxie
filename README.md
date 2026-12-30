@@ -17,6 +17,8 @@ After that Oxie keeps itself up to date: it looks for a new version when it open
 - Tools › Citation… looks up a paper by its DOI. Only the DOI is sent, to doi.org, and you can turn this off there.
 - View › Side by Side puts two PDFs next to each other.
 - Ask This PDF (⌥⌘A, or ✦ in the toolbar) opens a panel beside the page that answers questions with Apple's on-device model and shows the pages it read. Nothing leaves the Mac. It needs macOS 26, Apple silicon and Apple Intelligence. Answers can be wrong, so check the pages.
+- PDFs and folders can be moved and renamed in Finder. Their groups, tags, title and reading place go along.
+- Mark PDFs as Want to Read or Finished. The library button beside the bookmark puts the PDF you are reading in the library, a group, your favorites or a tag.
 - Highlights and notes in your library show up in Spotlight and open at their place. Turn this off with Oxie › Show Notes in Spotlight.
 
 ## New PDFs and forms

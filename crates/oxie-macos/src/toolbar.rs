@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Weak;
 
 use objc2::rc::Retained;
@@ -13,6 +13,7 @@ use objc2_app_kit::{
 use objc2_foundation::{MainThreadMarker, NSArray, NSObject, NSObjectProtocol, NSString};
 
 use crate::glass::{sf_symbol_sized, sf_symbol_tinted};
+use crate::library_menu::LibraryMenu;
 use crate::menus::build_toolbar_menu;
 use crate::state::ToolGroup;
 use crate::window::OxieWindowController;
@@ -25,6 +26,7 @@ const ID_ORGANIZE: &str = "oxie.organize";
 const ID_TOOLS: &str = "oxie.tools";
 const ID_FIND: &str = "oxie.find";
 const ID_BOOKMARK: &str = "oxie.bookmark";
+const ID_LIBRARY: &str = "oxie.library";
 const ID_OPEN: &str = "oxie.open";
 const ID_ASK: &str = "oxie.ask";
 
@@ -32,6 +34,11 @@ const MARKUP_SYMBOL: &str = "highlighter";
 const MARKUP_TIP: &str = "Highlight, Underline & Draw (Cmd+Shift+M)";
 const EDIT_SYMBOL: &str = "square.and.pencil";
 const EDIT_TIP: &str = "Add Text & Fill Forms (Cmd+Shift+L)";
+
+/// The books are filled once the PDF is among them.
+fn library_symbol(kept: bool) -> &'static str {
+    if kept { "books.vertical.fill" } else { "books.vertical" }
+}
 
 /// Load an Apple SF Symbol as a template `NSImage`.
 pub fn sf_symbol(name: &str, desc: &str) -> Option<Retained<NSImage>> {
@@ -45,6 +52,10 @@ pub struct ToolbarDelegateIvars {
     edit_item: RefCell<Option<Retained<NSToolbarItem>>>,
     organize_item: RefCell<Option<Retained<NSToolbarItem>>>,
     bookmark_item: RefCell<Option<Retained<NSToolbarItem>>>,
+    library_item: RefCell<Option<Retained<NSToolbarItem>>>,
+    /// Fills the library button's menu, which does not keep it alive.
+    library_menu: std::cell::OnceCell<Retained<LibraryMenu>>,
+    in_library: Cell<bool>,
 }
 
 define_class!(
@@ -175,6 +186,12 @@ define_class!(
                     *self.ivars().bookmark_item.borrow_mut() = Some(item.clone());
                     Some(item)
                 }
+                ID_LIBRARY => self.ivars().library_menu.get().map(|library| {
+                    let symbol = library_symbol(self.ivars().in_library.get());
+                    let item = make_menu_item(symbol, "Library", "Library", library.menu());
+                    *self.ivars().library_item.borrow_mut() = Some(item.clone());
+                    item
+                }),
                 ID_OPEN => Some(make_item(
                     "plus",
                     "Open",
@@ -326,6 +343,7 @@ fn toolbar_item_ids() -> Vec<Retained<NSToolbarItemIdentifier>> {
         NSString::from_str(ID_ORGANIZE),
         NSString::from_str(&space.to_string()),
         NSString::from_str(ID_BOOKMARK),
+        NSString::from_str(ID_LIBRARY),
         NSString::from_str(ID_FIND),
         NSString::from_str(ID_TOOLS),
         NSString::from_str(&space.to_string()),
@@ -350,12 +368,29 @@ impl OxieToolbarDelegate {
             edit_item: RefCell::new(None),
             organize_item: RefCell::new(None),
             bookmark_item: RefCell::new(None),
+            library_item: RefCell::new(None),
+            library_menu: std::cell::OnceCell::new(),
+            in_library: Cell::new(false),
         });
-        unsafe { msg_send![super(this), init] }
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let weak = objc2::rc::Weak::from_retained(&this);
+        let reader = Box::new(move || weak.load()?.ivars().controller.borrow().upgrade());
+        let _ = this.ivars().library_menu.set(LibraryMenu::new(mtm, reader));
+        this
     }
 
     pub fn bind_controller(&self, weak: Weak<RefCell<OxieWindowController>>) {
         *self.ivars().controller.borrow_mut() = weak;
+    }
+
+    /// Show whether the PDF is in the library.
+    pub fn sync_library(&self, kept: bool) {
+        let iv = self.ivars();
+        if iv.in_library.replace(kept) != kept
+            && let Some(item) = iv.library_item.borrow().as_ref()
+        {
+            item.setImage(sf_symbol(library_symbol(kept), "Library").as_deref());
+        }
     }
 
     pub fn attach_to_toolbar(&self, toolbar: &NSToolbar) {

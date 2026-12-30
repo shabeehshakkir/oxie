@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::kept_text::Stamp;
+use crate::moved;
 use crate::recent::{path_hash, support_dir};
 use crate::signature_store::write_private;
 
@@ -27,6 +28,11 @@ pub struct Drafts(PathBuf);
 /// Those of the user.
 pub fn all() -> Option<Drafts> {
     Some(Drafts(support_dir()?.join("unsaved")))
+}
+
+/// Those kept in this support folder.
+pub fn beside(support: &Path) -> Drafts {
+    Drafts(support.join("unsaved"))
 }
 
 impl Drafts {
@@ -74,6 +80,36 @@ impl Drafts {
         Some(Draft { file, fits })
     }
 
+    /// The PDF was moved to `new`. Its edits go along if they are certain to belong to it.
+    pub fn follow(&self, old: &Path, new: &Path) -> bool {
+        self.bring(&self.file_for(old), new)
+    }
+
+    fn bring(&self, file: &Path, new: &Path) -> bool {
+        let Some((stamp, tries, _)) = read_note(&file.with_extension("txt")) else { return false };
+        let target = self.file_for(new);
+        let fits = Stamp::of(new).is_some_and(|s| s.to_hex() == stamp);
+        if !fits || !file.is_file() || target.exists() || target.with_extension("txt").exists() {
+            return false;
+        }
+        // The old ones go only when the new ones are complete.
+        let text = format!("{stamp}\n{tries}\n{}", new.to_string_lossy());
+        if (fs::hard_link(file, &target).is_err() && fs::copy(file, &target).is_err())
+            || write_private(&target.with_extension("txt"), text.as_bytes()).is_err()
+        {
+            let _ = fs::remove_file(target);
+            return false;
+        }
+        let _ = fs::remove_file(file.with_extension("txt"));
+        let _ = fs::remove_file(file);
+        true
+    }
+
+    /// Where a PDF with edits was moved to.
+    fn moved(&self, path: &Path) -> Option<PathBuf> {
+        moved::look_for(self.0.parent()?, &[path.to_path_buf()]).to(path)
+    }
+
     /// PDFs that were left with unsaved edits. Forgets what is of no use any more.
     pub fn waiting(&self) -> Vec<PathBuf> {
         let mut found = Vec::new();
@@ -92,7 +128,15 @@ impl Drafts {
                         found.push(path);
                     }
                 }
-                Some(_) => {
+                Some((_, tries, path)) => {
+                    if let Some(new) = self.moved(&path)
+                        && self.bring(&file, &new)
+                    {
+                        if tries < MAX_TRIES {
+                            found.push(new);
+                        }
+                        continue;
+                    }
                     let age = entry.metadata().ok().and_then(|m| m.modified().ok()?.elapsed().ok());
                     if age.is_some_and(|a| a > KEEP_LOST) {
                         let _ = fs::remove_file(file.with_extension("txt"));

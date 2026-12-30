@@ -13,7 +13,7 @@ use objc2_app_kit::{
     NSAccessibility, NSAlert, NSAlertFirstButtonReturn, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBezelStyle, NSButton, NSCollectionView, NSCollectionViewDataSource,
     NSCollectionViewDelegate, NSCollectionViewDelegateFlowLayout, NSCollectionViewDropOperation,
-    NSCollectionViewFlowLayout, NSCollectionViewItem, NSCollectionViewLayout, NSColor,
+    NSCollectionViewFlowLayout, NSCollectionViewItem, NSCollectionViewLayout, NSCollectionViewScrollPosition, NSColor,
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSFont, NSImage,
     NSControl, NSImageView, NSTextView, NSIndexPathNSCollectionViewAdditions as _, NSLineBreakMode, NSMenu, NSMenuDelegate, NSMenuItem, NSModalResponseOK, NSOpenPanel,
     NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSPasteboardTypeFileURL,
@@ -42,7 +42,7 @@ use crate::tags;
 use crate::folder_art;
 use crate::glass::sf_symbol_sized;
 use crate::library::{
-    self, GroupKind, Progress, ReadingLog, file_name, natural_order, progress, stem, up_next,
+    self, GroupKind, Mark, Progress, ReadingLog, file_name, natural_order, progress, stem, up_next,
 };
 use crate::library_grid::{
     COVER_ITEM, Card, EmptyArea, FOLDER_ITEM, Folder, GridKey, LibraryGrid, LibraryItem, OnSpace, ROW_HEIGHT, Tile,
@@ -86,6 +86,8 @@ const MANY: usize = 12;
 enum Source {
     All,
     Reading,
+    WantToRead,
+    Finished,
     Favorites,
     /// PDFs added on their own.
     Single,
@@ -93,6 +95,33 @@ enum Source {
     Heading(&'static str),
     Folder(PathBuf),
     Group(u32),
+}
+
+impl Source {
+    /// The mark that PDFs get when they are dropped here.
+    fn mark(&self) -> Option<Mark> {
+        match self {
+            Source::WantToRead => Some(Mark::WantToRead),
+            Source::Finished => Some(Mark::Finished),
+            _ => None,
+        }
+    }
+}
+
+/// The mark that makes a PDF count as not finished. It needs none if it would not look finished
+/// by `place` alone.
+fn unfinished_mark(place: Option<library::Place>, pages: u32) -> Option<Mark> {
+    (state_of(None, place, pages) == Progress::Finished).then_some(Mark::Unfinished)
+}
+
+/// Like `progress`, also for a PDF whose pages are not counted yet or cannot be.
+fn state_of(mark: Option<Mark>, place: Option<library::Place>, pages: u32) -> Progress {
+    progress(mark, place.filter(|_| pages > 0), pages)
+}
+
+/// The title of a menu item that puts something on PDFs, or takes it off if all of them have it.
+fn toggle_title(all_have_it: bool, on: &'static str, off: &'static str) -> &'static str {
+    if all_have_it { off } else { on }
 }
 
 pub struct NodeIvars {
@@ -177,6 +206,16 @@ struct Data {
     unfolded: HashSet<Source>,
 }
 
+impl Data {
+    fn pages(&self, path: &Path) -> u32 {
+        self.files.get(path).and_then(|f| f.details.as_ref()).map_or(0, |i| i.pages)
+    }
+
+    fn progress(&self, path: &Path) -> Progress {
+        state_of(library::read(|l| l.mark_of(path)), self.log.place(path), self.pages(path))
+    }
+}
+
 struct Views {
     window: Retained<NSWindow>,
     outline: Retained<NSOutlineView>,
@@ -215,6 +254,8 @@ pub struct LibraryIvars {
     data: RefCell<Data>,
     views: std::cell::OnceCell<Views>,
     toolbar_items: RefCell<HashMap<&'static str, Retained<NSToolbarItem>>>,
+    /// A PDF to select as soon as it is listed.
+    wanted: RefCell<Option<PathBuf>>,
     /// The sidebar is being rebuilt, so its selection is not the user's doing.
     rebuilding: Cell<bool>,
 }
@@ -255,6 +296,42 @@ pub fn refresh() {
     if let Some(c) = current() {
         c.update();
     }
+}
+
+/// Show what a PDF's own window changed about it in the library.
+pub fn changed(path: &Path) {
+    let Some(c) = current().filter(|c| c.views().window.isVisible() || c.views().window.isMiniaturized()) else {
+        return;
+    };
+    let listed = c.ivars().data.borrow().files.contains_key(path);
+    match library::read(|l| l.contains(path)) {
+        true if !listed => return c.refresh(),
+        true => {}
+        false => drop(c.ivars().data.borrow_mut().files.remove(path)),
+    }
+    c.ivars().data.borrow_mut().log = ReadingLog::load();
+    c.update();
+}
+
+/// Select a PDF among all of them. The library has to be open.
+pub fn reveal(path: &Path) {
+    let Some(c) = current() else { return };
+    c.views().search.setStringValue(&NSString::from_str(""));
+    c.search_changed();
+    c.visit(Source::All);
+    c.ivars().wanted.replace(Some(path.to_path_buf()));
+    c.select_wanted();
+}
+
+/// Make a group or tag of one PDF, ready to be named. The library has to be open.
+pub fn name_new_group(path: &Path, tag: bool) {
+    let Some(c) = current() else { return };
+    let (kind, name) = if tag {
+        (GroupKind::Tag(library::read(|l| l.unused_color())), "New Tag")
+    } else {
+        (GroupKind::Collection, "New Group")
+    };
+    c.make_group(kind, name, vec![path.to_path_buf()]);
 }
 
 /// The library, if it is the window being used.
@@ -350,7 +427,8 @@ define_class!(
                 unsafe { ov.setDropItem_dropChildIndex(None, -1) };
                 return NSDragOperation::Link;
             }
-            let on_group = item.is_some_and(|i| matches!(node(i).ivars().source, Source::Group(_)));
+            let takes = |source: &Source| matches!(source, Source::Group(_)) || source.mark().is_some();
+            let on_group = item.is_some_and(|i| takes(&node(i).ivars().source));
             if !files.iter().any(|f| is_pdf(f)) {
                 NSDragOperation::None
             } else if on_group && index == -1 {
@@ -732,6 +810,27 @@ define_class!(
             self.update();
         }
 
+        #[unsafe(method(gridWantToRead:))]
+        fn want_to_read(&self, _s: Option<&AnyObject>) {
+            let picked = self.selection();
+            library::edit(|l| {
+                let all = picked.iter().all(|p| l.mark_of(p) == Some(Mark::WantToRead));
+                l.set_mark(&picked, (!all).then_some(Mark::WantToRead));
+            });
+            self.update();
+        }
+
+        #[unsafe(method(gridFinished:))]
+        fn finished(&self, _s: Option<&AnyObject>) {
+            let picked = self.selection();
+            if self.all_finished(&picked) {
+                self.mark_unfinished(&picked);
+            } else {
+                library::edit(|l| l.set_mark(&picked, Some(Mark::Finished)));
+            }
+            self.update();
+        }
+
         #[unsafe(method(gridEditTitle:))]
         fn edit_title(&self, _s: Option<&AnyObject>) {
             let Some(path) = self.selection().into_iter().next() else { return };
@@ -797,6 +896,9 @@ define_class!(
         fn remove_selected(&self, _s: Option<&AnyObject>) {
             let picked = self.selection();
             let source = self.ivars().data.borrow().source.clone();
+            if source == Source::Finished {
+                self.mark_unfinished(&picked);
+            }
             library::edit(|l| match source {
                 Source::Group(id) => {
                     if let Some(g) = l.group_mut(id) {
@@ -804,6 +906,7 @@ define_class!(
                     }
                 }
                 Source::Favorites => picked.iter().for_each(|p| l.set_favorite(p, false)),
+                Source::WantToRead => l.set_mark(&picked, None),
                 _ => {}
             });
             self.update();
@@ -951,7 +1054,7 @@ fn chosen_sort() -> Sort {
     SORTS.get(at as usize).map_or(Sort::Title, |s| s.0)
 }
 
-fn confirm(mtm: MainThreadMarker, title: &str, text: &str, action: &str) -> bool {
+pub fn confirm(mtm: MainThreadMarker, title: &str, text: &str, action: &str) -> bool {
     let alert = NSAlert::new(mtm);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(text));
@@ -1073,6 +1176,7 @@ impl LibraryController {
             }),
             views: std::cell::OnceCell::new(),
             toolbar_items: RefCell::default(),
+            wanted: RefCell::default(),
             rebuilding: Cell::new(false),
         });
         let c: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -1125,6 +1229,25 @@ impl LibraryController {
     fn receive(&self, update: Update) {
         let mut d = self.ivars().data.borrow_mut();
         match update {
+            // The listing comes right after this, and is shown then.
+            Update::Moved(moves) => {
+                let follow = |s: &mut Source| {
+                    if let Source::Folder(f) = s {
+                        *f = moves.new_or_same(std::mem::take(f));
+                    }
+                };
+                let d = &mut *d;
+                follow(&mut d.source);
+                follow(&mut d.notes_in);
+                d.back.iter_mut().chain(&mut d.forward).for_each(follow);
+                for set in [&mut d.folded, &mut d.unfolded] {
+                    *set = set.drain().map(|mut s| (follow(&mut s), s).1).collect();
+                }
+                d.log = ReadingLog::load();
+                // Another PDF may be at a path that had a cover.
+                d.covers.clear();
+                return;
+            }
             Update::Listing { files, unreadable } => {
                 d.files = files.into_iter().map(|f| (f.path.clone(), f)).collect();
                 d.unreadable = unreadable;
@@ -1150,10 +1273,34 @@ impl LibraryController {
         }
         drop(d);
         self.update();
+        self.select_wanted();
+    }
+
+    /// Select the PDF that was asked for, once it is listed.
+    fn select_wanted(&self) {
+        let (at, waiting) = {
+            let d = self.ivars().data.borrow();
+            let wanted = self.ivars().wanted.borrow();
+            let Some(wanted) = wanted.as_ref() else { return };
+            // Not when the user has gone elsewhere since.
+            let here = d.source == Source::All && d.search.is_empty();
+            (d.shown.iter().position(|p| here && p == wanted), here && d.scanning)
+        };
+        if at.is_some() || !waiting {
+            self.ivars().wanted.take();
+        }
+        let Some(at) = at else { return };
+        let v = self.views();
+        let at = NSSet::from_retained_slice(&[NSIndexPath::indexPathForItem_inSection(at as isize, FILES)]);
+        v.grid.layoutSubtreeIfNeeded();
+        v.grid.setSelectionIndexPaths(&at);
+        v.grid.scrollToItemsAtIndexPaths_scrollPosition(&at, NSCollectionViewScrollPosition::CenteredVertically);
+        v.window.makeFirstResponder(Some(&v.grid));
     }
 
     /// Show the sidebar and the grid as they are now.
     fn update(&self) {
+        crate::app_delegate::library_changed(self.mtm());
         self.update_sidebar();
         self.update_grid();
         // The notes may have been those of a group or folder that is gone.
@@ -1196,16 +1343,22 @@ impl LibraryController {
         if self.is_naming() {
             return;
         }
-        let counts = [Source::All, Source::Reading, Source::Favorites].map(|s| {
-            let n = self.files_of(&s).len();
-            (s, n)
-        });
-        let names = [("All PDFs", "books.vertical"), ("Reading Now", "book"), ("Favorites", "star")];
-        let mut roots: Vec<_> = counts
-            .into_iter()
-            .zip(names)
-            .map(|((source, n), (name, symbol))| self.make_node(source, name, symbol, n, Vec::new()))
-            .collect();
+        let fixed = [
+            (Source::All, "All PDFs", "books.vertical"),
+            (Source::Reading, "Reading Now", "book"),
+            (Source::WantToRead, "Want to Read", "bookmark"),
+            (Source::Finished, "Finished", "checkmark.circle"),
+            (Source::Favorites, "Favorites", "star"),
+        ];
+        let open = self.ivars().data.borrow().source.clone();
+        let mut roots = Vec::new();
+        for (source, name, symbol) in fixed {
+            let n = self.files_of(&source).len();
+            // It stays while it is open, even if its last PDF is taken off.
+            if source != Source::Finished || n > 0 || open == Source::Finished {
+                roots.push(self.make_node(source, name, symbol, n, Vec::new()));
+            }
+        }
         let single = self.files_of(&Source::Single).len();
         if single > 0 {
             roots.push(self.make_node(Source::Single, "Single PDFs", "doc", single, Vec::new()));
@@ -1383,14 +1536,27 @@ impl LibraryController {
     }
 
     fn pages(&self, path: &Path) -> u32 {
-        let d = self.ivars().data.borrow();
-        d.files.get(path).and_then(|f| f.details.as_ref()).map_or(0, |i| i.pages)
+        self.ivars().data.borrow().pages(path)
     }
 
     fn progress(&self, path: &Path) -> Progress {
-        let pages = self.pages(path);
-        let last = self.ivars().data.borrow().log.last_page(path);
-        if pages == 0 { Progress::New } else { progress(last, pages) }
+        self.ivars().data.borrow().progress(path)
+    }
+
+    fn all_finished(&self, files: &[PathBuf]) -> bool {
+        files.iter().all(|p| self.progress(p) == Progress::Finished)
+    }
+
+    fn mark_unfinished(&self, files: &[PathBuf]) {
+        let marks: Vec<_> = {
+            let d = self.ivars().data.borrow();
+            files.iter().map(|p| unfinished_mark(d.log.place(p), d.pages(p))).collect()
+        };
+        library::edit(|l| {
+            for (path, mark) in files.iter().zip(marks) {
+                l.set_mark(std::slice::from_ref(path), mark);
+            }
+        });
     }
 
     /// The files of `source` in its own order: a group's members, or by title.
@@ -1402,13 +1568,18 @@ impl LibraryController {
             Source::Folder(folder) => all().filter(|p| p.starts_with(folder)).collect(),
             Source::Favorites => library::read(|l| all().filter(|p| l.favorites.contains(p)).collect()),
             Source::Single => library::read(|l| all().filter(|p| l.is_single(p)).collect()),
-            Source::Reading => {
-                let reading = |p: &PathBuf| {
-                    let pages = d.files.get(p).and_then(|f| f.details.as_ref()).map_or(0, |i| i.pages);
-                    pages > 0 && matches!(progress(d.log.last_page(p), pages), Progress::Reading(_))
+            Source::WantToRead => {
+                library::read(|l| all().filter(|p| l.mark_of(p) == Some(Mark::WantToRead)).collect())
+            }
+            Source::Reading | Source::Finished => {
+                let fits = |p: &PathBuf| match d.progress(p) {
+                    Progress::Reading(_) => *source == Source::Reading,
+                    Progress::Finished => *source == Source::Finished,
+                    Progress::New => false,
                 };
-                let mut files: Vec<_> = all().filter(reading).collect();
-                files.sort_by_key(|p| d.log.rank(p));
+                let mut files: Vec<_> = all().filter(fits).collect();
+                // By name where Oxie never saw them open.
+                files.sort_by_cached_key(|p| (d.log.rank(p), NaturalKey(stem(p))));
                 return files;
             }
             Source::Group(id) => {
@@ -1441,7 +1612,7 @@ impl LibraryController {
         let picked_folder = self.picked_folder();
         let source = self.ivars().data.borrow().source.clone();
         let in_series = matches!(self.open_group(), Some((_, GroupKind::Series)));
-        let keeps_order = in_series || source == Source::Reading;
+        let keeps_order = in_series || matches!(source, Source::Reading | Source::Finished);
 
         let mut files = self.files_of(&source);
         let whole = files.len();
@@ -1499,6 +1670,8 @@ impl LibraryController {
             Source::All | Source::Heading(_) => "All PDFs".to_string(),
             Source::Notes => NOTES.into(),
             Source::Reading => "Reading Now".into(),
+            Source::WantToRead => "Want to Read".into(),
+            Source::Finished => "Finished".into(),
             Source::Favorites => "Favorites".into(),
             Source::Single => "Single PDFs".into(),
             Source::Folder(f) => file_name(f),
@@ -1594,7 +1767,9 @@ impl LibraryController {
         let v = self.views();
         let mode = self.mode();
         let searching = *source != Source::Notes && !self.ivars().data.borrow().search.trim().is_empty();
-        let next = if searching || mode != Mode::Files { None } else { self.up_next() };
+        // What is wanted for later is for choosing from, not for going on with.
+        let no_next = searching || mode != Mode::Files || *source == Source::WantToRead;
+        let next = if no_next { None } else { self.up_next() };
         let grouped = matches!(source, Source::Folder(_) | Source::Group(_)) && shown > 1;
         motion::set_shown(&v.scope, searching);
         v.scope.setSelectedSegment(isize::from(mode == Mode::Files));
@@ -1765,6 +1940,14 @@ impl LibraryController {
                 ),
                 _ if scanning => ("Looking for PDFs…", "", false),
                 Source::Reading => ("Nothing Started Yet", "PDFs you are partway through show up here.", false),
+                Source::WantToRead => {
+                    ("Nothing to Read Yet", "Right-click a PDF and choose Add to Want to Read.", false)
+                }
+                Source::Finished => (
+                    "Nothing Finished Yet",
+                    "PDFs you have read to the end show up here. You can also right-click one and choose Mark as Finished.",
+                    false,
+                ),
                 Source::Favorites => ("No Favorites Yet", "Right-click a PDF and choose Add to Favorites.", false),
                 Source::Group(id) if library::read(|l| l.group(*id).is_some_and(library::Group::is_tag)) => {
                     ("No PDFs with This Tag", "Drag PDFs onto its name, or right-click them and choose Tags.", true)
@@ -2203,8 +2386,27 @@ impl LibraryController {
     fn drop_on_sidebar(&self, files: Vec<PathBuf>, target: Option<Source>) -> bool {
         match target {
             Some(Source::Group(id)) => self.take_in(files, Some(id), None),
+            Some(Source::WantToRead) => self.take_marked(files, Mark::WantToRead),
+            Some(Source::Finished) => self.take_marked(files, Mark::Finished),
             _ => self.take_in(files, None, None),
         }
+    }
+
+    /// Mark PDFs, and add them to the library if they are new.
+    fn take_marked(&self, files: Vec<PathBuf>, mark: Mark) -> bool {
+        let files = pdfs(files);
+        if files.is_empty() {
+            return false;
+        }
+        library::edit(|l| l.set_mark(&files, Some(mark)));
+        self.show_added(&files);
+        true
+    }
+
+    /// Show the library after `files` were put somewhere in it. New ones are looked at first.
+    fn show_added(&self, files: &[PathBuf]) {
+        let new = files.iter().any(|f| !self.ivars().data.borrow().files.contains_key(f));
+        if new { self.refresh() } else { self.update() }
     }
 
     /// PDFs in the empty space go to the end of the group, folders go into the library.
@@ -2217,6 +2419,10 @@ impl LibraryController {
     }
 
     fn drop_on_grid(&self, files: Vec<PathBuf>, at: usize) -> bool {
+        let mark = self.ivars().data.borrow().source.mark();
+        if let (Some(mark), false) = (mark, files.iter().any(|f| f.is_dir())) {
+            return self.take_marked(files, mark);
+        }
         let before = self.ivars().data.borrow().shown.get(at).cloned();
         self.take_in(files, self.open_group().map(|g| g.0), before.as_deref())
     }
@@ -2233,8 +2439,7 @@ impl LibraryController {
                 _ => g.append(files),
             }
         });
-        let new = files.iter().any(|f| !self.ivars().data.borrow().files.contains_key(f));
-        if new { self.refresh() } else { self.update() }
+        self.show_added(files);
     }
 
     fn reference(&self, path: &Path) -> oxie_core::Reference {
@@ -2360,8 +2565,13 @@ impl LibraryController {
         self.add_item(&menu, &title, sel!(gridOpen:));
         self.add_item(&menu, "Show in Finder", sel!(gridShowInFinder:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let wanted = library::read(|l| picked.iter().all(|p| l.mark_of(p) == Some(Mark::WantToRead)));
+        let title = toggle_title(wanted, "Add to Want to Read", "Remove from Want to Read");
+        self.add_item(&menu, title, sel!(gridWantToRead:));
+        let title = toggle_title(self.all_finished(&picked), "Mark as Finished", "Mark as Not Finished");
+        self.add_item(&menu, title, sel!(gridFinished:));
         let all_favorites = library::read(|l| picked.iter().all(|p| l.favorites.contains(p)));
-        let title = if all_favorites { "Remove from Favorites" } else { "Add to Favorites" };
+        let title = toggle_title(all_favorites, "Add to Favorites", "Remove from Favorites");
         self.add_item(&menu, title, sel!(gridFavorite:));
 
         let (tags, collections): (Vec<_>, Vec<_>) =
@@ -2812,6 +3022,34 @@ fn build_views(mtm: MainThreadMarker, c: &Retained<LibraryController>) -> Views 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn taking_finished_off_marks_only_what_would_look_finished() {
+        let at = |last_page, seen| Some(library::Place { last_page, seen });
+        for (place, pages, mark) in [
+            (None, 10, None),
+            (at(3, Some(4)), 10, None),
+            (at(9, Some(9)), 10, Some(Mark::Unfinished)),
+            (at(9, None), 10, Some(Mark::Unfinished)),
+            // Not looked at yet, or locked.
+            (at(9, Some(9)), 0, None),
+        ] {
+            assert_eq!(unfinished_mark(place, pages), mark);
+            assert_ne!(state_of(unfinished_mark(place, pages), place, pages), Progress::Finished);
+            assert_eq!(state_of(Some(Mark::Finished), place, pages), Progress::Finished);
+        }
+        assert_eq!(state_of(Some(Mark::WantToRead), None, 0), Progress::New);
+    }
+
+    #[test]
+    fn pdfs_dropped_on_a_reading_list_get_its_mark() {
+        assert_eq!(Source::WantToRead.mark(), Some(Mark::WantToRead));
+        assert_eq!(Source::Finished.mark(), Some(Mark::Finished));
+        assert_eq!(Source::Reading.mark(), None);
+        assert_eq!(Source::Favorites.mark(), None);
+        assert_eq!(toggle_title(false, "Add", "Remove"), "Add");
+        assert_eq!(toggle_title(true, "Add", "Remove"), "Remove");
+    }
 
     #[test]
     fn folders_count_every_pdf_beneath_them() {

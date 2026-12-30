@@ -55,7 +55,7 @@ pub fn save(path: &Path, stamp: Stamp, index: &DocumentSearchIndex) {
         unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_BACKGROUND, 0) };
         let text = finish();
         // The list may have been cleared meanwhile.
-        let wanted = crate::recent::load_recent().iter().any(|r| file_for(&r.path).as_ref() == Some(&file));
+        let wanted = crate::recent::listed().iter().any(|r| file_for(&r.path).as_ref() == Some(&file));
         if !wanted || Stamp::of(&path) != Some(stamp) {
             return;
         }

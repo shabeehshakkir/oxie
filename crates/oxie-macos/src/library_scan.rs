@@ -8,7 +8,7 @@ use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
@@ -18,6 +18,7 @@ use oxie_pdfium::PdfiumEngine;
 
 use crate::library::{join_fields, split_fields, useful_title, write_whole};
 use crate::library_text::{self, Reading};
+use crate::moved::{self, Moves, Seen, Table};
 use crate::power;
 use crate::recent::support_dir;
 use crate::spotlight;
@@ -55,6 +56,8 @@ pub struct Found {
 }
 
 pub enum Update {
+    /// Files or folders were moved in Finder. A listing follows.
+    Moved(Arc<Moves>),
     Listing { files: Vec<Found>, unreadable: Vec<PathBuf> },
     Details(Vec<(PathBuf, Details)>),
     /// PDFs whose words have not been read yet, and those with scanned pages left to read.
@@ -82,7 +85,7 @@ pub fn cover_path(path: &Path) -> Option<PathBuf> {
     Some(covers_dir()?.join(format!("{:016x}.jpg", crate::recent::path_hash(path))))
 }
 
-/// Look through `folders` and also at `files`, which may be anywhere.
+/// Look through `folders` and also at `files`, which may be anywhere. Only on the main thread.
 pub fn start(
     engine: PdfiumEngine,
     folders: Vec<PathBuf>,
@@ -94,13 +97,20 @@ pub fn start(
         CURRENT.fetch_add(1, Ordering::SeqCst) + 1
     };
     NEWER.1.notify_all();
+    let moves_known = moved::count();
     let scan = move || {
         // Reading a whole library may take a while and should not be felt.
         unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
         let _running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let stopped = || CURRENT.load(Ordering::SeqCst) != turn;
         if !stopped() {
-            run(&engine, &folders, files, &send, &stopped);
+            // The scan before this one may have found that these were moved.
+            let moves = moved::since(moves_known);
+            let now = |p: PathBuf| moves.iter().fold(p, |p, m| m.new_or_same(p));
+            let (folders, files) = [folders, files].map(|l| l.into_iter().map(now).collect::<Vec<_>>()).into();
+            // The main thread never waits for a scan, so a scan may wait for it.
+            let bring = |moves: Arc<Moves>| dispatch2::DispatchQueue::main().exec_sync(move || moved::apply(&moves));
+            run(&engine, folders, files, &bring, &send, &stopped);
         }
     };
     let _ = std::thread::Builder::new().name("oxie-library".into()).spawn(scan);
@@ -108,19 +118,26 @@ pub fn start(
 
 fn run(
     engine: &PdfiumEngine,
-    folders: &[PathBuf],
+    folders: Vec<PathBuf>,
     extra: Vec<PathBuf>,
+    bring: &dyn Fn(Arc<Moves>),
     send: &dyn Fn(Update),
     stopped: &dyn Fn() -> bool,
 ) {
+    let Some(support) = support_dir() else { return };
+    let mut table = Table::open(&support);
+    let mut moved_folders = table.find_folders();
+    let folders: Vec<_> = folders.into_iter().map(|f| moved_folders.moves.new_or_same(f)).collect();
+
     let mut unreadable = Vec::new();
     let mut paths = Vec::new();
-    for folder in folders {
+    for folder in &folders {
         if !walk(folder, 0, &mut paths, stopped) {
             unreadable.push(folder.clone());
         }
     }
-    paths.extend(extra);
+    let listed = paths.len();
+    paths.extend(extra.iter().cloned());
     if stopped() {
         return;
     }
@@ -128,29 +145,63 @@ fn run(
     let mut index = load_index();
     let mut seen = HashSet::new();
     let mut files: Vec<Found> = Vec::new();
-    for path in paths {
-        let Ok(meta) = fs::metadata(&path) else { continue };
+    let mut here: HashMap<PathBuf, Seen> = HashMap::new();
+    for (i, path) in paths.into_iter().enumerate() {
+        let Some((file, known)) = look_at(&table, &path) else { continue };
         if !seen.insert(path.clone()) {
             continue;
         }
-        const DATALESS: u32 = 0x4000_0000;
-        let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
-        let mut file = Found {
-            size: meta.len(),
-            modified: modified.map_or(0, |d| d.as_secs()),
-            offline: meta.st_flags() & DATALESS != 0,
-            details: None,
-            path,
-        };
+        if let Some(known) = known {
+            here.insert(path, Seen { known, listed: i < listed });
+        }
+        files.push(file);
+    }
+
+    let mut search = table.find_files(&here);
+    let moves = search.moves.and(std::mem::take(&mut moved_folders.moves));
+    if !moves.is_empty() {
+        files.retain(|f| !moves.respells(&f.path));
+        here.retain(|p, _| !moves.respells(p));
+        seen.retain(|p| !moves.respells(p));
+        for path in extra.iter().filter_map(|p| moves.to(p)) {
+            if !seen.contains(&path)
+                && let Some((file, known)) = look_at(&table, &path)
+            {
+                here.extend(known.map(|known| (path.clone(), Seen { known, listed: true })));
+                seen.insert(path);
+                files.push(file);
+            }
+        }
+        let moves = Arc::new(moves);
+        repath_own_files(&mut index, &moves);
+        bring(Arc::clone(&moves));
+        save_index(&index);
+        send(Update::Moved(Arc::clone(&moves)));
+        search.moves = Arc::unwrap_or_clone(moves);
+    }
+    for search in [&search, &moved_folders] {
+        table.follow(search);
+    }
+    for (path, seen) in &here {
+        table.note(path.clone(), seen.known);
+    }
+    let places = crate::reading_state::places().into_iter().map(|p| p.0);
+    let recent = crate::recent::listed().into_iter().map(|r| r.path);
+    table.note_others(&here, &[&search, &moved_folders], folders.into_iter().chain(places).chain(recent).collect());
+    table.save();
+    drop(table);
+
+    for file in &mut files {
         if let Some(known) = index.get(&file.path)
             && (known.size, known.modified) == (file.size, file.modified)
         {
             file.details.clone_from(&known.details);
         }
-        files.push(file);
     }
-    // Forget files that are gone, unless their whole folder is only out of reach for now.
-    index.retain(|p, _| seen.contains(p) || unreadable.iter().any(|f| p.starts_with(f)));
+    // Forget files that are gone, unless they are only out of reach for now.
+    index.retain(|p, _| {
+        seen.contains(p) || search.out_of_reach.contains(p) || unreadable.iter().any(|f| p.starts_with(f))
+    });
     tidy_covers(&index);
     library_text::tidy(index.keys());
     send(Update::Listing { files: files.clone(), unreadable });
@@ -194,6 +245,37 @@ fn run(
     if !stopped() {
         send(Update::Done);
     }
+}
+
+/// A PDF as it is now, and what tells it from others.
+fn look_at(table: &Table, path: &Path) -> Option<(Found, Option<moved::Known>)> {
+    const DATALESS: u32 = 0x4000_0000;
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
+    let file = Found {
+        path: path.to_path_buf(),
+        size: meta.len(),
+        modified: modified.map_or(0, |d| d.as_secs()),
+        offline: meta.st_flags() & DATALESS != 0,
+        details: None,
+    };
+    Some((file, moved::Known::new(&table.volumes, &meta)))
+}
+
+/// Bring along what was read of files that were moved, before it is forgotten.
+fn repath_own_files(index: &mut HashMap<PathBuf, Found>, moves: &Moves) {
+    repath_index(index, moves);
+    if let Some(dir) = covers_dir() {
+        moves.rename_kept(&dir, "jpg", true);
+    }
+    library_text::repath(moves);
+}
+
+fn repath_index(index: &mut HashMap<PathBuf, Found>, moves: &Moves) {
+    let moving: Vec<_> = index.keys().filter_map(|p| Some((p.clone(), moves.to(p)?))).collect();
+    let taken: Vec<_> = moving.into_iter().filter_map(|(old, new)| Some((new, index.remove(&old)?))).collect();
+    // What was read of the file itself is right, and not what was read of one before it.
+    index.extend(taken.into_iter().map(|(new, f)| (new.clone(), Found { path: new, ..f })));
 }
 
 /// Read the words in every PDF that is new or changed, and after that those in scanned pages,
@@ -277,6 +359,10 @@ fn wait_for_newer(stopped: &dyn Fn() -> bool) {
 /// found right away.
 pub fn read_again(engine: PdfiumEngine, path: PathBuf) {
     let read = move || {
+        if let Some(support) = support_dir() {
+            // Saving put another file in its place.
+            moved::note_in(&support, &path);
+        }
         if !load_index().contains_key(&path) {
             return;
         }
@@ -458,5 +544,102 @@ mod tests {
             }),
         };
         assert_eq!(parse_row(&row(&file).unwrap()), Some(file));
+    }
+
+    #[test]
+    fn details_go_along_with_a_moved_file() {
+        let file = |path: &str, size| Found { path: path.into(), size, modified: 1, offline: false, details: None };
+        let mut index: HashMap<PathBuf, Found> =
+            [file("/a", 1), file("/b", 2), file("/c", 3)].into_iter().map(|f| (f.path.clone(), f)).collect();
+        repath_index(&mut index, &Moves::one("/a".into(), "/b".into()));
+        assert_eq!(index.len(), 2);
+        assert_eq!(index[Path::new("/b")], file("/b", 1), "the file that is there now");
+    }
+
+    /// Runs whole scans in a home folder of its own, which has to be given to the built test:
+    /// `HOME=$(mktemp -d) OXIE_PDFIUM_PATH=… target/debug/…/oxie-… --ignored whole_scan`
+    #[test]
+    #[ignore]
+    fn a_whole_scan_follows_moved_files() {
+        use crate::library::{self, GroupKind};
+        use crate::{links, reading_state, recent, references};
+        let home = fs::canonicalize(std::env::var_os("HOME").unwrap()).unwrap();
+        assert!(home.starts_with(fs::canonicalize(std::env::temp_dir()).unwrap()), "never the real one");
+        // Keeps the notes of this test out of Spotlight. It is forgotten when the test ends.
+        let off = objc2_foundation::NSDictionary::from_slices(
+            &[&*objc2_foundation::NSString::from_str("NotesNotInSpotlight")],
+            &[objc2_foundation::NSNumber::new_bool(true).as_ref() as &objc2::runtime::AnyObject],
+        );
+        unsafe { objc2_foundation::NSUserDefaults::standardUserDefaults().registerDefaults(&off) };
+
+        let engine = PdfiumEngine::load_default().unwrap();
+        let papers = home.join("Papers");
+        fs::create_dir_all(papers.join("Sub")).unwrap();
+        let page = oxie_core::DocumentCommand::InsertBlankPage { at_index: 0, size: oxie_core::PageSize::new(300.0, 400.0) };
+        let (a, b) = (papers.join("a.pdf"), papers.join("Sub/b.pdf"));
+        engine.create_file(&page, &a).unwrap();
+        engine.create_file(&page, &b).unwrap();
+
+        // Gives the paths in the listing, whether anything had moved, and how many were read.
+        let scan = || {
+            let folders = library::read(|l| l.folders.clone());
+            let members = library::read(|l| l.groups.iter().flat_map(|g| g.members.clone()).collect());
+            let updates = std::cell::RefCell::new(Vec::new());
+            // The library of this test belongs to its thread.
+            run(&engine, folders, members, &|m| moved::apply(&m), &|u| updates.borrow_mut().push(u), &|| false);
+            let (mut listing, mut moved, mut read) = (Vec::new(), false, 0);
+            for update in updates.take() {
+                match update {
+                    Update::Moved(_) => moved = true,
+                    Update::Listing { files, .. } => listing = files.into_iter().map(|f| f.path).collect(),
+                    Update::Details(d) => read += d.len(),
+                    Update::Words { unread, .. } => read += unread,
+                    Update::Done => {}
+                }
+            }
+            listing.sort();
+            (listing, moved, read)
+        };
+        library::edit(|l| {
+            l.add_folder(&papers);
+            l.add_group("G", GroupKind::Collection, &[a.clone(), b.clone()]);
+            l.titles.insert(a.clone(), "My title".into());
+        });
+        reading_state::save_doc_state(&a, &reading_state::SavedDocState { last_page: 4, ..Default::default() });
+        recent::record_recent(&a);
+        references::keep(vec![(a.clone(), oxie_core::citation::Reference { title: "Cited".into(), ..Default::default() })]);
+        let link = links::parse(&links::make(&a, PageIndex::new(0), None)).unwrap();
+        let (listing, moved, read) = scan();
+        assert_eq!((listing, moved), (vec![b.clone(), a.clone()], false));
+        assert!(read >= 2);
+        assert!(!scan().1);
+
+        // Renamed while Oxie was not looking, and its folder too.
+        let work = home.join("Work");
+        let (a2, b2) = (work.join("renamed.pdf"), work.join("Sub/b.pdf"));
+        fs::rename(&a, papers.join("renamed.pdf")).unwrap();
+        fs::rename(&papers, &work).unwrap();
+        let (listing, moved, read) = scan();
+        assert_eq!((listing, moved, read), (vec![b2.clone(), a2.clone()], true, 0), "nothing is read again");
+        library::read(|l| {
+            assert_eq!(l.folders, std::slice::from_ref(&work));
+            assert_eq!(l.groups[0].members, [a2.clone(), b2.clone()]);
+            assert_eq!(l.titles.get(&a2).unwrap(), "My title");
+        });
+        assert_eq!(reading_state::load_doc_state(&a2).unwrap().last_page, 4);
+        assert_eq!(references::known(&a2).unwrap().title, "Cited");
+        assert_eq!(recent::listed()[0].path, a2);
+        assert_eq!(links::find(&link), Some(a2.clone()));
+        assert!(cover_path(&a2).unwrap().exists() && !cover_path(&a).unwrap().exists());
+        assert_eq!(scan(), (vec![b2, a2.clone()], false, 0), "found once");
+
+        // Moved out of the library, but in a group.
+        let a3 = home.join("Desk.pdf");
+        fs::rename(&a2, &a3).unwrap();
+        crate::moved::follow_opened(&a3);
+        assert_eq!(reading_state::load_doc_state(&a3).unwrap().last_page, 4);
+        let (listing, moved, read) = scan();
+        assert!(listing.contains(&a3) && listing.len() == 2 && moved && read == 0);
+        assert!(library::read(|l| l.files.contains(&a3)));
     }
 }
