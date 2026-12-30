@@ -8,19 +8,19 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSCursor, NSDragOperation, NSDraggingDestination,
+    NSBezierPath, NSColor, NSCursor, NSForegroundColorAttributeName, NSStringDrawing, NSDragOperation, NSDraggingDestination,
     NSDraggingInfo, NSEvent, NSEventModifierFlags, NSGraphicsContext, NSImage, NSPasteboard, NSPasteboardTypeFileURL,
     NSPasteboardTypePNG, NSPasteboardTypeString, NSPasteboardTypeTIFF, NSTextDelegate, NSTextView, NSTextViewDelegate,
     NSView,
 };
 use objc2_core_graphics::CGContext;
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSAttributedString, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
+    MainThreadMarker, NSArray, NSAttributedString, NSDictionary, NSNotification, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
-use oxie_core::design::{Design, Item, Part, TextAlign, Tone, snap};
+use oxie_core::design::{Design, Item, Part, Tone, bounds, snap};
 use oxie_core::ControlAction;
 
-use crate::design_draw::{Pictures, attributes, draw_page, fit_texts, rect, title_frame};
+use crate::design_draw::{Pictures, attributes, draw_ghost, draw_page, fit_texts, rect, title_frame, whole_picture};
 use crate::design_store;
 
 /// Space around the page when all of it is shown.
@@ -33,18 +33,25 @@ const MAX_UNDO: usize = 200;
 pub enum Changed {
     Selection,
     Design,
+    /// The design, by a control that is still being used.
+    Along,
 }
 
 /// A design being worked on.
 pub struct Desk {
     pub design: RefCell<Design>,
     pub page: Cell<usize>,
-    pub selected: Cell<Option<usize>>,
+    /// In the order in which they lie on the page.
+    chosen: RefCell<Vec<usize>>,
+    /// Changes to a text go to all that look like it.
+    pub alike: Cell<bool>,
     /// Shows it as it will be, without letting it be changed.
     pub preview: Cell<bool>,
     pub pictures: Pictures,
     undo: RefCell<Vec<Design>>,
     redo: RefCell<Vec<Design>>,
+    /// What the last step was about, if more of the same belongs to it.
+    along: Cell<Option<usize>>,
     told: Box<dyn Fn(Changed)>,
 }
 
@@ -54,11 +61,13 @@ impl Desk {
         Self {
             design: RefCell::new(design),
             page: Cell::new(0),
-            selected: Cell::new(None),
+            chosen: RefCell::default(),
+            alike: Cell::new(false),
             preview: Cell::new(false),
             pictures: Pictures::in_folder(folder),
             undo: RefCell::default(),
             redo: RefCell::default(),
+            along: Cell::new(None),
             told,
         }
     }
@@ -74,11 +83,46 @@ impl Desk {
         self.finish(before);
     }
 
+    /// Change something that is being dragged along, like a color. All of it is one step.
+    pub fn edit_along(&self, what: usize, change: impl FnOnce(&mut Design)) {
+        if self.along.get() != Some(what) {
+            self.remember(self.design.borrow().clone());
+            self.along.set(Some(what));
+        }
+        change(&mut self.design.borrow_mut());
+        (self.told)(Changed::Along);
+    }
+
     pub fn edit_item(&self, change: impl FnOnce(&mut Item)) {
-        if let Some(i) = self.selected.get() {
+        if let Some(i) = self.selected() {
             let page = self.page.get();
             self.edit(|d| change(&mut d.pages[page].items[i]));
         }
+    }
+
+    /// Change how the selected item looks, and also those that look the same if that is wanted.
+    pub fn edit_look(&self, change: impl Fn(&mut Item)) {
+        let Some(i) = self.selected() else { return };
+        let page = self.page.get();
+        let mut all = if self.alike.get() { self.design.borrow().alike(page, i) } else { Vec::new() };
+        if all.is_empty() {
+            all.push((page, i));
+        }
+        self.edit(|d| all.iter().for_each(|(p, i)| change(&mut d.pages[*p].items[*i])));
+    }
+
+    /// Change the place of what is selected, except what is locked.
+    fn move_chosen(&self, x: f64, y: f64) {
+        let (page, chosen) = (self.page.get(), self.chosen());
+        self.edit(|d| {
+            for i in chosen {
+                let item = &mut d.pages[page].items[i];
+                if !item.locked {
+                    item.x += x;
+                    item.y += y;
+                }
+            }
+        });
     }
 
     /// The design was changed from `before`.
@@ -87,14 +131,19 @@ impl Desk {
         if *self.design.borrow() == before {
             return;
         }
+        self.remember(before);
+        self.settle();
+    }
+
+    /// A step that can be undone starts at `before`.
+    fn remember(&self, before: Design) {
         let mut undo = self.undo.borrow_mut();
         undo.push(before);
         if undo.len() > MAX_UNDO {
             undo.remove(0);
         }
-        drop(undo);
+        self.along.set(None);
         self.redo.borrow_mut().clear();
-        self.settle();
     }
 
     /// Keep the page and the selection on what is there.
@@ -106,7 +155,7 @@ impl Desk {
             (d.pages.len(), d.pages[page].items.len())
         };
         debug_assert!(pages > 0);
-        self.selected.set(self.selected.get().filter(|i| *i < items));
+        self.chosen.borrow_mut().retain(|i| *i < items);
         (self.told)(Changed::Design);
     }
 
@@ -118,6 +167,7 @@ impl Desk {
         let Some(design) = from.borrow_mut().pop() else { return };
         let now = self.design.replace(design);
         to.borrow_mut().push(now);
+        self.along.set(None);
         self.settle();
     }
 
@@ -129,27 +179,71 @@ impl Desk {
         self.go(&self.redo, &self.undo);
     }
 
+    pub fn chosen(&self) -> Vec<usize> {
+        self.chosen.borrow().clone()
+    }
+
+    /// The selected item, if there is only one.
+    pub fn selected(&self) -> Option<usize> {
+        if let [one] = self.chosen.borrow()[..] { Some(one) } else { None }
+    }
+
+    /// Select without telling anyone, because more is about to change.
+    pub fn put(&self, item: Option<usize>) {
+        self.chosen.replace(item.into_iter().collect());
+        self.alike.set(false);
+        self.along.set(None);
+    }
+
     pub fn select(&self, item: Option<usize>) {
-        if self.selected.replace(item) != item {
+        self.choose(item.into_iter().collect());
+    }
+
+    pub fn choose(&self, mut items: Vec<usize>) {
+        items.sort_unstable();
+        items.dedup();
+        if self.chosen() != items {
+            self.put(None);
+            self.chosen.replace(items);
             (self.told)(Changed::Selection);
         }
     }
 
+    /// Go to an item, wherever it is.
+    pub fn go_to(&self, (page, item): (usize, usize)) {
+        self.page.set(page);
+        self.put(Some(item));
+        (self.told)(Changed::Selection);
+    }
+
     pub fn show_page(&self, page: usize) {
         self.page.set(page);
-        self.selected.set(None);
+        self.put(None);
         (self.told)(Changed::Selection);
     }
 
     pub fn item(&self) -> Option<Item> {
-        self.design.borrow().pages[self.page.get()].items.get(self.selected.get()?).cloned()
+        self.design.borrow().pages[self.page.get()].items.get(self.selected()?).cloned()
+    }
+
+    /// Copies of what is selected.
+    fn chosen_items(&self) -> Vec<Item> {
+        let d = self.design.borrow();
+        let items = &d.pages[self.page.get()].items;
+        self.chosen.borrow().iter().filter_map(|i| items.get(*i).cloned()).collect()
     }
 
     /// Put `item` on the page and select it.
     pub fn add(&self, item: Item) {
+        self.add_all(vec![item]);
+    }
+
+    fn add_all(&self, items: Vec<Item>) {
         let page = self.page.get();
-        self.selected.set(Some(self.design.borrow().pages[page].items.len()));
-        self.edit(|d| d.pages[page].items.push(item));
+        let start = self.design.borrow().pages[page].items.len();
+        self.put(None);
+        self.chosen.replace((start..start + items.len()).collect());
+        self.edit(|d| drop(d.add_items(page, items)));
     }
 
     /// Put one in the middle of the page.
@@ -158,40 +252,55 @@ impl Desk {
             let d = self.design.borrow();
             ((d.width - w) * 0.5, (d.height - h) * 0.5)
         };
-        self.add(Item { x, y, w, h, part });
+        self.add(Item::new(x, y, w, h, part));
     }
 
+    /// Remove what is selected, except what is locked.
     pub fn delete(&self) {
-        if let Some(i) = self.selected.take() {
-            let page = self.page.get();
-            self.edit(|d| drop(d.pages[page].items.remove(i)));
-        }
-    }
-
-    /// Bring the selected one forward or send it back, by one or all the way.
-    pub fn arrange(&self, forward: bool, all: bool) {
-        let Some(i) = self.selected.get() else { return };
-        let page = self.page.get();
-        let last = self.design.borrow().pages[page].items.len() - 1;
-        let to = match (forward, all) {
-            (true, true) => last,
-            (false, true) => 0,
-            (true, false) => (i + 1).min(last),
-            (false, false) => i.saturating_sub(1),
-        };
-        self.selected.set(Some(to));
+        let (page, chosen) = (self.page.get(), self.chosen());
+        self.put(None);
         self.edit(|d| {
             let items = &mut d.pages[page].items;
-            let item = items.remove(i);
-            items.insert(to, item);
+            for i in chosen.into_iter().rev() {
+                if !items[i].locked {
+                    items.remove(i);
+                }
+            }
         });
+    }
+
+    /// Bring what is selected forward or send it back, by one or all the way.
+    pub fn arrange(&self, forward: bool, all: bool) {
+        let (page, chosen) = (self.page.get(), self.chosen());
+        let Some(&first) = chosen.first() else { return };
+        let rest = self.design.borrow().pages[page].items.len() - chosen.len();
+        let to = match (forward, all) {
+            (true, true) => rest,
+            (false, true) => 0,
+            (true, false) => (first + 1).min(rest),
+            (false, false) => first.saturating_sub(1),
+        };
+        self.chosen.replace((to..to + chosen.len()).collect());
+        self.edit(|d| {
+            let items = &mut d.pages[page].items;
+            let mut moved: Vec<_> = chosen.into_iter().rev().map(|i| items.remove(i)).collect();
+            moved.reverse();
+            items.splice(to..to, moved);
+        });
+    }
+
+    pub fn group(&self, together: bool) {
+        let (page, chosen) = (self.page.get(), self.chosen());
+        if !chosen.is_empty() {
+            self.edit(|d| d.group(page, &chosen, together));
+        }
     }
 
     /// Put a picture into the selected frame, or else on the page.
     pub fn use_picture(&self, image: &NSImage, at: Option<(f64, f64)>) -> bool {
         let Some((name, size)) = design_store::add_picture(&self.folder(), image) else { return false };
         if matches!(self.item(), Some(Item { part: Part::Picture { .. }, .. })) {
-            self.edit_item(|i| i.part = Part::Picture { file: Some(name), sample: 0 });
+            self.edit_item(|i| i.part = Part::picture(Some(name), 0));
             return true;
         }
         let (width, height) = {
@@ -201,7 +310,7 @@ impl Desk {
         let k = (width * 0.4 / size.width).min(height * 0.5 / size.height);
         let (w, h) = (size.width * k, size.height * k);
         let (cx, cy) = at.unwrap_or((width * 0.5, height * 0.5));
-        self.add(Item { x: cx - w * 0.5, y: cy - h * 0.5, w, h, part: Part::Picture { file: Some(name), sample: 0 } });
+        self.add(Item::new(cx - w * 0.5, cy - h * 0.5, w, h, Part::picture(Some(name), 0)));
         true
     }
 }
@@ -211,17 +320,25 @@ type Edges = [bool; 4];
 
 struct Drag {
     from: NSPoint,
-    /// The design and the item as they were.
+    /// The design as it was, once something has moved.
     before: Option<Design>,
-    item: Item,
-    /// Sizes it, or else moves it.
-    edges: Option<Edges>,
-    fixed: bool,
+    what: Held,
+}
+
+/// What is dragged, with the items as they were.
+enum Held {
+    /// Without a drag, only what was clicked is selected in the end.
+    Items(Vec<(usize, Item)>, Vec<usize>),
+    Edges(Item, Edges),
+    /// A picture within its frame.
+    Inside(Item),
+    /// Nothing: this selects what is in the area, which ends here on the page.
+    Area(NSPoint),
 }
 
 thread_local! {
     /// What was copied last, and the state of the clipboard then.
-    static COPIED: RefCell<Option<(Item, PathBuf, isize)>> = const { RefCell::new(None) };
+    static COPIED: RefCell<Option<(Vec<Item>, PathBuf, isize)>> = const { RefCell::new(None) };
 }
 
 pub struct CanvasIvars {
@@ -231,6 +348,8 @@ pub struct CanvasIvars {
     pan: Cell<NSPoint>,
     drag: RefCell<Option<Drag>>,
     lines: Cell<(Option<f64>, Option<f64>)>,
+    /// The picture that is being moved within its frame.
+    inside: Cell<Option<usize>>,
     editor: RefCell<Option<(usize, Retained<NSTextView>)>>,
     on_replace: Box<dyn Fn()>,
 }
@@ -331,9 +450,12 @@ define_class!(
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _e: &NSEvent) {
             self.ivars().lines.set((None, None));
-            let drag = self.ivars().drag.take();
-            if let (Some(desk), Some(before)) = (self.desk(), drag.and_then(|d| d.before)) {
-                desk.finish(before);
+            if let (Some(desk), Some(drag)) = (self.desk(), self.ivars().drag.take()) {
+                match (drag.before, drag.what) {
+                    (Some(before), _) => desk.finish(before),
+                    (None, Held::Items(_, clicked)) => desk.choose(clicked),
+                    _ => {}
+                }
             }
             self.setNeedsDisplay(true);
         }
@@ -347,13 +469,18 @@ define_class!(
 
         #[unsafe(method(performKeyEquivalent:))]
         fn key_equivalent(&self, e: &NSEvent) -> bool {
-            let only_command = e.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
-            let is_ours = self.has_focus() && only_command == NSEventModifierFlags::Command && self.may_change();
-            let is_d = is_ours && e.charactersIgnoringModifiers().is_some_and(|c| c.to_string() == "d");
-            if is_d {
-                self.duplicate();
+            let flags = e.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+            let shift = flags.contains(NSEventModifierFlags::Shift);
+            let is_ours = self.has_focus()
+                && self.may_change()
+                && (flags - NSEventModifierFlags::Shift) == NSEventModifierFlags::Command;
+            let key = e.charactersIgnoringModifiers().map(|c| c.to_string().to_lowercase()).unwrap_or_default();
+            match (key.as_str(), self.desk()) {
+                ("d", _) if is_ours && !shift => self.duplicate(),
+                ("g", Some(desk)) if is_ours => desk.group(!shift),
+                _ => return unsafe { msg_send![super(self), performKeyEquivalent: e] },
             }
-            is_d || unsafe { msg_send![super(self), performKeyEquivalent: e] }
+            true
         }
 
         #[unsafe(method(magnifyWithEvent:))]
@@ -413,6 +540,16 @@ define_class!(
             }
         }
 
+        #[unsafe(method(selectAllText:))]
+        fn select_all(&self, _s: Option<&AnyObject>) {
+            if let Some(tv) = self.editor_view() {
+                unsafe { tv.selectAll(None) };
+            } else if let Some(desk) = self.desk().filter(|_| self.may_change()) {
+                let count = desk.design.borrow().pages[desk.page.get()].items.len();
+                desk.choose((0..count).collect());
+            }
+        }
+
         #[unsafe(method(cut:))]
         fn cut(&self, _s: Option<&AnyObject>) {
             if self.may_change() && self.copy_item()
@@ -437,7 +574,7 @@ pub fn picture_on(board: &NSPasteboard) -> Option<Retained<NSImage>> {
 }
 
 pub fn text_part(text: &str, tone: Tone) -> Part {
-    Part::Text { text: text.into(), size: 16.0, heading: false, align: TextAlign::Left, tone }
+    Part::text(text, 16.0, false, tone)
 }
 
 impl Canvas {
@@ -448,6 +585,7 @@ impl Canvas {
             pan: Cell::new(NSPoint::ZERO),
             drag: RefCell::default(),
             lines: Cell::new((None, None)),
+            inside: Cell::new(None),
             editor: RefCell::default(),
             on_replace,
         });
@@ -472,6 +610,10 @@ impl Canvas {
     }
 
     pub fn refresh(&self) {
+        // Selecting something else ends moving a picture in its frame.
+        if self.ivars().inside.get().is_some() && self.desk().and_then(|d| d.selected()) != self.ivars().inside.get() {
+            self.ivars().inside.set(None);
+        }
         self.setNeedsDisplay(true);
         if let Some(w) = self.window() {
             w.invalidateCursorRectsForView(self);
@@ -553,13 +695,13 @@ impl Canvas {
     /// Where the selected item can be taken hold of, and what that moves.
     fn handles(&self) -> Vec<(NSPoint, Edges)> {
         let Some(item) = self.desk().filter(|d| !d.preview.get()).and_then(|d| d.item()) else { return Vec::new() };
-        if self.ivars().editor.borrow().is_some() {
+        if self.ivars().editor.borrow().is_some() || self.ivars().inside.get().is_some() || item.locked {
             return Vec::new();
         }
         let r = self.on_screen(rect(item.x, item.y, item.w, item.h));
         let (l, t, b) = (r.origin.x, r.origin.y, r.origin.y + r.size.height);
         let (e, m) = (l + r.size.width, (t + b) * 0.5);
-        if matches!(item.part, Part::Text { .. }) {
+        if item.has_own_height() {
             // It is as tall as its words.
             return vec![
                 (NSPoint::new(l, m), [true, false, false, false]),
@@ -587,6 +729,9 @@ impl Canvas {
         CGContext::translate_ctm(Some(&cg), o.x, o.y);
         CGContext::scale_ctm(Some(&cg), k, k);
         draw_page(&d, page, &desk.pictures, typing);
+        if let Some(item) = self.ivars().inside.get().and_then(|i| d.pages[page].items.get(i)) {
+            draw_ghost(&d, item, &desk.pictures);
+        }
         NSGraphicsContext::restoreGraphicsState_class();
         if desk.preview.get() {
             return;
@@ -604,7 +749,7 @@ impl Canvas {
         };
         let (right, bottom) = (o.x + d.width * k, o.y + d.height * k);
         NSColor::systemGrayColor().setStroke();
-        for fold in &d.folds {
+        for fold in d.folds_on(page) {
             let x = (o.x + fold * k).round() + 0.5;
             stroke(x, o.y - 10.0, x, bottom + 10.0, true);
         }
@@ -616,17 +761,36 @@ impl Canvas {
         if let Some(y) = down {
             stroke(o.x, o.y + y * k, right, o.y + y * k, false);
         }
-        let Some(item) = desk.selected.get().and_then(|i| d.pages[page].items.get(i)) else { return };
-        let r = self.on_screen(rect(item.x, item.y, item.w, item.h));
+        let is_empty = |i: &&Item| matches!(i.part, Part::Contents { .. }) && d.contents(page).is_empty();
+        for item in d.pages[page].items.iter().filter(is_empty) {
+            let text = NSString::from_str("Headings of the other pages show up here");
+            let r = self.on_screen(rect(item.x, item.y, item.w, item.h));
+            let look = NSDictionary::from_slices(
+                // SAFETY: A constant of AppKit.
+                &[unsafe { NSForegroundColorAttributeName }],
+                &[&*NSColor::systemGrayColor() as &AnyObject],
+            );
+            // SAFETY: The color is what this attribute has to be.
+            unsafe { text.drawInRect_withAttributes(r, Some(&look)) };
+        }
         NSColor::controlAccentColor().setStroke();
-        let border = NSBezierPath::bezierPathWithRect(rect(
-            r.origin.x - 1.0,
-            r.origin.y - 1.0,
-            r.size.width + 2.0,
-            r.size.height + 2.0,
-        ));
-        border.setLineWidth(1.5);
-        border.stroke();
+        if let Some(Drag { from, what: Held::Area(to), .. }) = &*self.ivars().drag.borrow() {
+            let area = self.on_screen(area(self.on_page(*from), *to));
+            NSColor::controlAccentColor().colorWithAlphaComponent(0.12).setFill();
+            NSBezierPath::fillRect(area);
+            NSBezierPath::bezierPathWithRect(area).stroke();
+        }
+        for item in desk.chosen.borrow().iter().filter_map(|i| d.pages[page].items.get(*i)) {
+            let r = self.on_screen(rect(item.x, item.y, item.w, item.h));
+            let border = NSBezierPath::bezierPathWithRect(rect(
+                r.origin.x - 1.0,
+                r.origin.y - 1.0,
+                r.size.width + 2.0,
+                r.size.height + 2.0,
+            ));
+            border.setLineWidth(1.5);
+            border.stroke();
+        }
         for (p, _) in self.handles() {
             let dot = NSBezierPath::bezierPathWithOvalInRect(rect(p.x - 4.5, p.y - 4.5, 9.0, 9.0));
             NSColor::whiteColor().setFill();
@@ -641,31 +805,70 @@ impl Canvas {
         self.take_focus();
         let Some(desk) = self.desk().filter(|_| self.may_change()) else { return };
         let from = self.convertPoint_fromView(e.locationInWindow(), None);
-        let grab = |item, edges, fixed| Some(Drag { from, before: None, item, edges, fixed });
+        let grab = |what| drop(self.ivars().drag.replace(Some(Drag { from, before: None, what })));
         let near = |p: NSPoint| (p.x - from.x).abs() <= NEAR + 2.0 && (p.y - from.y).abs() <= NEAR + 2.0;
         if e.clickCount() == 1
             && let Some((_, edges)) = self.handles().into_iter().find(|(p, _)| near(*p))
             && let Some(item) = desk.item()
         {
-            self.ivars().drag.replace(grab(item, Some(edges), false));
-            return;
+            return grab(Held::Edges(item, edges));
         }
         let p = self.on_page(from);
-        let hit = desk.design.borrow().item_at(desk.page.get(), p.x, p.y, NEAR / self.place().0);
-        let was = desk.selected.get();
-        desk.select(hit);
-        let Some(item) = desk.item() else { return };
-        if e.clickCount() == 2 {
-            if item.words().is_some() {
-                self.type_in();
-            } else if matches!(item.part, Part::Picture { .. }) {
-                (self.ivars().on_replace)();
+        let page = desk.page.get();
+        let hit = desk.design.borrow().item_at(page, p.x, p.y, NEAR / self.place().0);
+        if self.ivars().inside.get().is_some() {
+            if let Some(item) = desk.item().filter(|_| hit == self.ivars().inside.get()) {
+                return grab(Held::Inside(item));
             }
+            self.ivars().inside.set(None);
+        }
+        let Some(hit) = hit else {
+            desk.select(None);
+            return grab(Held::Area(p));
+        };
+        let was = desk.chosen();
+        let unit = desk.design.borrow().group_of(page, hit);
+        if e.modifierFlags().contains(NSEventModifierFlags::Shift) {
+            let (mut all, had) = (was.clone(), was.contains(&hit));
+            all.retain(|i| !unit.contains(i));
+            if !had {
+                all.extend(unit);
+            }
+            return desk.choose(all);
+        }
+        if e.clickCount() == 2 {
+            // This one, also if it is in a group.
+            desk.select(Some(hit));
+            self.open_item();
             return;
         }
-        // Taking hold of a background is mostly a mistake, unless it was chosen before.
-        let fixed = was != hit && desk.design.borrow().is_backdrop(&item);
-        self.ivars().drag.replace(grab(item, None, fixed));
+        let had = was.contains(&hit);
+        if !had {
+            desk.choose(unit.clone());
+        }
+        let items: Vec<_> = {
+            let d = desk.design.borrow();
+            let items = &d.pages[page].items;
+            // Taking hold of a background is mostly a mistake, unless it was chosen before.
+            if items[hit].locked || (!had && d.is_backdrop(&items[hit])) {
+                return grab(Held::Area(p));
+            }
+            desk.chosen().into_iter().filter(|i| !items[*i].locked).map(|i| (i, items[i].clone())).collect()
+        };
+        grab(Held::Items(items, unit));
+    }
+
+    /// Type in the selected item, or move its picture within the frame.
+    fn open_item(&self) {
+        let Some((desk, item)) = self.desk().and_then(|d| Some((d.clone(), d.item()?))) else { return };
+        match &item.part {
+            Part::Picture { file: Some(_), .. } => {
+                self.ivars().inside.set(desk.selected());
+                self.refresh();
+            }
+            Part::Picture { .. } => (self.ivars().on_replace)(),
+            _ => self.type_in(),
+        }
     }
 
     fn pull(&self, e: &NSEvent) {
@@ -673,64 +876,112 @@ impl Canvas {
         let to = self.convertPoint_fromView(e.locationInWindow(), None);
         let (page, k) = (desk.page.get(), self.place().0);
         let mut held = self.ivars().drag.borrow_mut();
-        let Some(drag) = held.as_mut().filter(|d| !d.fixed) else { return };
+        let Some(drag) = held.as_mut() else { return };
         let (dx, dy) = (to.x - drag.from.x, to.y - drag.from.y);
         let flags = e.modifierFlags();
+        if let Held::Area(end) = &mut drag.what {
+            *end = self.on_page(to);
+            let r = area(self.on_page(drag.from), *end);
+            // Telling others makes the canvas look at this again.
+            drop(held);
+            self.choose_in(&desk, r);
+            self.refresh();
+            return;
+        }
         if drag.before.is_none() {
             if dx.hypot(dy) < 3.0 {
                 return;
             }
             drag.before = Some(desk.design.borrow().clone());
-            if drag.edges.is_none() && flags.contains(NSEventModifierFlags::Option) {
-                // Leave one where it was, and move a copy.
-                let mut d = desk.design.borrow_mut();
-                d.pages[page].items.push(drag.item.clone());
-                desk.selected.set(Some(d.pages[page].items.len() - 1));
+            if let Held::Items(items, _) = &mut drag.what
+                && flags.contains(NSEventModifierFlags::Option)
+            {
+                // Leave those where they were, and move copies.
+                let copies = items.iter().map(|i| i.1.clone()).collect();
+                let places = desk.design.borrow_mut().add_items(page, copies);
+                desk.chosen.replace(places.clone());
+                let d = desk.design.borrow();
+                *items = places.into_iter().map(|i| (i, d.pages[page].items[i].clone())).collect();
             }
         }
-        let Some(i) = desk.selected.get() else { return };
         let (dx, dy) = (dx / k, dy / k);
         // Command lets go of the lines.
         let reach = if flags.contains(NSEventModifierFlags::Command) { -1.0 } else { NEAR / k };
-        let [xs, ys] = desk.design.borrow().guides(page, i);
-        let mut item = drag.item.clone();
-        let lines = if let Some(edges) = drag.edges {
-            size(&mut item, edges, (dx, dy), &xs, &ys, reach)
-        } else {
-            item.x += dx;
-            item.y += dy;
-            let x = snap(&xs, &[item.x, item.x + item.w * 0.5, item.x + item.w], reach);
-            let y = snap(&ys, &[item.y, item.y + item.h * 0.5, item.y + item.h], reach);
-            item.x += x.map_or(0.0, |s| s.0);
-            item.y += y.map_or(0.0, |s| s.0);
-            (x.map(|s| s.1), y.map(|s| s.1))
-        };
+        let [xs, ys] = desk.design.borrow().guides(page, &desk.chosen.borrow());
         let mut design = desk.design.borrow_mut();
-        let is_text = matches!(item.part, Part::Text { .. });
-        design.pages[page].items[i] = item;
-        if is_text && drag.edges.is_some() {
-            fit_texts(&mut design);
-        }
+        let lines = match &drag.what {
+            Held::Edges(item, edges) => {
+                let (Some(i), mut item) = (desk.selected(), item.clone()) else { return };
+                let lines = size(&mut item, *edges, (dx, dy), &xs, &ys, reach);
+                let own_height = item.has_own_height();
+                design.pages[page].items[i] = item;
+                if own_height {
+                    fit_texts(&mut design);
+                }
+                lines
+            }
+            Held::Items(items, _) => {
+                let Some([l, t, r, b]) = bounds(items.iter().map(|i| &i.1)) else { return };
+                let (l, t, r, b) = (l + dx, t + dy, r + dx, b + dy);
+                let x = snap(&xs, &[l, (l + r) * 0.5, r], reach);
+                let y = snap(&ys, &[t, (t + b) * 0.5, b], reach);
+                for (i, item) in items {
+                    let moved = &mut design.pages[page].items[*i];
+                    moved.x = item.x + dx + x.map_or(0.0, |s| s.0);
+                    moved.y = item.y + dy + y.map_or(0.0, |s| s.0);
+                }
+                (x.map(|s| s.1), y.map(|s| s.1))
+            }
+            Held::Inside(item) => {
+                let (Some(i), Some(all)) = (desk.selected(), whole_picture(item, &desk.pictures)) else { return };
+                if let (Part::Picture { focus: was, .. }, Part::Picture { focus, .. }) =
+                    (&item.part, &mut design.pages[page].items[i].part)
+                {
+                    // Only as far as there is more of it.
+                    let moved = |was: f64, by: f64, room: f64| {
+                        if room < -0.01 { (was + by / room).clamp(0.0, 1.0) } else { was }
+                    };
+                    *focus = [moved(was[0], dx, item.w - all.size.width), moved(was[1], dy, item.h - all.size.height)];
+                }
+                (None, None)
+            }
+            Held::Area(_) => return,
+        };
+        drop(design);
         self.ivars().lines.set(lines);
         self.refresh();
+    }
+
+    /// Select what touches an area, but not what lies behind it all.
+    fn choose_in(&self, desk: &Rc<Desk>, r: NSRect) {
+        let page = desk.page.get();
+        let mut chosen = Vec::new();
+        {
+            let d = desk.design.borrow();
+            for (i, item) in d.pages[page].items.iter().enumerate() {
+                let touches = item.x < r.origin.x + r.size.width
+                    && item.x + item.w > r.origin.x
+                    && item.y < r.origin.y + r.size.height
+                    && item.y + item.h > r.origin.y;
+                if touches && !item.locked && !d.is_backdrop(item) {
+                    chosen.extend(d.group_of(page, i));
+                }
+            }
+        }
+        desk.choose(chosen);
     }
 
     fn key(&self, e: &NSEvent) -> bool {
         let Some(desk) = self.desk().filter(|_| self.may_change()) else { return false };
         let by = if e.modifierFlags().contains(NSEventModifierFlags::Shift) { 10.0 } else { 1.0 };
-        let nudge = |x: f64, y: f64| {
-            desk.edit_item(|i| {
-                i.x += x;
-                i.y += y;
-            });
-        };
-        let has = desk.selected.get().is_some();
+        let nudge = |x: f64, y: f64| desk.move_chosen(x, y);
+        let has = !desk.chosen.borrow().is_empty();
         match e.keyCode() {
             48 => {
                 let count = desk.design.borrow().pages[desk.page.get()].items.len();
                 if count > 0 {
                     let back = by > 1.0;
-                    let next = desk.selected.get().map_or(if back { count - 1 } else { 0 }, |i| {
+                    let next = desk.chosen().last().copied().map_or(if back { count - 1 } else { 0 }, |i| {
                         (i + if back { count - 1 } else { 1 }) % count
                     });
                     desk.select(Some(next));
@@ -738,8 +989,9 @@ impl Canvas {
             }
             _ if !has => return false,
             51 | 117 => desk.delete(),
+            53 | 36 | 76 if self.ivars().inside.take().is_some() => self.refresh(),
             53 => desk.select(None),
-            36 | 76 => self.type_in(),
+            36 | 76 => self.open_item(),
             123 => nudge(-by, 0.0),
             124 => nudge(by, 0.0),
             125 => nudge(0.0, by),
@@ -763,20 +1015,24 @@ impl Canvas {
     }
 
     fn duplicate(&self) {
-        if let Some((desk, mut item)) = self.desk().and_then(|d| Some((d.clone(), d.item()?))) {
-            item.x += 12.0;
-            item.y += 12.0;
-            desk.add(item);
+        if let Some(desk) = self.desk() {
+            desk.add_all(set_off(desk.chosen_items()));
         }
     }
 
     fn copy_item(&self) -> bool {
-        let Some((desk, item)) = self.desk().and_then(|d| Some((d.clone(), d.item()?))) else { return false };
+        let Some(desk) = self.desk() else { return false };
+        let items = desk.chosen_items();
+        if items.is_empty() {
+            return false;
+        }
         let board = NSPasteboard::generalPasteboard();
         board.clearContents();
+        let words = items.iter().filter_map(Item::words).collect::<Vec<_>>().join("\n");
+        let words = if words.is_empty() { " " } else { &words };
         // SAFETY: A constant of AppKit.
-        board.setString_forType(&NSString::from_str(item.words().unwrap_or(" ")), unsafe { NSPasteboardTypeString });
-        COPIED.set(Some((item, desk.folder(), board.changeCount())));
+        board.setString_forType(&NSString::from_str(words), unsafe { NSPasteboardTypeString });
+        COPIED.set(Some((items, desk.folder(), board.changeCount())));
         true
     }
 
@@ -784,19 +1040,19 @@ impl Canvas {
         let Some(desk) = self.desk() else { return };
         let board = NSPasteboard::generalPasteboard();
         let ours = COPIED.with_borrow(|c| c.clone().filter(|c| c.2 == board.changeCount()));
-        if let Some((mut item, folder, _)) = ours {
-            // A picture of another design has to be copied from there.
-            if let Part::Picture { file: Some(file), .. } = &item.part
-                && folder != desk.folder()
-                && (std::fs::create_dir_all(desk.folder()).is_err()
-                    || std::fs::copy(folder.join(file), desk.folder().join(file)).is_err())
-            {
-                return;
+        if let Some((items, folder, _)) = ours {
+            for item in &items {
+                // A picture of another design has to be copied from there.
+                if let Part::Picture { file: Some(file), .. } = &item.part
+                    && folder != desk.folder()
+                    && (std::fs::create_dir_all(desk.folder()).is_err()
+                        || std::fs::copy(folder.join(file), desk.folder().join(file)).is_err())
+                {
+                    return;
+                }
             }
-            item.x += 12.0;
-            item.y += 12.0;
             // On another page a button that leads there would make little sense, but it is kept.
-            desk.add(item);
+            desk.add_all(set_off(items));
         } else if let Some(image) = picture_on(&board) {
             desk.use_picture(&image, None);
         } else if let Some(text) = board.stringForType(unsafe { NSPasteboardTypeString }) {
@@ -820,7 +1076,7 @@ impl Canvas {
     pub fn type_in(&self) {
         self.end_typing();
         let Some((desk, item)) = self.desk().and_then(|d| Some((d.clone(), d.item()?))) else { return };
-        let (Some(i), Some(words)) = (desk.selected.get(), item.words()) else { return };
+        let (Some(i), Some(words)) = (desk.selected(), item.words()) else { return };
         let d = desk.design.borrow();
         let k = self.place().0;
         let frame = match item.part {
@@ -833,6 +1089,7 @@ impl Canvas {
         tv.setDrawsBackground(false);
         tv.setRichText(false);
         tv.setAllowsUndo(true);
+        tv.setContinuousSpellCheckingEnabled(true);
         tv.setTextContainerInset(NSSize::ZERO);
         tv.setVerticallyResizable(true);
         tv.setHorizontallyResizable(false);
@@ -899,6 +1156,20 @@ impl Canvas {
     }
 }
 
+/// Copies go a little beside what they are copies of.
+fn set_off(mut items: Vec<Item>) -> Vec<Item> {
+    for item in &mut items {
+        item.x += 12.0;
+        item.y += 12.0;
+        item.locked = false;
+    }
+    items
+}
+
+fn area(a: NSPoint, b: NSPoint) -> NSRect {
+    rect(a.x.min(b.x), a.y.min(b.y), (a.x - b.x).abs(), (a.y - b.y).abs())
+}
+
 /// Move some edges of an item. Gives the lines that they are on now.
 fn size(
     item: &mut Item,
@@ -942,12 +1213,44 @@ mod tests {
 
     #[test]
     fn edges_move_alone_and_never_cross() {
-        let mut item = Item { x: 10.0, y: 10.0, w: 50.0, h: 40.0, part: Part::Shape { tone: Tone::Main, round: false } };
+        let mut item = Item::new(10.0, 10.0, 50.0, 40.0, Part::Shape { tone: Tone::Main, round: false });
         let on = size(&mut item, [false, true, false, false], (38.0, 9.0), &[100.0], &[], 4.0);
         assert_eq!((item.x, item.w, item.h, on), (10.0, 90.0, 40.0, (Some(100.0), None)));
         size(&mut item, [true, false, true, false], (500.0, -5.0), &[], &[], 4.0);
         assert_eq!((item.x + item.w, item.y, item.h), (100.0, 5.0, 45.0));
         assert!(item.w > 0.0);
+    }
+
+    #[test]
+    fn several_items_move_through_the_pile_and_go_together() {
+        let d = oxie_core::design::layouts(false).remove(5).0;
+        let desk = Desk::new(d, PathBuf::new(), Box::new(|_| {}));
+        for name in ["a", "b", "c", "d"] {
+            desk.add_part(text_part(name, Tone::Dark), 50.0, 5.0);
+        }
+        let names = || {
+            let d = desk.design.borrow();
+            d.pages[0].items.iter().filter_map(|i| i.words()).collect::<String>()
+        };
+        desk.choose(vec![2, 0]);
+        desk.arrange(true, true);
+        assert_eq!((names(), desk.chosen()), ("bdac".into(), vec![2, 3]));
+        desk.arrange(false, false);
+        assert_eq!((names(), desk.chosen()), ("bacd".into(), vec![1, 2]));
+        desk.group(true);
+        assert_eq!(desk.design.borrow().group_of(0, 1), [1, 2]);
+        desk.design.borrow_mut().pages[0].items[2].locked = true;
+        desk.delete();
+        assert_eq!((names(), desk.chosen()), ("bcd".into(), vec![]));
+        // One step for a change that goes on, and all texts that look the same.
+        desk.select(Some(0));
+        desk.edit_along(1, |d| d.pages[0].items[0].opacity = 0.5);
+        desk.edit_along(1, |d| d.pages[0].items[0].opacity = 0.4);
+        desk.undo();
+        assert_eq!(desk.design.borrow().pages[0].items[0].opacity, 1.0);
+        desk.alike.set(true);
+        desk.edit_look(|i| *i.tone_mut().unwrap() = Tone::Main);
+        assert_eq!(desk.design.borrow().alike(0, 0).len(), 3);
     }
 
     #[test]

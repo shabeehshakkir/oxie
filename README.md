@@ -23,6 +23,13 @@ After that Oxie keeps itself up to date: it looks for a new version every few ho
 
 - Open PDF Studio on the start window, or File › PDF Studio (⌥⌘N), makes brochures, flyers, reports, price lists and invitations. Choose a layout, change the words and pictures, and pick colors and fonts for the whole design.
 - Export PDF (⌘S) makes a normal PDF with text that can be selected and buttons that work.
+- Select several things with Shift or by dragging around them, then align them, give them the same gaps or group them (⌘G). Lock what should stay where it is.
+- Double-click a picture to move it within its frame, and zoom it, round its corners or make it see-through.
+- A logo or footer can show on all later pages. Change All Like This gives every text that looks the same a new size, style or color at once.
+- QR codes are made on this Mac and printed as sharp shapes.
+- Before You Export lists pictures that would print blurry, words too close to an edge or fold, text that is hard to read, sample content that is still there and buttons that lead nowhere.
+- My Colors and My Fonts are kept for all your designs. Page numbers and a contents page, which follows your headings and leads to them, are under Pages.
+- When exporting, choose Print Shop for 3 mm of bleed with crop and fold marks. Colors are RGB.
 - Designs are kept on this Mac as you work and wait under Your Designs. Nothing is uploaded.
 
 ## New PDFs and forms

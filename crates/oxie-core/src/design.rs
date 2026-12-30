@@ -63,11 +63,70 @@ impl TextAlign {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Part {
     /// As tall as its text needs.
-    Text { text: String, size: f64, heading: bool, align: TextAlign, tone: Tone },
+    Text { text: String, size: f64, heading: bool, align: TextAlign, tone: Tone, list: bool, spacing: f64 },
     /// A file in the design's folder, or one of the drawings that stand in for a picture.
-    Picture { file: Option<String>, sample: u8 },
+    /// It fills its frame. `zoom` makes it larger still, and `focus` is what of it is shown:
+    /// from the left and top at 0 to the right and bottom at 1.
+    Picture { file: Option<String>, sample: u8, zoom: f64, focus: [f64; 2] },
     Shape { tone: Tone, round: bool },
     Button { title: String, tone: Tone, action: ControlAction },
+    /// The headings of the other pages, each leading there. As tall as it has to be.
+    Contents { size: f64, tone: Tone },
+    /// A QR code. As tall as it is wide.
+    Code { address: String },
+}
+
+impl Part {
+    /// A picture as large as it has to be, with its middle in the middle.
+    pub fn picture(file: Option<String>, sample: u8) -> Self {
+        Self::Picture { file, sample, zoom: 1.0, focus: [0.5; 2] }
+    }
+
+    pub fn text(text: impl Into<String>, size: f64, heading: bool, tone: Tone) -> Self {
+        Self::Text { text: text.into(), size, heading, align: TextAlign::Left, tone, list: false, spacing: 1.0 }
+    }
+}
+
+/// Colors and fonts that the user chose, for every design.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Brand {
+    pub colors: Option<[[u8; 3]; 4]>,
+    /// The families for headings and for text.
+    pub fonts: Option<[String; 2]>,
+}
+
+impl Brand {
+    fn value(&self) -> Value {
+        json!({"colors": self.colors, "fonts": self.fonts})
+    }
+
+    fn of(v: &Value) -> Self {
+        let color = |v: &Value| {
+            let part = |i: usize| v[i].as_u64().and_then(|c| u8::try_from(c).ok());
+            Some([part(0)?, part(1)?, part(2)?])
+        };
+        let c = &v["colors"];
+        let colors = (|| Some([color(&c[0])?, color(&c[1])?, color(&c[2])?, color(&c[3])?]))();
+        let family = |i: usize| v["fonts"][i].as_str().map(String::from);
+        Self { colors, fonts: family(0).zip(family(1)).map(|(a, b)| [a, b]) }
+    }
+
+    pub fn to_json(&self) -> String {
+        self.value().to_string()
+    }
+
+    pub fn from_json(text: &str) -> Self {
+        serde_json::from_str(text).map(|v| Self::of(&v)).unwrap_or_default()
+    }
+}
+
+/// Which font to use.
+#[derive(Debug, PartialEq)]
+pub enum FontChoice<'a> {
+    /// One particular font.
+    Font(&'static str),
+    /// One of a family, by its weight.
+    Family(&'a str),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,9 +136,48 @@ pub struct Item {
     pub w: f64,
     pub h: f64,
     pub part: Part,
+    /// How round the corners are.
+    pub corner: f64,
+    pub opacity: f64,
+    /// Stays where it is.
+    pub locked: bool,
+    /// Shows on the pages after its own as well, behind what they have.
+    pub repeat: bool,
+    /// Those of a page with the same number belong together. 0 is none.
+    pub group: u32,
+}
+
+/// The place that some items take together: left, top, right and bottom.
+pub fn bounds<'a>(items: impl IntoIterator<Item = &'a Item>) -> Option<[f64; 4]> {
+    items.into_iter().map(|i| [i.x, i.y, i.x + i.w, i.y + i.h]).reduce(|a, b| {
+        [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    })
+}
+
+/// How two colors differ in brightness, from 1 to 21, as the rules for readable text have it.
+pub fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
+    let light = |c: [u8; 3]| {
+        let [r, g, b] = c.map(|c| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        r * 0.2126 + g * 0.7152 + b * 0.0722 + 0.05
+    };
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
+/// The dark squares of a QR code, row by row. Nothing if there is too much to say.
+pub fn qr_code(text: &str) -> Option<Vec<Vec<bool>>> {
+    let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).ok()?;
+    Some((0..code.size()).map(|y| (0..code.size()).map(|x| code.get_module(x, y)).collect()).collect())
 }
 
 impl Item {
+    pub fn new(x: f64, y: f64, w: f64, h: f64, part: Part) -> Self {
+        Self { x, y, w, h, part, corner: 0.0, opacity: 1.0, locked: false, repeat: false, group: 0 }
+    }
+
     pub fn contains(&self, x: f64, y: f64, reach: f64) -> bool {
         // Something thin still needs room to be clicked.
         let (rx, ry) = ((reach - self.w * 0.5).max(0.0), (reach - self.h * 0.5).max(0.0));
@@ -88,9 +186,17 @@ impl Item {
 
     pub fn tone_mut(&mut self) -> Option<&mut Tone> {
         match &mut self.part {
-            Part::Text { tone, .. } | Part::Shape { tone, .. } | Part::Button { tone, .. } => Some(tone),
-            Part::Picture { .. } => None,
+            Part::Text { tone, .. }
+            | Part::Shape { tone, .. }
+            | Part::Button { tone, .. }
+            | Part::Contents { tone, .. } => Some(tone),
+            Part::Picture { .. } | Part::Code { .. } => None,
         }
+    }
+
+    /// Its height follows from what is in it.
+    pub fn has_own_height(&self) -> bool {
+        matches!(self.part, Part::Text { .. } | Part::Contents { .. } | Part::Code { .. })
     }
 
     pub fn words(&self) -> Option<&str> {
@@ -114,20 +220,31 @@ pub struct Design {
     pub layout: String,
     pub width: f64,
     pub height: f64,
-    /// Where the paper is folded, from the left.
+    /// Where the paper is folded, from the left of the outside. See `folds_on`.
     pub folds: Vec<f64>,
+    /// One of `PALETTES`, or the one after them for the design's own colors.
     pub palette: usize,
+    /// One of `FONTS`, or the one after them for the design's own fonts.
     pub fonts: usize,
+    pub own: Brand,
+    pub numbers: bool,
+    /// The first page is mostly a cover.
+    pub number_first: bool,
     pub pages: Vec<Sheet>,
 }
 
 const MM: f64 = 72.0 / 25.4;
+/// The middle of a page number is this far from the bottom.
+pub const NUMBER_UP: f64 = 30.0;
+/// How far a picture can be enlarged in its frame.
+pub const LARGEST_ZOOM: f64 = 4.0;
 /// Nothing sensible is larger than this, and PDFs cannot be.
 const LARGEST: f64 = 14_400.0;
 
 impl Design {
     pub fn color(&self, tone: Tone) -> [u8; 3] {
-        let colors = &PALETTES[self.palette.min(PALETTES.len() - 1)].colors;
+        let own = self.own.colors.as_ref().filter(|_| self.palette >= PALETTES.len());
+        let colors = own.unwrap_or(&PALETTES[self.palette.min(PALETTES.len() - 1)].colors);
         colors.get(tone as usize).copied().unwrap_or([255; 3])
     }
 
@@ -137,8 +254,78 @@ impl Design {
         if r * 0.3 + g * 0.59 + b * 0.11 > 140.0 { self.color(Tone::Dark) } else { [255; 3] }
     }
 
-    pub fn fonts(&self) -> &'static FontPair {
-        &FONTS[self.fonts.min(FONTS.len() - 1)]
+    pub fn font(&self, heading: bool) -> FontChoice<'_> {
+        if let Some([head, body]) = self.own.fonts.as_ref().filter(|_| self.fonts >= FONTS.len()) {
+            return FontChoice::Family(if heading { head } else { body });
+        }
+        let pair = &FONTS[self.fonts.min(FONTS.len() - 1)];
+        FontChoice::Font(if heading { pair.heading } else { pair.body })
+    }
+
+    /// The largest heading on a page, and the first of those.
+    pub fn page_title(&self, page: usize) -> Option<String> {
+        let mut best: Option<(f64, f64, &str)> = None;
+        for item in &self.pages[page].items {
+            if let Part::Text { text, size, heading: true, .. } = &item.part
+                && !text.trim().is_empty()
+                && best.is_none_or(|(s, y, _)| *size > s || (*size == s && item.y < y))
+            {
+                best = Some((*size, item.y, text));
+            }
+        }
+        best.map(|b| b.2.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+
+    /// What a list of contents on `page` says. The cover does not need to be found.
+    pub fn contents(&self, page: usize) -> Vec<(usize, String)> {
+        let others = (0..self.pages.len()).filter(|&p| p != page && (p > 0 || page == 0));
+        others.filter_map(|p| Some((p, self.page_title(p)?))).collect()
+    }
+
+    pub fn has_contents(&self) -> bool {
+        self.pages.iter().flat_map(|p| &p.items).any(|i| matches!(i.part, Part::Contents { .. }))
+    }
+
+    /// Put a page with the contents after the first one. Gives where it is.
+    pub fn add_contents(&mut self) -> usize {
+        let (x, w) = (self.width * 0.114, self.width * 0.772);
+        let items = vec![
+            Item::new(x, self.height * 0.094, w, 30.0, Part::text("Contents", 28.0, true, Tone::Dark)),
+            Item::new(x, self.height * 0.19, w, 24.0, Part::Contents { size: 13.0, tone: Tone::Dark }),
+        ];
+        let at = 1.min(self.pages.len());
+        self.insert_page(at, Sheet { name: String::new(), items });
+        at
+    }
+
+    /// The number to print on a page, and a color that can be read there.
+    pub fn number_on(&self, page: usize) -> Option<(usize, [u8; 3])> {
+        if !self.numbers || !self.folds.is_empty() || (page == 0 && !self.number_first) {
+            return None;
+        }
+        let (x, y) = (self.width * 0.5, self.height - NUMBER_UP);
+        let shown: Vec<_> = self.shown(page).map(|s| s.1).collect();
+        let under = shown.iter().rev().filter(|i| i.contains(x, y, 0.0)).find_map(|i| match i.part {
+            Part::Shape { tone, .. } => Some(self.ink_on(tone)),
+            Part::Picture { .. } => Some([255; 3]),
+            _ => None,
+        });
+        Some((page + 1, under.unwrap_or_else(|| self.ink_on(Tone::White))))
+    }
+
+    /// `item` as it has to be drawn if the paper is cut after printing: what ends at the edge
+    /// goes on `by` beyond it, because the cut is never exact.
+    pub fn bled(&self, item: &Item, by: f64) -> Item {
+        let mut i = item.clone();
+        if by > 0.0 && i.corner == 0.0 && matches!(i.part, Part::Shape { round: false, .. } | Part::Picture { .. }) {
+            let (right, bottom) = (i.x + i.w, i.y + i.h);
+            let left = if i.x <= 0.5 { i.x.min(0.0) - by } else { i.x };
+            let top = if i.y <= 0.5 { i.y.min(0.0) - by } else { i.y };
+            let right = if right >= self.width - 0.5 { right.max(self.width) + by } else { right };
+            let bottom = if bottom >= self.height - 0.5 { bottom.max(self.height) + by } else { bottom };
+            (i.x, i.y, i.w, i.h) = (left, top, right - left, bottom - top);
+        }
+        i
     }
 
     /// The topmost item at a point.
@@ -153,26 +340,146 @@ impl Design {
     }
 
     /// Lines that something being moved lines up with: across and down.
-    pub fn guides(&self, page: usize, skip: usize) -> [Vec<f64>; 2] {
+    pub fn guides(&self, page: usize, skip: &[usize]) -> [Vec<f64>; 2] {
         let mut xs = vec![0.0, self.width * 0.5, self.width];
         let mut ys = vec![0.0, self.height * 0.5, self.height];
         if !self.folds.is_empty() {
+            let folds = self.folds_on(page);
             let mut edges = vec![0.0];
-            edges.extend(&self.folds);
+            edges.extend(&folds);
             edges.push(self.width);
             xs.extend(edges.windows(2).map(|e| (e[0] + e[1]) * 0.5));
-            xs.extend(&self.folds);
+            xs.extend(&folds);
         }
-        for (_, item) in self.pages[page].items.iter().enumerate().filter(|(i, _)| *i != skip) {
+        for (_, item) in self.pages[page].items.iter().enumerate().filter(|(i, _)| !skip.contains(i)) {
             xs.extend([item.x, item.x + item.w * 0.5, item.x + item.w]);
             ys.extend([item.y, item.y + item.h * 0.5, item.y + item.h]);
         }
         [xs, ys]
     }
 
+    /// Where a page is folded. The back of a sheet has its folds the other way around.
+    pub fn folds_on(&self, page: usize) -> Vec<f64> {
+        if page.is_multiple_of(2) { self.folds.clone() } else { self.folds.iter().rev().map(|f| self.width - f).collect() }
+    }
+
+    /// What is seen on a page from the back to the front, with its place if it is the page's own.
+    pub fn shown(&self, page: usize) -> impl Iterator<Item = (Option<usize>, &Item)> {
+        let before = self.pages[..page].iter().flat_map(|p| &p.items).filter(|i| i.repeat);
+        let own = self.pages[page].items.iter().enumerate();
+        before.map(|i| (None, i)).chain(own.map(|(n, i)| (Some(n), i)))
+    }
+
+    /// The items that belong together with `item`, or only itself.
+    pub fn group_of(&self, page: usize, item: usize) -> Vec<usize> {
+        let items = &self.pages[page].items;
+        match items[item].group {
+            0 => vec![item],
+            g => (0..items.len()).filter(|&i| items[i].group == g).collect(),
+        }
+    }
+
+    fn new_group(&self, page: usize) -> u32 {
+        self.pages[page].items.iter().map(|i| i.group).max().unwrap_or(0).saturating_add(1)
+    }
+
+    /// Make some items belong together, or no longer.
+    pub fn group(&mut self, page: usize, items: &[usize], together: bool) {
+        let group = if together { self.new_group(page) } else { 0 };
+        items.iter().for_each(|&i| self.pages[page].items[i].group = group);
+    }
+
+    /// Put copies on a page, in groups of their own. Gives where they are.
+    pub fn add_items(&mut self, page: usize, mut items: Vec<Item>) -> Vec<usize> {
+        let first = self.new_group(page);
+        let mut groups = Vec::new();
+        for item in items.iter_mut().filter(|i| i.group > 0) {
+            let at = groups.iter().position(|g| *g == item.group).unwrap_or_else(|| {
+                groups.push(item.group);
+                groups.len() - 1
+            });
+            item.group = first.saturating_add(at as u32);
+        }
+        let all = &mut self.pages[page].items;
+        let start = all.len();
+        all.append(&mut items);
+        (start..all.len()).collect()
+    }
+
+    /// What of `items` moves as one: groups, unless there is only one group.
+    fn units(&self, page: usize, items: &[usize]) -> Vec<Vec<usize>> {
+        let mut units: Vec<Vec<usize>> = Vec::new();
+        for &i in items {
+            let group = self.pages[page].items[i].group;
+            match units.iter_mut().find(|u| group > 0 && self.pages[page].items[u[0]].group == group) {
+                Some(unit) => unit.push(i),
+                None => units.push(vec![i]),
+            }
+        }
+        if units.len() == 1 { items.iter().map(|i| vec![*i]).collect() } else { units }
+    }
+
+    fn unit_bounds(&self, page: usize, unit: &[usize]) -> [f64; 4] {
+        bounds(unit.iter().map(|i| &self.pages[page].items[*i])).unwrap_or_default()
+    }
+
+    fn shift(&mut self, page: usize, unit: &[usize], down: bool, by: f64) {
+        for &i in unit {
+            let item = &mut self.pages[page].items[i];
+            if !item.locked {
+                *(if down { &mut item.y } else { &mut item.x }) += by;
+            }
+        }
+    }
+
+    /// Line items up: `to` is 0 for left or top, 0.5 for the middle and 1 for right or bottom.
+    pub fn align(&mut self, page: usize, items: &[usize], down: bool, to: f64) {
+        let all = self.unit_bounds(page, items);
+        let axis = usize::from(down);
+        let line = |b: [f64; 4]| b[axis] + (b[axis + 2] - b[axis]) * to;
+        for unit in self.units(page, items) {
+            let by = line(all) - line(self.unit_bounds(page, &unit));
+            self.shift(page, &unit, down, by);
+        }
+    }
+
+    /// Make the gaps between items the same. The first and the last stay.
+    pub fn space_out(&mut self, page: usize, items: &[usize], down: bool) {
+        let axis = usize::from(down);
+        let mut units: Vec<_> =
+            self.units(page, items).into_iter().map(|u| (self.unit_bounds(page, &u), u)).collect();
+        if units.len() < 3 {
+            return;
+        }
+        units.sort_by(|a, b| (a.0[axis] + a.0[axis + 2]).total_cmp(&(b.0[axis] + b.0[axis + 2])));
+        let room = units[units.len() - 1].0[axis + 2] - units[0].0[axis];
+        let taken: f64 = units.iter().map(|(b, _)| b[axis + 2] - b[axis]).sum();
+        let gap = (room - taken) / (units.len() - 1) as f64;
+        let mut at = units[0].0[axis];
+        for (b, unit) in units {
+            self.shift(page, &unit, down, at - b[axis]);
+            at += b[axis + 2] - b[axis] + gap;
+        }
+    }
+
+    /// The texts of the whole design that look the same as this one.
+    pub fn alike(&self, page: usize, item: usize) -> Vec<(usize, usize)> {
+        let look = |i: &Item| match i.part {
+            Part::Text { size, heading, align, tone, list, spacing, .. } => {
+                Some((size, heading, align, tone, list, spacing))
+            }
+            _ => None,
+        };
+        let Some(this) = look(&self.pages[page].items[item]) else { return Vec::new() };
+        let all = self.pages.iter().enumerate().flat_map(|(p, s)| s.items.iter().enumerate().map(move |(i, x)| (p, i, x)));
+        all.filter(|(_, _, x)| look(x) == Some(this)).map(|(p, i, _)| (p, i)).collect()
+    }
+
     /// Another page like `page`, right after it.
     pub fn duplicate_page(&mut self, page: usize) {
-        let copy = self.pages[page].clone();
+        let mut copy = self.pages[page].clone();
+        // These show up there already.
+        copy.items.retain(|i| !i.repeat);
         self.insert_page(page + 1, copy);
     }
 
@@ -227,11 +534,15 @@ impl Design {
         let short = |n: f64| (n * 1000.0).round() / 1000.0;
         let item = |i: &Item| {
             let part = match &i.part {
-                Part::Text { text, size, heading, align, tone } => {
-                    json!({"text": text, "size": size, "heading": heading, "align": *align as u8, "tone": *tone as u8})
+                Part::Text { text, size, heading, align, tone, list, spacing } => {
+                    json!({"text": text, "size": size, "heading": heading, "align": *align as u8, "tone": *tone as u8, "list": list, "spacing": spacing})
                 }
-                Part::Picture { file, sample } => json!({"picture": file, "sample": sample}),
+                Part::Picture { file, sample, zoom, focus } => {
+                    json!({"picture": file, "sample": sample, "zoom": (short(*zoom)), "focus": (focus.map(short))})
+                }
+                Part::Code { address } => json!({"code": address}),
                 Part::Shape { tone, round } => json!({"shape": round, "tone": *tone as u8}),
+                Part::Contents { size, tone } => json!({"contents": size, "tone": *tone as u8}),
                 Part::Button { title, tone, action } => {
                     let (page, web) = match action {
                         ControlAction::Page(p) => (Some(p.0), None),
@@ -241,7 +552,10 @@ impl Design {
                     json!({"button": title, "tone": *tone as u8, "page": page, "web": web})
                 }
             };
-            json!({"at": ([i.x, i.y, i.w, i.h].map(short)), "part": part})
+            json!({
+                "at": ([i.x, i.y, i.w, i.h].map(short)), "part": part, "corner": (short(i.corner)),
+                "opacity": (short(i.opacity)), "locked": i.locked, "repeat": i.repeat, "group": i.group,
+            })
         };
         let pages: Vec<_> = self
             .pages
@@ -251,6 +565,7 @@ impl Design {
         json!({
             "version": 1, "title": self.title, "layout": self.layout, "size": ([self.width, self.height].map(short)),
             "folds": self.folds.iter().copied().map(short).collect::<Vec<_>>(), "palette": self.palette, "fonts": self.fonts, "pages": pages,
+            "own": (self.own.value()), "numbers": self.numbers, "number_first": self.number_first,
         })
         .to_string()
     }
@@ -271,19 +586,33 @@ impl Design {
                     heading: p["heading"].as_bool()?,
                     align: TextAlign::ALL[index(&p["align"], 3)],
                     tone: tone(p),
+                    list: p["list"].as_bool().unwrap_or(false),
+                    spacing: number(&p["spacing"]).unwrap_or(1.0).clamp(0.5, 3.0),
                 }
+            } else if let Some(address) = p["code"].as_str() {
+                Part::Code { address: web_address(address).unwrap_or_default() }
             } else if let Some(title) = p["button"].as_str() {
                 let web = p["web"].as_str().and_then(web_address).map(ControlAction::Web);
                 let page = p["page"].as_u64().map(|p| ControlAction::Page(PageIndex::new(p as u32)));
                 Part::Button { title: title.into(), tone: tone(p), action: web.or(page).unwrap_or(ControlAction::None) }
+            } else if let Some(size) = number(&p["contents"]) {
+                Part::Contents { size: size.clamp(4.0, 400.0), tone: tone(p) }
             } else if let Some(round) = p["shape"].as_bool() {
                 Part::Shape { tone: tone(p), round }
             } else {
                 // Only a name: the file is always in the design's own folder.
                 let file = p["picture"].as_str().filter(|f| !f.contains('/') && !f.starts_with('.'));
-                Part::Picture { file: file.map(Into::into), sample: p["sample"].as_u64()? as u8 }
+                let focus = [0, 1].map(|i| number(&p["focus"][i]).unwrap_or(0.5).clamp(0.0, 1.0));
+                let zoom = number(&p["zoom"]).unwrap_or(1.0).clamp(1.0, LARGEST_ZOOM);
+                Part::Picture { file: file.map(Into::into), sample: p["sample"].as_u64()? as u8, zoom, focus }
             };
-            Some(Item { x: number(&at[0])?, y: number(&at[1])?, w: side(&at[2])?, h: number(&at[3])?.max(0.1), part })
+            let mut item = Item::new(number(&at[0])?, number(&at[1])?, side(&at[2])?, number(&at[3])?.max(0.1), part);
+            item.corner = number(&v["corner"]).unwrap_or(0.0).max(0.0);
+            item.opacity = number(&v["opacity"]).unwrap_or(1.0).clamp(0.05, 1.0);
+            item.locked = v["locked"].as_bool().unwrap_or(false);
+            item.repeat = v["repeat"].as_bool().unwrap_or(false);
+            item.group = v["group"].as_u64().and_then(|g| u32::try_from(g).ok()).unwrap_or(0);
+            Some(item)
         };
         let pages: Vec<_> = v["pages"]
             .as_array()?
@@ -293,14 +622,18 @@ impl Design {
                 items: p["items"].as_array().map(|i| i.iter().filter_map(item).collect()).unwrap_or_default(),
             })
             .collect();
+        let own = Brand::of(&v["own"]);
         (!pages.is_empty()).then_some(Self {
             title: v["title"].as_str()?.into(),
             layout: v["layout"].as_str().unwrap_or_default().into(),
             width: side(&v["size"][0])?,
             height: side(&v["size"][1])?,
             folds: v["folds"].as_array()?.iter().filter_map(number).collect(),
-            palette: index(&v["palette"], PALETTES.len()),
-            fonts: index(&v["fonts"], FONTS.len()),
+            palette: index(&v["palette"], PALETTES.len() + usize::from(own.colors.is_some())),
+            fonts: index(&v["fonts"], FONTS.len() + usize::from(own.fonts.is_some())),
+            own,
+            numbers: v["numbers"].as_bool().unwrap_or(false),
+            number_first: v["number_first"].as_bool().unwrap_or(false),
             pages,
         })
     }
@@ -316,7 +649,7 @@ pub fn snap(lines: &[f64], edges: &[f64], reach: f64) -> Option<(f64, f64)> {
 }
 
 fn at(x: f64, y: f64, w: f64, h: f64, part: Part) -> Item {
-    Item { x, y, w, h, part }
+    Item::new(x, y, w, h, part)
 }
 
 fn shape(x: f64, y: f64, w: f64, h: f64, tone: Tone) -> Item {
@@ -324,15 +657,15 @@ fn shape(x: f64, y: f64, w: f64, h: f64, tone: Tone) -> Item {
 }
 
 fn picture(x: f64, y: f64, w: f64, h: f64, sample: u8) -> Item {
-    at(x, y, w, h, Part::Picture { file: None, sample })
+    at(x, y, w, h, Part::picture(None, sample))
 }
 
 fn body(x: f64, y: f64, w: f64, text: &str, size: f64, tone: Tone) -> Item {
-    at(x, y, w, 8.0, Part::Text { text: text.into(), size, heading: false, align: TextAlign::Left, tone })
+    at(x, y, w, 8.0, Part::text(text, size, false, tone))
 }
 
 fn head(x: f64, y: f64, w: f64, text: &str, size: f64, tone: Tone) -> Item {
-    at(x, y, w, 8.0, Part::Text { text: text.into(), size, heading: true, align: TextAlign::Left, tone })
+    at(x, y, w, 8.0, Part::text(text, size, true, tone))
 }
 
 fn button(x: f64, y: f64, w: f64, title: &str) -> Item {
@@ -374,6 +707,9 @@ pub fn layouts(letter: bool) -> Vec<(Design, &'static str)> {
             folds: folds.iter().map(|f| f * sx).collect(),
             palette: 0,
             fonts: 0,
+            own: Brand::default(),
+            numbers: false,
+            number_first: false,
             pages: pages
                 .into_iter()
                 .map(|(name, items)| Sheet { name: name.into(), items: items.into_iter().map(place).collect() })
@@ -399,32 +735,33 @@ pub fn layouts(letter: bool) -> Vec<(Design, &'static str)> {
     prices.push(body(20.0, 258.0, 170.0, "Jackets and dry bags are included.", 11.5, Dark));
 
     vec![
-        make("Tri-fold", "Folds into six panels", (297.0, 210.0), &[99.0, 198.0], vec![
+        // The panel that is folded in is a little narrower, or it would not lie flat.
+        make("Tri-fold", "Folds into six panels", (297.0, 210.0), &[97.0, 197.0], vec![
             ("Outside", vec![
-                shape(0.0, 0.0, 99.0, 210.0, Light),
-                head(12.0, 20.0, 75.0, "Before you come", 20.0, Dark),
-                body(12.0, 34.0, 75.0, "Wear something you can swim in and bring a towel. We have jackets, paddles and dry bags for everyone.\n\nTours run in light rain. If the wind is too strong we call you by eight that morning.", 10.5, Dark),
-                picture(12.0, 112.0, 75.0, 78.0, 2),
-                centered(head(111.0, 132.0, 75.0, "Find us", 14.0, Main)),
-                centered(body(111.0, 142.0, 75.0, "Boathouse 4, Old Quay\nOpen daily, April to October", 10.5, Dark)),
-                button(125.0, 170.0, 47.0, "Book a tour"),
-                picture(198.0, 0.0, 99.0, 138.0, 0),
-                shape(198.0, 138.0, 99.0, 72.0, Dark),
+                shape(0.0, 0.0, 97.0, 210.0, Light),
+                head(12.0, 20.0, 73.0, "Before you come", 20.0, Dark),
+                body(12.0, 34.0, 73.0, "Wear something you can swim in and bring a towel. We have jackets, paddles and dry bags for everyone.\n\nTours run in light rain. If the wind is too strong we call you by eight that morning.", 10.5, Dark),
+                picture(12.0, 112.0, 73.0, 78.0, 2),
+                centered(head(109.5, 132.0, 75.0, "Find us", 14.0, Main)),
+                centered(body(109.5, 142.0, 75.0, "Boathouse 4, Old Quay\nOpen daily, April to October", 10.5, Dark)),
+                button(123.5, 170.0, 47.0, "Book a tour"),
+                picture(197.0, 0.0, 100.0, 138.0, 0),
+                shape(197.0, 138.0, 100.0, 72.0, Dark),
                 head(209.0, 149.0, 78.0, "See the coast from the water", 23.0, White),
                 body(209.0, 178.0, 78.0, "Guided kayak tours", 11.0, Accent),
             ]),
             ("Inside", vec![
-                head(12.0, 18.0, 174.0, "Three ways out of the harbour", 25.0, Dark),
-                picture(12.0, 36.0, 174.0, 80.0, 1),
-                head(12.0, 124.0, 75.0, "The short loop", 14.0, Main),
-                body(12.0, 134.0, 75.0, "Ninety minutes around the breakwater. Flat water all the way, so it suits a first time in a kayak.", 10.5, Dark),
-                head(111.0, 124.0, 75.0, "The seal rocks", 14.0, Main),
-                body(111.0, 134.0, 75.0, "Half a day along the cliffs, with a stop on the shingle beach for tea before the paddle home.", 10.5, Dark),
-                shape(198.0, 0.0, 99.0, 210.0, Main),
-                head(210.0, 18.0, 75.0, "Evening paddle", 22.0, White),
-                body(210.0, 32.0, 75.0, "Leave at sunset and come back under the harbour lights. Small groups, and always two guides.", 10.5, White),
-                picture(210.0, 78.0, 75.0, 75.0, 0),
-                button(210.0, 172.0, 50.0, "See the dates"),
+                head(12.0, 18.0, 176.0, "Three ways out of the harbour", 25.0, Dark),
+                picture(12.0, 36.0, 176.0, 80.0, 1),
+                head(12.0, 124.0, 76.0, "The short loop", 14.0, Main),
+                body(12.0, 134.0, 76.0, "Ninety minutes around the breakwater. Flat water all the way, so it suits a first time in a kayak.", 10.5, Dark),
+                head(112.0, 124.0, 76.0, "The seal rocks", 14.0, Main),
+                body(112.0, 134.0, 76.0, "Half a day along the cliffs, with a stop on the shingle beach for tea before the paddle home.", 10.5, Dark),
+                shape(200.0, 0.0, 97.0, 210.0, Main),
+                head(211.0, 18.0, 75.0, "Evening paddle", 22.0, White),
+                body(211.0, 32.0, 75.0, "Leave at sunset and come back under the harbour lights. Small groups, and always two guides.", 10.5, White),
+                picture(211.0, 78.0, 75.0, 75.0, 0),
+                button(211.0, 172.0, 50.0, "See the dates"),
             ]),
         ]),
         make("Flyer", "One page, one message", page, &[], vec![("Page 1", vec![
@@ -494,7 +831,7 @@ mod tests {
             );
             Design::from_json(&text).unwrap().pages[0].items[0].part.clone()
         };
-        assert_eq!(part(r#"{"picture":"../a.png","sample":0}"#), Part::Picture { file: None, sample: 0 });
+        assert_eq!(part(r#"{"picture":"../a.png","sample":0}"#), Part::picture(None, 0));
         let Part::Button { action, .. } = part(r#"{"button":"x","web":"file:///etc/passwd"}"#) else { panic!() };
         assert_eq!(action, ControlAction::None);
     }
@@ -509,7 +846,7 @@ mod tests {
             }
         }
         let us = &layouts(true)[0].0;
-        assert!((us.width - 792.0).abs() < 0.01 && (us.folds[0] - 264.0).abs() < 0.01);
+        assert!((us.width - 792.0).abs() < 0.01 && (us.folds[0] - 258.667).abs() < 0.01);
     }
 
     #[test]
@@ -517,8 +854,107 @@ mod tests {
         assert_eq!(snap(&[0.0, 50.0], &[48.0, 90.0], 3.0), Some((2.0, 50.0)));
         assert_eq!(snap(&[0.0, 50.0], &[40.0], 3.0), None);
         let d = &layouts(false)[0].0;
-        let [xs, _] = d.guides(0, 0);
-        assert!(xs.iter().any(|x| (x - d.width / 6.0).abs() < 0.01), "the middle of a panel");
+        let [xs, _] = d.guides(0, &[0]);
+        assert!(xs.iter().any(|x| (x - d.folds[0] * 0.5).abs() < 0.01), "the middle of a panel");
+    }
+
+    #[test]
+    fn a_brand_stays_with_the_design() {
+        let mut d = layouts(false).remove(1).0;
+        d.own = Brand {
+            colors: Some([[1, 2, 3], [4, 5, 6], [7, 8, 9], [250, 250, 250]]),
+            fonts: Some(["Georgia".into(), "Verdana".into()]),
+        };
+        assert_eq!((d.color(Tone::Main), d.font(true)), ([31, 111, 120], FontChoice::Font("AvenirNext-Bold")));
+        (d.palette, d.fonts) = (PALETTES.len(), FONTS.len());
+        let kept = Design::from_json(&d.to_json()).unwrap();
+        assert_eq!((kept.color(Tone::Main), kept.font(false)), ([4, 5, 6], FontChoice::Family("Verdana")));
+        assert_eq!(Brand::from_json(&d.own.to_json()), d.own);
+        assert_eq!(Brand::from_json("?"), Brand::default());
+        // Designs from before there were any.
+        let old = d.to_json().replace("\"own\"", "\"x\"");
+        assert_eq!(Design::from_json(&old).unwrap().color(Tone::Main), PALETTES[4].colors[1]);
+    }
+
+    #[test]
+    fn contents_and_numbers_follow_the_pages() {
+        let mut d = layouts(false).remove(2).0;
+        assert_eq!(d.add_contents(), 1);
+        assert!(d.has_contents());
+        assert_eq!(d.contents(1), [(2, "A longer summer".to_string())]);
+        d.add_page();
+        assert_eq!(d.contents(1).len(), 1, "a page without a heading");
+        assert_eq!(d.number_on(2), None);
+        d.numbers = true;
+        assert_eq!((d.number_on(0), d.number_on(2).map(|n| n.0)), (None, Some(3)));
+        d.number_first = true;
+        assert_eq!(d.number_on(0).unwrap().1, d.ink_on(Tone::Light));
+        assert_eq!(Design::from_json(&d.to_json()).unwrap().to_json(), d.to_json());
+    }
+
+    #[test]
+    fn what_ends_at_the_edge_goes_beyond_it_in_print() {
+        let d = layouts(false).remove(1).0;
+        let picture = d.bled(&d.pages[0].items[0], 8.0);
+        assert_eq!((picture.x, picture.y, picture.w), (-8.0, -8.0, d.width + 16.0));
+        assert!((picture.h - d.pages[0].items[0].h - 8.0).abs() < 0.01, "only at the top");
+        assert_eq!(d.bled(&d.pages[0].items[2], 8.0), d.pages[0].items[2]);
+    }
+
+    #[test]
+    fn items_line_up_and_spread_out_in_groups() {
+        let mut d = layouts(false).remove(5).0;
+        let one = |x: f64, y: f64, w: f64| shape(x, y, w, 10.0, Tone::Main);
+        d.pages[0].items = vec![one(10.0, 0.0, 20.0), one(50.0, 40.0, 10.0), one(200.0, 90.0, 30.0)];
+        let xs = |d: &Design| d.pages[0].items.iter().map(|i| i.x).collect::<Vec<_>>();
+        let mut spread = d.clone();
+        spread.space_out(0, &[0, 1, 2], false);
+        assert_eq!(xs(&spread), [10.0, 110.0, 200.0]);
+        let mut right = d.clone();
+        right.align(0, &[0, 1, 2], false, 1.0);
+        assert_eq!(xs(&right), [210.0, 220.0, 200.0]);
+        // Two of them as one.
+        d.group(0, &[0, 1], true);
+        assert_eq!(d.group_of(0, 1), [0, 1]);
+        d.align(0, &[0, 1, 2], false, 1.0);
+        assert_eq!(xs(&d), [180.0, 220.0, 200.0]);
+        let copies = d.pages[0].items[..2].to_vec();
+        assert_eq!(d.add_items(0, copies), [3, 4]);
+        assert_eq!((d.group_of(0, 3), d.group_of(0, 0)), (vec![3, 4], vec![0, 1]));
+        // What is locked stays.
+        d.pages[0].items[2].locked = true;
+        d.align(0, &[1, 2], false, 0.0);
+        assert_eq!(d.pages[0].items[2].x, 200.0);
+    }
+
+    #[test]
+    fn repeated_items_show_on_later_pages_only() {
+        let mut d = layouts(false).remove(2).0;
+        d.add_page();
+        d.pages[1].items[0].repeat = true;
+        let count = |d: &Design, p: usize| d.shown(p).count() - d.pages[p].items.len();
+        assert_eq!((count(&d, 0), count(&d, 1), count(&d, 2)), (0, 0, 1));
+        d.duplicate_page(1);
+        assert_eq!((count(&d, 2), d.pages[2].items.len()), (1, d.pages[1].items.len() - 1));
+        assert_eq!(Design::from_json(&d.to_json()).unwrap().to_json(), d.to_json());
+    }
+
+    #[test]
+    fn both_sides_fold_in_the_same_places() {
+        let d = &layouts(false)[0].0;
+        let (out, back) = (d.folds_on(0), d.folds_on(1));
+        let flap = d.width - back[1];
+        assert!((flap - out[0]).abs() < 0.001);
+        assert!((out[1] - out[0] - flap - 3.0 * MM).abs() < 0.01, "narrower than the others");
+    }
+
+    #[test]
+    fn codes_are_square_and_have_their_corners() {
+        let code = qr_code("https://oxie.dev").unwrap();
+        assert!(code.iter().all(|row| row.len() == code.len()));
+        let n = code.len();
+        assert!(code[0][..7].iter().all(|m| *m) && code[0][n - 7..].iter().all(|m| *m) && code[n - 1][..7].iter().all(|m| *m));
+        assert_eq!(qr_code(&"x".repeat(5000)), None);
     }
 
     #[test]

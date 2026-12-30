@@ -9,8 +9,8 @@ use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSAccessibility, NSAccessibilityButtonRole, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
-    NSBezierPath, NSButton, NSColor, NSEvent, NSFont, NSGraphicsContext, NSImage, NSMenu, NSMenuItem,
-    NSModalResponseOK, NSOpenPanel, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSStringDrawing,
+    NSBezierPath, NSButton, NSColor, NSColorPanel, NSEvent, NSFont, NSGraphicsContext, NSImage, NSMenu, NSMenuItem,
+    NSModalResponseOK, NSOpenPanel, NSPopUpButton, NSScrollView, NSSegmentSwitchTracking, NSSegmentedControl, NSStringDrawing,
     NSTextField, NSToolbar, NSToolbarDelegate, NSToolbarDisplayMode, NSToolbarFlexibleSpaceItemIdentifier,
     NSToolbarItem, NSToolbarItemIdentifier, NSTrackingArea, NSTrackingAreaOptions, NSView, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectView, NSWindow, NSWindowDelegate, NSWindowStyleMask, NSWindowTabbingMode,
@@ -20,14 +20,15 @@ use objc2_core_graphics::CGContext;
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDictionary, NSNotification, NSObject, NSPoint, NSRect, NSSize, NSString,
 };
-use oxie_core::design::{Design, Part, Tone, layouts};
+use oxie_core::design::{Design, FONTS, PALETTES, Part, Tone, layouts};
+use oxie_core::design_check::check;
 
 use crate::design_canvas::{Canvas, Changed, Desk, new_button, text_part};
 use crate::design_draw::{Pictures, draw_page, fit_texts, pdf_of, rect};
 use crate::design_options::{Asks, Options, WIDTH as OPTIONS};
 use crate::design_store;
 use crate::glass::sf_symbol_sized;
-use crate::saving::{Destination, ask_where, tell};
+use crate::saving::{Destination, ask_where_and, tell};
 
 const SIDE: f64 = 188.0;
 const CARD: NSSize = NSSize::new(300.0, 264.0);
@@ -210,6 +211,8 @@ pub struct DesignerIvars {
     desk: RefCell<Option<Rc<Desk>>>,
     /// The panel has to be made again.
     stale: Cell<bool>,
+    /// The design was changed since it was kept.
+    unsaved: Cell<bool>,
     /// The page or design whose menu was opened.
     menu_for: RefCell<Vec<PathBuf>>,
     on_open: Box<dyn Fn(PathBuf)>,
@@ -273,6 +276,10 @@ define_class!(
         fn will_close(&self, _n: &NSNotification) {
             self.settle();
             self.tidy();
+            // Nothing would listen to it any more.
+            if NSColorPanel::sharedColorPanelExists(self.mtm()) {
+                NSColorPanel::sharedColorPanel(self.mtm()).orderOut(None);
+            }
             // Nothing of it stays in memory.
             dispatch2::DispatchQueue::main().exec_async(|| drop(OPEN.take()));
         }
@@ -322,7 +329,7 @@ define_class!(
             if let Some(desk) = self.desk() {
                 let on = !desk.preview.get();
                 desk.preview.set(on);
-                desk.selected.set(None);
+                desk.put(None);
                 sender.setTitle(&NSString::from_str(if on { "Edit" } else { "Preview" }));
                 self.lay_out();
                 self.refresh();
@@ -346,12 +353,17 @@ define_class!(
             self.refresh();
         }
 
+        #[unsafe(method(designKeep))]
+        fn keep_now(&self) {
+            self.keep();
+        }
+
         #[unsafe(method(designAddPage:))]
         fn add_page(&self, _s: Option<&AnyObject>) {
             self.settle();
             if let Some(desk) = self.desk() {
                 desk.page.set(desk.design.borrow().pages.len());
-                desk.selected.set(None);
+                desk.put(None);
                 desk.edit(Design::add_page);
             }
         }
@@ -362,7 +374,7 @@ define_class!(
             let (page, what) = (sender.tag() as usize / 4, sender.tag() % 4);
             self.settle();
             let Some(desk) = self.desk() else { return };
-            desk.selected.set(None);
+            desk.put(None);
             desk.page.set(match what {
                 0 => page + 1,
                 1 => page - 1,
@@ -404,6 +416,7 @@ impl Designer {
             views: OnceCell::new(),
             desk: RefCell::default(),
             stale: Cell::new(false),
+            unsaved: Cell::new(false),
             menu_for: RefCell::default(),
             on_open,
         });
@@ -428,6 +441,7 @@ impl Designer {
         v.canvas.end_typing();
         // A name or an address that is still being typed counts as well.
         v.window.makeFirstResponder(None);
+        self.keep();
     }
 
     /// Nothing can be undone after this.
@@ -481,8 +495,7 @@ impl Designer {
         let pages = scroll(rect(0.0, 0.0, SIDE, h), &side);
         let panel = backed(rect(w - OPTIONS, 0.0, OPTIONS, h), Mask::ViewMinXMargin | Mask::ViewHeightSizable);
         let options = Options::new(mtm, rect(0.0, 0.0, OPTIONS, h));
-        options.setAutoresizingMask(Mask::ViewHeightSizable);
-        panel.addSubview(&options);
+        scroll(rect(0.0, 0.0, OPTIONS, h), &panel).setDocumentView(Some(&options));
 
         // SAFETY: These views live only as long as the designer, which is on the main thread.
         let this = std::ptr::from_ref(self);
@@ -525,6 +538,7 @@ impl Designer {
                     ("Picture", "photo"),
                     ("Shape", "square.on.circle"),
                     ("Button", "button.horizontal"),
+                    ("QR Code", "qrcode"),
                 ];
                 let labels: Vec<_> = parts.iter().map(|p| NSString::from_str(p.0)).collect();
                 // SAFETY: The designer has this action, and outlives its toolbar.
@@ -539,7 +553,7 @@ impl Designer {
                 };
                 for (i, (name, symbol)) in parts.iter().enumerate() {
                     s.setImage_forSegment(sf_symbol_sized(symbol, name, 13.0, 0.0).as_deref(), i as isize);
-                    s.setToolTip_forSegment(Some(&NSString::from_str(&format!("Add {}", name.to_lowercase()))), i as isize);
+                    s.setToolTip_forSegment(Some(&NSString::from_str(&format!("Add {}", if *name == "QR Code" { "QR code".into() } else { name.to_lowercase() }))), i as isize);
                 }
                 item.setView(Some(&s));
                 "Add"
@@ -722,18 +736,58 @@ impl Designer {
     }
 
     fn changed(&self, changed: Changed) {
-        if changed == Changed::Design
-            && let Some(desk) = self.desk()
-            && !design_store::save(&desk.folder(), &desk.design.borrow())
-        {
-            tracing::warn!("Could not keep the design");
-        }
         self.views().canvas.refresh();
+        if changed != Changed::Selection {
+            self.save_soon();
+        }
+        if changed == Changed::Along {
+            // Making the panel again would take the control away.
+            if let Some(desk) = self.desk() {
+                self.show_pages(&desk);
+            }
+            return;
+        }
         // The control that led to this may be about to be replaced.
         if !self.ivars().stale.replace(true) {
             let none: Option<&AnyObject> = None;
             // SAFETY: The designer has this method, and is kept until it has run.
             let _: () = unsafe { msg_send![self, performSelector: sel!(designRefresh), withObject: none, afterDelay: 0.0_f64] };
+        }
+    }
+
+    /// Keep the design once nothing changes for a moment.
+    fn save_soon(&self) {
+        self.ivars().unsaved.set(true);
+        let none: Option<&AnyObject> = None;
+        // SAFETY: The designer has this method, and is kept until it has run.
+        unsafe {
+            let _: () = msg_send![
+                objc2::class!(NSObject),
+                cancelPreviousPerformRequestsWithTarget: self,
+                selector: sel!(designKeep),
+                object: none
+            ];
+            let _: () = msg_send![self, performSelector: sel!(designKeep), withObject: none, afterDelay: 0.3_f64];
+        }
+    }
+
+    fn keep(&self) {
+        let Some(desk) = self.desk().filter(|_| self.ivars().unsaved.take()) else { return };
+        let design = desk.design.borrow();
+        if !design_store::save(&desk.folder(), &design) {
+            tracing::warn!("Could not keep the design");
+        }
+        // What is chosen here is there for the next design as well.
+        let before = design_store::brand();
+        let mut brand = before.clone();
+        if design.palette >= PALETTES.len() {
+            brand.colors = design.own.colors;
+        }
+        if design.fonts >= FONTS.len() {
+            brand.fonts.clone_from(&design.own.fonts);
+        }
+        if brand != before {
+            design_store::save_brand(&brand);
         }
     }
 
@@ -854,6 +908,8 @@ impl Designer {
             }
             2 => desk.add_part(Part::Shape { tone: Tone::Accent, round: false }, 140.0, 90.0),
             3 => desk.add_part(new_button(), 130.0, 31.0),
+            // 2.5 cm is easy to scan.
+            4 => desk.add_part(Part::Code { address: String::new() }, 71.0, 71.0),
             _ => {}
         }
     }
@@ -890,9 +946,33 @@ impl Designer {
         let window = self.views().window.clone();
         let name = format!("{}.pdf", desk.design.borrow().title.replace(['/', ':'], "-"));
         let this = std::ptr::from_ref(self);
-        ask_where(&window.clone(), &Destination::pdf(&name), move |path| {
+        let mtm = self.mtm();
+        let more = NSView::initWithFrame(mtm.alloc(), rect(0.0, 0.0, 420.0, 48.0));
+        let label = NSTextField::labelWithString(&NSString::from_str("Made for:"), mtm);
+        label.setFrame(rect(30.0, 15.0, 66.0, 17.0));
+        let purpose = NSPopUpButton::initWithFrame_pullsDown(mtm.alloc(), rect(96.0, 10.0, 296.0, 26.0), false);
+        for title in ["Screen and Email", "Print Shop, with Bleed and Crop Marks"] {
+            purpose.addItemWithTitle(&NSString::from_str(title));
+        }
+        let count: usize =
+            check(&desk.design.borrow(), |file| desk.pictures.pixels(file)).iter().map(|f| f.places.len()).sum();
+        if count > 0 {
+            let title = format!("{count} {} to look at first, under Before You Export", if count == 1 { "thing" } else { "things" });
+            let note = NSTextField::labelWithString(&NSString::from_str(&title), mtm);
+            note.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            note.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            note.setFrame(rect(98.0, 8.0, 310.0, 15.0));
+            more.addSubview(&note);
+            // Above the note.
+            more.setFrameSize(NSSize::new(420.0, 66.0));
+            label.setFrameOrigin(NSPoint::new(30.0, 34.0));
+            purpose.setFrameOrigin(NSPoint::new(96.0, 29.0));
+        }
+        more.addSubview(&label);
+        more.addSubview(&purpose);
+        ask_where_and(&window.clone(), &Destination::pdf(&name), Some(&more), move |path| {
             let Some(path) = path else { return };
-            let bytes = pdf_of(&desk.design.borrow(), &desk.pictures);
+            let bytes = pdf_of(&desk.design.borrow(), &desk.pictures, purpose.indexOfSelectedItem() == 1);
             let written = match bytes {
                 Some(bytes) => write_whole(&path, &bytes).map_err(|e| e.to_string()),
                 None => Err("The PDF could not be made.".to_string()),

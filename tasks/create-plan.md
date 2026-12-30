@@ -34,5 +34,15 @@ a password keep it.
 - 6 to 8 layouts drawn in code: tri-fold, flyer, one-page report, price list, invitation...
 - Text, pictures and shapes with guides that snap; designs stay editable; exports a normal PDF.
 
-## Step 3: extras
+## Step 3: extras (done)
 - Brand colours and fonts, page numbers, linked contents page, bleed and crop marks.
+
+## Step 4: professional tools (done)
+
+Chosen after looking at Affinity, InDesign, Pages, Swift Publisher, Canva and what print shops send back:
+check before export, several items at once (align, same gaps, group, lock), pictures within their frame,
+corners and opacity, items on later pages, all alike texts at once, lists and line spacing, QR codes,
+exact places, and a narrower fold-in panel for the tri-fold.
+
+Not now: tables, text that flows between frames, CMYK. Not at all, as they are heavy or need the internet:
+stock pictures, data merge, InDesign import.

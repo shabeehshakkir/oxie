@@ -10,7 +10,7 @@ use objc2_app_kit::{
     NSBitmapImageFileType, NSBitmapImageRep, NSCompositingOperation, NSDeviceRGBColorSpace, NSGraphicsContext, NSImage,
 };
 use objc2_foundation::{NSDictionary, NSFileManager, NSRect, NSSize, NSString, NSURL};
-use oxie_core::design::Design;
+use oxie_core::design::{Brand, Design};
 
 use crate::design_draw::rect;
 use crate::recent::support_dir;
@@ -22,6 +22,23 @@ const LONGEST: f64 = 2600.0;
 
 fn now() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis())
+}
+
+fn brand_file() -> Option<PathBuf> {
+    Some(support_dir()?.join("brand.json"))
+}
+
+/// The colors and fonts that the user chose for all designs.
+pub fn brand() -> Brand {
+    brand_file().and_then(|f| fs::read_to_string(f).ok()).map(|t| Brand::from_json(&t)).unwrap_or_default()
+}
+
+pub fn save_brand(brand: &Brand) {
+    if let Some(file) = brand_file().filter(|f| f.parent().is_some_and(prepare))
+        && let Err(e) = write_private(&file, brand.to_json().as_bytes())
+    {
+        tracing::warn!("Could not keep the colors and fonts: {e}");
+    }
 }
 
 /// A place for a new design. It is only made once there is something to keep.
@@ -137,7 +154,7 @@ mod tests {
         let image = NSImage::initWithContentsOfFile(NSImage::alloc(), &icon).unwrap();
         let (name, size) = add_picture(&folder, &image).unwrap();
         assert!(size.width > 100.0 && name.ends_with(".png"), "{name}: the icon has clear corners");
-        design.pages[0].items[0].part = Part::Picture { file: Some(name.clone()), sample: 0 };
+        design.pages[0].items[0].part = Part::picture(Some(name.clone()), 0);
         assert!(save(&folder, &design));
         fs::write(folder.join("picture-0.jpg"), "unused").unwrap();
         tidy(&folder, &design);

@@ -3186,6 +3186,31 @@ fn saving_keeps_what_finder_knows_about_a_file() {
 }
 
 #[test]
+fn files_written_at_the_same_moment_do_not_get_in_each_others_way() {
+    let paths: Vec<_> = (0..8).map(|_| write_temp_pdf(b"%PDF-1.4 old")).collect();
+    let start = std::sync::Barrier::new(paths.len());
+    std::thread::scope(|s| {
+        for (i, path) in paths.iter().enumerate() {
+            let start = &start;
+            s.spawn(move || {
+                for round in 0..40 {
+                    let bytes = format!("%PDF-1.4 {i} {round}");
+                    start.wait();
+                    let written = oxie_pdfium::write_pdf(bytes.as_bytes(), path).map_err(|e| e.to_string());
+                    let read = fs::read(path).unwrap();
+                    // A panic would leave the others waiting for this thread.
+                    if written.is_err() || read != bytes.as_bytes() {
+                        eprintln!("{written:?}");
+                        std::process::abort();
+                    }
+                }
+            });
+        }
+    });
+    paths.iter().for_each(|p| fs::remove_file(p).unwrap());
+}
+
+#[test]
 fn edits_can_be_put_aside_brought_back_and_dropped() {
     use oxie_core::DocumentCommand;
     let page = PageIndex::new(0);

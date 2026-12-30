@@ -9,19 +9,19 @@ use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName, NSForegroundColorAttributeName,
+    NSBezierPath, NSColor, NSCompositingOperation, NSFont, NSFontAttributeName, NSFontManager, NSFontTraitMask, NSForegroundColorAttributeName,
     NSGraphicsContext, NSImage, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSStringDrawing, NSStringNSExtendedStringDrawing,
     NSStringDrawingOptions, NSTextAlignment,
 };
-use objc2_core_foundation::{CFData, CFDictionary, CFMutableData, CFString, CFType, CFURL};
+use objc2_core_foundation::{CFRetained, CFData, CFDictionary, CFMutableData, CFString, CFType, CFURL};
 use objc2_core_graphics::{
     CGContext, CGDataConsumer, CGPDFContextAddDestinationAtPoint, CGPDFContextBeginPage, CGPDFContextClose,
     CGPDFContextCreate, CGPDFContextEndPage, CGPDFContextSetDestinationForRect, CGPDFContextSetURLForRect,
-    kCGPDFContextCreator, kCGPDFContextTitle,
+    CGPDFContextSetOutline, kCGPDFContextBleedBox, kCGPDFContextCreator, kCGPDFContextTitle, kCGPDFContextTrimBox,
 };
-use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSSize, NSString};
-use oxie_core::ControlAction;
-use oxie_core::design::{Design, Item, Part, TextAlign};
+use objc2_foundation::{NSArray, NSAttributedStringKey, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString};
+use oxie_core::design::{Design, FontChoice, Item, NUMBER_UP, Part, TextAlign, Tone, contrast, qr_code};
+use oxie_core::{ControlAction, PageIndex};
 
 pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w, h))
@@ -52,31 +52,78 @@ impl Pictures {
         };
         read.entry(name.to_string()).or_insert_with(load).clone()
     }
+
+    /// How many dots a picture has.
+    pub fn pixels(&self, name: &str) -> Option<(f64, f64)> {
+        let rep = self.get(name)?.representations().firstObject()?;
+        Some((rep.pixelsWide() as f64, rep.pixelsHigh() as f64))
+    }
 }
 
 type Attributes = Retained<NSDictionary<NSAttributedStringKey, AnyObject>>;
 
 /// How the words of `item` look, `k` times their size.
 pub fn attributes(design: &Design, item: &Item, k: f64) -> Attributes {
+    if let Part::Text { size, heading, align, tone, list, spacing, .. } = &item.part {
+        // Lists have their bullets on the left.
+        let align = if *list { TextAlign::Left } else { *align };
+        let line = if *heading { 0.92 } else { 1.06 } * spacing;
+        let font = font_of(design, *heading, size * k);
+        return look_with(&font, align, design.color(*tone), line, if *list { size * k * 1.2 } else { 0.0 });
+    }
     let (size, heading, align, color) = match &item.part {
-        Part::Text { size, heading, align, tone, .. } => (*size, *heading, *align, design.color(*tone)),
         Part::Button { tone, .. } => (button_size(item), false, TextAlign::Center, design.ink_on(*tone)),
+        Part::Contents { size, tone } => (*size, false, TextAlign::Left, design.color(*tone)),
         _ => (12.0, false, TextAlign::Left, [0; 3]),
     };
-    let name = if heading { design.fonts().heading } else { design.fonts().body };
-    let font = NSFont::fontWithName_size(&NSString::from_str(name), size * k)
-        .unwrap_or_else(|| NSFont::systemFontOfSize(size * k));
+    look(&font_of(design, heading, size * k), align, color, if heading { 0.92 } else { 1.06 })
+}
+
+fn font_of(design: &Design, heading: bool, size: f64) -> Retained<NSFont> {
+    let found = match design.font(heading) {
+        FontChoice::Font(name) => NSFont::fontWithName_size(&NSString::from_str(name), size),
+        FontChoice::Family(name) => objc2::MainThreadMarker::new().and_then(|mtm| {
+            let (traits, weight) = if heading { (NSFontTraitMask::BoldFontMask, 9) } else { (NSFontTraitMask(0), 5) };
+            let (all, name) = (NSFontManager::sharedFontManager(mtm), NSString::from_str(name));
+            // Some families have no bold one.
+            all.fontWithFamily_traits_weight_size(&name, traits, weight, size)
+                .or_else(|| all.fontWithFamily_traits_weight_size(&name, NSFontTraitMask(0), 5, size))
+        }),
+    };
+    found.unwrap_or_else(|| NSFont::systemFontOfSize(size))
+}
+
+/// What of a text is drawn: a list has a bullet before each line. While it is typed in it has not.
+fn drawn_words(text: &str, list: bool) -> String {
+    if !list {
+        return text.to_string();
+    }
+    let line = |l: &str| if l.trim().is_empty() { String::new() } else { format!("•\t{l}") };
+    text.split('\n').map(line).collect::<Vec<_>>().join("\n")
+}
+
+fn look(font: &NSFont, align: TextAlign, color: [u8; 3], line: f64) -> Attributes {
+    look_with(font, align, color, line, 0.0)
+}
+
+/// `indent` is room for bullets.
+fn look_with(font: &NSFont, align: TextAlign, color: [u8; 3], line: f64, indent: f64) -> Attributes {
     let style = NSMutableParagraphStyle::new();
     style.setAlignment(match align {
         TextAlign::Left => NSTextAlignment::Left,
         TextAlign::Center => NSTextAlignment::Center,
         TextAlign::Right => NSTextAlignment::Right,
     });
-    style.setLineHeightMultiple(if heading { 0.92 } else { 1.06 });
+    style.setLineHeightMultiple(line);
+    if indent > 0.0 {
+        style.setHeadIndent(indent);
+        style.setTabStops(Some(&NSArray::new()));
+        style.setDefaultTabInterval(indent);
+    }
     // SAFETY: Constants of AppKit.
     let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
     let color = rgb(color);
-    let values: [&AnyObject; 3] = [&font, &color, &style];
+    let values: [&AnyObject; 3] = [font, &color, &style];
     NSDictionary::from_slices(&keys, &values)
 }
 
@@ -97,55 +144,147 @@ fn height_of(text: &str, attributes: &Attributes, width: f64) -> f64 {
     bounds.size.height.ceil()
 }
 
+/// The height of a line of contents, in sizes of its text.
+const ROW: f64 = 2.0;
+
 /// Make every text as tall as its words need.
 pub fn fit_texts(design: &mut Design) {
     for page in 0..design.pages.len() {
         for i in 0..design.pages[page].items.len() {
             let item = &design.pages[page].items[i];
-            if let Part::Text { text, .. } = &item.part {
-                let height = height_of(text, &attributes(design, item, 1.0), item.w);
-                design.pages[page].items[i].h = height;
-            }
+            let height = match &item.part {
+                Part::Text { text, list, .. } => height_of(&drawn_words(text, *list), &attributes(design, item, 1.0), item.w),
+                Part::Code { .. } => item.w,
+                Part::Contents { size, .. } => design.contents(page).len().max(1) as f64 * size * ROW,
+                _ => continue,
+            };
+            design.pages[page].items[i].h = height;
         }
     }
 }
 
 /// Draw a page in points, from the top left, in the current context.
 pub fn draw_page(design: &Design, page: usize, pictures: &Pictures, without: Option<usize>) {
-    let all = rect(0.0, 0.0, design.width, design.height);
+    draw_with_bleed(design, page, pictures, without, 0.0);
+}
+
+/// The same, with what is at the edge drawn `bleed` beyond it.
+fn draw_with_bleed(design: &Design, page: usize, pictures: &Pictures, without: Option<usize>, bleed: f64) {
+    let all = rect(-bleed, -bleed, design.width + bleed * 2.0, design.height + bleed * 2.0);
     NSGraphicsContext::saveGraphicsState_class();
     NSBezierPath::clipRect(all);
     NSColor::whiteColor().setFill();
     NSBezierPath::fillRect(all);
-    for (i, item) in design.pages[page].items.iter().enumerate() {
-        draw_item(design, item, pictures, without == Some(i));
+    for (i, item) in design.shown(page) {
+        if matches!(item.part, Part::Contents { .. }) {
+            draw_contents(design, page, item);
+        } else {
+            draw_item(design, &design.bled(item, bleed), pictures, without.is_some() && without == i);
+        }
+    }
+    if let Some((number, color)) = design.number_on(page) {
+        let look = look(&font_of(design, false, 9.0), TextAlign::Center, color, 1.0);
+        let place = rect(0.0, design.height - NUMBER_UP - 6.0, design.width, 14.0);
+        draw_words(&number.to_string(), place, &look);
     }
     NSGraphicsContext::restoreGraphicsState_class();
 }
 
+/// Where the lines of a list of contents are, and the pages that they lead to.
+fn contents_rows(design: &Design, page: usize, item: &Item) -> Vec<(NSRect, usize, String)> {
+    let Part::Contents { size, .. } = item.part else { return Vec::new() };
+    let row = size * ROW;
+    let lines = design.contents(page).into_iter().enumerate();
+    lines.map(|(i, (to, title))| (rect(item.x, item.y + i as f64 * row, item.w, row), to, title)).collect()
+}
+
+fn draw_contents(design: &Design, page: usize, item: &Item) {
+    let Part::Contents { size, tone } = item.part else { return };
+    let font = font_of(design, false, size);
+    let words = look(&font, TextAlign::Left, design.color(tone), 1.0);
+    let number = look(&font, TextAlign::Right, design.color(tone), 1.0);
+    let line = rgb(design.color(tone)).colorWithAlphaComponent(0.18);
+    for (place, to, title) in contents_rows(design, page, item) {
+        let (x, y, w) = (place.origin.x, place.origin.y + size * 0.3, place.size.width);
+        let room = (w - size * 3.0).max(size);
+        // One line each, so a long heading ends early.
+        let mut title = title;
+        while height_of(&title, &words, room) > size * ROW && title.chars().count() > 2 {
+            let short: String = title.trim_end_matches('…').chars().collect();
+            let keep = short.chars().count() - 1;
+            title = format!("{}…", short.chars().take(keep).collect::<String>().trim_end());
+        }
+        draw_words(&title, rect(x, y, room, size * ROW), &words);
+        draw_words(&(to + 1).to_string(), rect(x, y, w, size * ROW), &number);
+        line.setFill();
+        NSBezierPath::fillRect(rect(x, place.origin.y + place.size.height - 0.75, w, 0.5));
+    }
+}
+
+/// Everything on a page that leads somewhere.
+fn links(design: &Design, page: usize) -> Vec<(NSRect, ControlAction)> {
+    let mut found = Vec::new();
+    for (_, item) in design.shown(page) {
+        let place = rect(item.x, item.y, item.w, item.h);
+        match &item.part {
+            Part::Button { action, .. } => found.push((place, action.clone())),
+            Part::Code { address } if !address.is_empty() => found.push((place, ControlAction::Web(address.clone()))),
+            _ => {}
+        }
+        let rows = contents_rows(design, page, item).into_iter();
+        found.extend(rows.map(|(r, to, _)| (r, ControlAction::Page(PageIndex::new(to as u32)))));
+    }
+    found
+}
+
 fn draw_item(design: &Design, item: &Item, pictures: &Pictures, wordless: bool) {
+    let context = NSGraphicsContext::currentContext().filter(|_| item.opacity < 1.0).map(|c| c.CGContext());
+    if let Some(context) = &context {
+        // As one, so that what overlaps within it does not show.
+        CGContext::save_g_state(Some(context));
+        CGContext::set_alpha(Some(context), item.opacity);
+        // SAFETY: There is nothing more to say about the layer.
+        unsafe { CGContext::begin_transparency_layer(Some(context), None) };
+    }
+    draw_solid(design, item, pictures, wordless);
+    if let Some(context) = &context {
+        CGContext::end_transparency_layer(Some(context));
+        CGContext::restore_g_state(Some(context));
+    }
+}
+
+fn draw_solid(design: &Design, item: &Item, pictures: &Pictures, wordless: bool) {
     let frame = rect(item.x, item.y, item.w, item.h);
+    let corner = item.corner.min(item.w * 0.5).min(item.h * 0.5);
+    let outline = || NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(frame, corner, corner);
     match &item.part {
         Part::Shape { tone, round } => {
             rgb(design.color(*tone)).setFill();
             if *round {
                 NSBezierPath::bezierPathWithOvalInRect(frame).fill();
+            } else if corner > 0.0 {
+                outline().fill();
             } else {
                 NSBezierPath::fillRect(frame);
             }
         }
-        Part::Picture { file, sample } => {
+        Part::Picture { file, sample, zoom, focus } => {
             NSGraphicsContext::saveGraphicsState_class();
-            NSBezierPath::clipRect(frame);
+            if corner > 0.0 {
+                outline().addClip();
+            } else {
+                NSBezierPath::clipRect(frame);
+            }
             match file.as_ref().and_then(|f| pictures.get(f)) {
-                Some(image) => draw_picture(&image, frame),
+                Some(image) => draw_picture(&image, picture_place(&image, frame, *zoom, *focus), 1.0),
                 None => draw_scene(frame, *sample),
             }
             NSGraphicsContext::restoreGraphicsState_class();
         }
-        Part::Text { text, .. } => {
+        Part::Code { address } => draw_code(design, address, frame),
+        Part::Text { text, list, .. } => {
             if !wordless {
-                draw_words(text, rect(item.x, item.y, item.w, item.h + 1000.0), &attributes(design, item, 1.0));
+                draw_words(&drawn_words(text, *list), rect(item.x, item.y, item.w, item.h + 1000.0), &attributes(design, item, 1.0));
             }
         }
         Part::Button { title, tone, .. } => {
@@ -156,6 +295,8 @@ fn draw_item(design: &Design, item: &Item, pictures: &Pictures, wordless: bool) 
                 draw_words(title, title_frame(design, item), &attributes(design, item, 1.0));
             }
         }
+        // Needs to know the other pages, see `draw_contents`.
+        Part::Contents { .. } => {}
     }
 }
 
@@ -170,27 +311,75 @@ fn draw_words(text: &str, frame: NSRect, attributes: &Attributes) {
     unsafe { NSString::from_str(text).drawInRect_withAttributes(frame, Some(attributes)) };
 }
 
-/// Fill the frame, and leave out what does not fit.
-fn draw_picture(image: &NSImage, frame: NSRect) {
+/// A QR code with the empty border that scanners need. Without an address, only its place.
+fn draw_code(design: &Design, address: &str, frame: NSRect) {
+    NSColor::whiteColor().setFill();
+    NSBezierPath::fillRect(frame);
+    let Some(rows) = Some(address).filter(|a| !a.is_empty()).and_then(qr_code) else {
+        NSColor::systemGrayColor().setStroke();
+        let place = rect(frame.origin.x + 1.0, frame.origin.y + 1.0, frame.size.width - 2.0, frame.size.height - 2.0);
+        NSBezierPath::bezierPathWithRect(place).stroke();
+        let look = look(&NSFont::systemFontOfSize(frame.size.width * 0.2), TextAlign::Center, [128; 3], 1.0);
+        let middle = frame.origin.y + frame.size.height * 0.37;
+        draw_words("QR", rect(frame.origin.x, middle, frame.size.width, frame.size.height), &look);
+        return;
+    };
+    let dark = design.color(Tone::Dark);
+    rgb(if contrast(dark, [255; 3]) >= 7.0 { dark } else { [0; 3] }).setFill();
+    let k = frame.size.width / (rows.len() + 8) as f64;
+    let path = NSBezierPath::bezierPath();
+    for (y, row) in rows.iter().enumerate() {
+        let mut x = 0;
+        // Squares next to each other are one, so that no lines show between them.
+        for run in row.chunk_by(|a, b| a == b) {
+            if run[0] {
+                let (left, top) = (frame.origin.x + (x + 4) as f64 * k, frame.origin.y + (y + 4) as f64 * k);
+                path.appendBezierPathWithRect(rect(left, top, run.len() as f64 * k, k));
+            }
+            x += run.len();
+        }
+    }
+    path.fill();
+}
+
+/// Where all of a picture is, so that it fills the frame.
+fn picture_place(image: &NSImage, frame: NSRect, zoom: f64, focus: [f64; 2]) -> NSRect {
     let size = image.size();
     if size.width <= 0.0 || size.height <= 0.0 {
+        return NSRect::ZERO;
+    }
+    let k = (frame.size.width / size.width).max(frame.size.height / size.height) * zoom;
+    let (w, h) = (size.width * k, size.height * k);
+    let (x, y) = ((frame.size.width - w) * focus[0], (frame.size.height - h) * focus[1]);
+    rect(frame.origin.x + x, frame.origin.y + y, w, h)
+}
+
+/// The place of all of an item's picture.
+pub fn whole_picture(item: &Item, pictures: &Pictures) -> Option<NSRect> {
+    let Part::Picture { file: Some(file), zoom, focus, .. } = &item.part else { return None };
+    Some(picture_place(&*pictures.get(file)?, rect(item.x, item.y, item.w, item.h), *zoom, *focus))
+}
+
+/// Show faintly what of a picture its frame leaves out.
+pub fn draw_ghost(design: &Design, item: &Item, pictures: &Pictures) {
+    let Part::Picture { file: Some(file), .. } = &item.part else { return };
+    if let (Some(image), Some(place)) = (pictures.get(file), whole_picture(item, pictures)) {
+        draw_picture(&image, place, 0.35);
+        draw_item(design, item, pictures, false);
+    }
+}
+
+fn draw_picture(image: &NSImage, place: NSRect, opacity: f64) {
+    if place.size.width <= 0.0 {
         return;
     }
-    let k = (frame.size.width / size.width).max(frame.size.height / size.height);
-    let (w, h) = (size.width * k, size.height * k);
-    let place = rect(
-        frame.origin.x + (frame.size.width - w) * 0.5,
-        frame.origin.y + (frame.size.height - h) * 0.5,
-        w,
-        h,
-    );
     // SAFETY: There are no hints.
     unsafe {
         image.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
             place,
             NSRect::ZERO,
             NSCompositingOperation::SourceOver,
-            1.0,
+            opacity,
             true,
             None,
         );
@@ -258,11 +447,18 @@ fn draw_scene(frame: NSRect, sample: u8) {
     line(&[(76.0, 158.0), (122.0, 134.0)], 2.4, [251, 243, 223]);
 }
 
+/// How far colors go beyond the edge in print: 3 mm, as print shops ask for.
+const BLEED: f64 = 3.0 * 72.0 / 25.4;
+/// Room around the page for the marks that show where to cut.
+const MARGIN: f64 = BLEED + 20.0;
+
 /// The design as a PDF. Its text can be selected and its buttons work.
-pub fn pdf_of(design: &Design, pictures: &Pictures) -> Option<Vec<u8>> {
+/// For a print shop it goes beyond the edges and has marks to cut and fold along.
+pub fn pdf_of(design: &Design, pictures: &Pictures, for_print: bool) -> Option<Vec<u8>> {
+    let (bleed, margin) = if for_print { (BLEED, MARGIN) } else { (0.0, 0.0) };
     let data = CFMutableData::new(None, 0)?;
     let consumer = CGDataConsumer::with_cf_data(Some(&data))?;
-    let all = rect(0.0, 0.0, design.width, design.height);
+    let all = rect(0.0, 0.0, design.width + margin * 2.0, design.height + margin * 2.0);
     let (title, creator) = (CFString::from_str(&design.title), CFString::from_static_str("Oxie"));
     // SAFETY: Constants of Core Graphics.
     let keys = unsafe { [kCGPDFContextTitle, kCGPDFContextCreator] };
@@ -270,25 +466,36 @@ pub fn pdf_of(design: &Design, pictures: &Pictures) -> Option<Vec<u8>> {
     // SAFETY: The page and the dictionary are valid while this runs.
     let context = unsafe { CGPDFContextCreate(Some(&consumer), &all, Some(info.as_opaque())) }?;
     let page_name = |i: usize| CFString::from_str(&format!("page-{}", i + 1));
-    for (i, page) in design.pages.iter().enumerate() {
-        // SAFETY: No page dictionary is needed: the page is as large as the media box.
-        unsafe { CGPDFContextBeginPage(Some(&context), None) };
+    for i in 0..design.pages.len() {
+        let boxes = for_print.then(|| {
+            let cut = rect(margin, margin, design.width, design.height);
+            let by = margin - bleed;
+            let ink = rect(by, by, design.width + bleed * 2.0, design.height + bleed * 2.0);
+            // SAFETY: Constants of Core Graphics.
+            let keys = unsafe { [kCGPDFContextTrimBox, kCGPDFContextBleedBox] };
+            CFDictionary::<CFString, CFData>::from_slices(&keys, &[&*box_data(cut), &*box_data(ink)])
+        });
+        // SAFETY: The boxes are of the right types. Without them the page is all there is.
+        unsafe { CGPDFContextBeginPage(Some(&context), boxes.as_ref().map(|b| b.as_opaque())) };
         CGContext::save_g_state(Some(&context));
-        CGContext::translate_ctm(Some(&context), 0.0, design.height);
+        CGContext::translate_ctm(Some(&context), margin, design.height + margin);
         CGContext::scale_ctm(Some(&context), 1.0, -1.0);
         NSGraphicsContext::saveGraphicsState_class();
         let drawing = NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, true);
         NSGraphicsContext::setCurrentContext(Some(&drawing));
-        draw_page(design, i, pictures, None);
+        draw_with_bleed(design, i, pictures, None, bleed);
+        if for_print {
+            draw_marks(design, i);
+        }
         NSGraphicsContext::restoreGraphicsState_class();
         CGContext::restore_g_state(Some(&context));
 
-        CGPDFContextAddDestinationAtPoint(Some(&context), &page_name(i), NSPoint::new(0.0, design.height));
-        for item in &page.items {
-            let Part::Button { action, .. } = &item.part else { continue };
+        CGPDFContextAddDestinationAtPoint(Some(&context), &page_name(i), NSPoint::new(margin, design.height + margin));
+        for (r, action) in links(design, i) {
             // Links are placed from the bottom, whatever the context says.
-            let place = rect(item.x, design.height - item.y - item.h, item.w, item.h);
-            match action {
+            let up = design.height - r.origin.y - r.size.height;
+            let place = rect(margin + r.origin.x, margin + up, r.size.width, r.size.height);
+            match &action {
                 ControlAction::Web(address) => {
                     if let Some(url) = CFURL::from_string(None, &CFString::from_str(address), None) {
                         CGPDFContextSetURLForRect(Some(&context), &url, place);
@@ -302,11 +509,76 @@ pub fn pdf_of(design: &Design, pictures: &Pictures) -> Option<Vec<u8>> {
         }
         CGPDFContextEndPage(Some(&context));
     }
+    if design.pages.len() > 1 && design.folds.is_empty() {
+        add_outline(design, &context);
+    }
     CGPDFContextClose(Some(&context));
     let data: &CFData = &data;
     Some(data.to_vec())
 }
 
+
+/// A box of a page, as Core Graphics wants it.
+fn box_data(r: NSRect) -> CFRetained<CFData> {
+    let numbers = [r.origin.x, r.origin.y, r.size.width, r.size.height];
+    CFData::from_bytes(&numbers.map(f64::to_ne_bytes).concat())
+}
+
+/// Thin lines outside the page: solid ones to cut along, dashed ones to fold along.
+fn draw_marks(design: &Design, page: usize) {
+    let (near, far) = (BLEED + 3.0, BLEED + 17.0);
+    let (w, h) = (design.width, design.height);
+    let line = |x1: f64, y1: f64, x2: f64, y2: f64, dashed: bool| {
+        let path = NSBezierPath::bezierPath();
+        path.moveToPoint(NSPoint::new(x1, y1));
+        path.lineToPoint(NSPoint::new(x2, y2));
+        path.setLineWidth(0.35);
+        if dashed {
+            // SAFETY: The pattern has as many parts as is said.
+            unsafe { path.setLineDash_count_phase([2.0, 2.0].as_ptr(), 2, 0.0) };
+        }
+        path.stroke();
+    };
+    NSColor::blackColor().setStroke();
+    let across = [0.0, w].map(|x| (x, false)).into_iter().chain(design.folds_on(page).into_iter().map(|x| (x, true)));
+    for (x, fold) in across {
+        line(x, -near, x, -far, fold);
+        line(x, h + near, x, h + far, fold);
+    }
+    for y in [0.0, h] {
+        line(-near, y, -far, y, false);
+        line(w + near, y, w + far, y, false);
+    }
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGPDFOutlineTitle: &'static NSString;
+    static kCGPDFOutlineChildren: &'static NSString;
+    static kCGPDFOutlineDestination: &'static NSString;
+}
+
+/// Let readers list the headings beside the pages.
+fn add_outline(design: &Design, context: &CGContext) {
+    // SAFETY: Constants of Core Graphics, which are strings.
+    let (title, children, to) = unsafe { (kCGPDFOutlineTitle, kCGPDFOutlineChildren, kCGPDFOutlineDestination) };
+    let entries: Vec<_> = (0..design.pages.len())
+        .filter_map(|p| {
+            let (name, page) = (NSString::from_str(&design.page_title(p)?), NSNumber::new_usize(p + 1));
+            Some(NSDictionary::<NSString, AnyObject>::from_slices(&[title, to], &[&*name as &AnyObject, &*page]))
+        })
+        .collect();
+    if entries.is_empty() {
+        return;
+    }
+    // With a title at the top, Core Graphics leaves all of it out.
+    let entries = NSArray::from_retained_slice(&entries);
+    let root = NSDictionary::<NSString, AnyObject>::from_slices(&[children], &[&*entries as &AnyObject]);
+    // SAFETY: These are the same type to both frameworks.
+    let root: &CFDictionary = unsafe { &*Retained::as_ptr(&root).cast() };
+    // SAFETY: The outline is built as Core Graphics describes it.
+    unsafe { CGPDFContextSetOutline(context, Some(root)) };
+}
 
 #[cfg(test)]
 mod tests {
@@ -330,7 +602,7 @@ mod tests {
         }
         let button = design.pages[0].items.iter().find(|i| matches!(i.part, Part::Button { .. })).cloned().unwrap();
         let file = std::env::temp_dir().join(format!("oxie-design-{}.pdf", std::process::id()));
-        std::fs::write(&file, pdf_of(&design, &Pictures::default()).unwrap()).unwrap();
+        std::fs::write(&file, pdf_of(&design, &Pictures::default(), false).unwrap()).unwrap();
         let pdf = engine.open_file(&file, None).unwrap();
         assert_eq!(pdf.page_count(), 2);
         let words = pdf.extract_page_text(PageIndex::new(0)).unwrap().full_text;
@@ -341,6 +613,31 @@ mod tests {
         assert!((f64::from(at.x) - button.x).abs() < 1.0 && (f64::from(at.y) - button.y).abs() < 1.0, "{at:?}");
         assert!(matches!(links[0].target, LinkTarget::InternalPage(PageIndex(1), _)));
         std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn contents_lead_to_their_pages_and_print_has_room_for_marks() {
+        let engine = PdfiumEngine::load_default().unwrap();
+        let mut design = layouts(false).remove(2).0;
+        design.add_contents();
+        design.numbers = true;
+        fit_texts(&mut design);
+        let open = |for_print: bool| {
+            let file = std::env::temp_dir().join(format!("oxie-contents-{}-{for_print}.pdf", std::process::id()));
+            std::fs::write(&file, pdf_of(&design, &Pictures::default(), for_print).unwrap()).unwrap();
+            let pdf = engine.open_file(&file, None).unwrap();
+            std::fs::remove_file(file).unwrap();
+            pdf
+        };
+        let pdf = open(false);
+        let words = pdf.extract_page_text(PageIndex::new(1)).unwrap().full_text;
+        assert!(words.contains("A longer summer") && words.contains('3'), "{words}");
+        let links = pdf.extract_page_links(PageIndex::new(1)).unwrap();
+        assert!(matches!(links[..], [oxie_core::PageLink { target: LinkTarget::InternalPage(PageIndex(2), _), .. }]));
+        let headings: Vec<_> = pdf.outline().iter().map(|o| format!("{o:?}")).collect();
+        assert!(headings.concat().contains("A longer summer"), "{headings:?}");
+        let print = open(true).page_sizes()[0];
+        assert!((f64::from(print.width_pt) - design.width - MARGIN * 2.0).abs() < 0.1);
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::os::macos::fs::MetadataExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use oxie_core::{
@@ -1964,8 +1965,11 @@ fn replace_file(
     finish: impl FnOnce(&Path, &File) -> std::io::Result<()>,
 ) -> Result<(), EngineError> {
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    // The clock alone is not enough: two files can be written in the same microsecond.
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    let temporary = parent.join(format!(".oxie-tmp-{}-{nanos}", std::process::id()));
+    let temporary = parent.join(format!(".oxie-tmp-{}-{nanos}-{count}", std::process::id()));
     let written = (|| {
         // Closed to others until it is known who may read it.
         let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
