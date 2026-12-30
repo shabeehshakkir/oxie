@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 use oxie_core::{
-    DocumentCommand, DocumentMetadata, EngineError, InvalidationScope, MutationSummary, OcrMode, PageReading,
-    OutlineItem, PageFormLayout, PageIndex, PageLink, PageMarkup, PageRect, PageRotation, PageSize,
+    Control, ControlAction, ControlKind, DocumentCommand, DocumentMetadata, EngineError, InvalidationScope,
+    MutationSummary, OcrMode, PageReading, OutlineItem, PageFormLayout, PageFrame, PageIndex, PageLink, PageMarkup, PageRect, PageRotation, PageSize,
     PageText, PdfDocumentSession, PixelSize, RedactionRegion, RenderOutcome, SaveMode, SaveOutcome, TileRenderRequest,
 };
 
@@ -20,7 +20,7 @@ use crate::bindings::{
 use crate::edit::Clearing;
 use crate::redact_content::{Purpose, cut_text};
 use crate::render::OpenPages;
-use crate::{edit, form, markup, ocr, render, security, text};
+use crate::{control, edit, form, markup, ocr, render, security, text};
 
 const MAX_UNDO_STEPS: usize = 20;
 const MAX_HISTORY_BYTES: usize = 64 * 1024 * 1024;
@@ -71,7 +71,11 @@ pub struct PdfiumDocumentSession {
     open_pages: RefCell<OpenPages>,
     /// Bounded cache of live Vision OCR text results for scanned pages.
     ocr_cache: RefCell<HashMap<PageIndex, (OcrMode, PageText)>>,
+    /// What the buttons of one version of the document say and do.
+    buttons: RefCell<Option<(u64, Buttons)>>,
 }
+
+type Buttons = HashMap<(PageIndex, u32), control::ButtonInfo>;
 
 // SAFETY: `PdfiumDocumentSession` is only accessed through methods that
 // acquire `self.lib.api_lock` before invoking any PDFium C function.
@@ -147,6 +151,7 @@ impl PdfiumDocumentSession {
             history_bytes: 0,
             open_pages: RefCell::default(),
             ocr_cache: RefCell::default(),
+            buttons: RefCell::default(),
         })
     }
 
@@ -241,6 +246,140 @@ impl PdfiumDocumentSession {
         };
         let plural = if count == 1 { "" } else { "s" };
         Ok((format!("Redact {count} Area{plural}"), scope))
+    }
+
+    fn password(&self) -> Option<&str> {
+        self.password.as_ref().and_then(|p| p.to_str().ok())
+    }
+
+    /// Where the page of a control and the page it leads to are inside the PDF.
+    fn frames(&self, pages: impl Iterator<Item = PageIndex>) -> Result<HashMap<PageIndex, PageFrame>, EngineError> {
+        let mut frames = HashMap::new();
+        for page in pages {
+            let size = *self.page_sizes.get(page.as_usize()).ok_or(EngineError::PageOutOfRange(page.0))?;
+            let handle = unsafe { (self.lib.fns.FPDF_LoadPage)(self.doc, page.0 as i32) };
+            if handle.is_null() {
+                return Err(EngineError::PageOutOfRange(page.0));
+            }
+            frames.insert(page, crate::signature::page_frame(&self.lib, handle, size));
+            unsafe { (self.lib.fns.FPDF_ClosePage)(handle) };
+        }
+        Ok(frames)
+    }
+
+    /// Add, change or remove form fields, buttons and links, if that is what `cmd` is for.
+    fn edit_controls(&mut self, cmd: &DocumentCommand) -> Option<Result<(String, InvalidationScope), EngineError>> {
+        let result = match cmd {
+            DocumentCommand::PutControls { page, controls, framed } => {
+                let label = match controls.as_slice() {
+                    [one] => format!("Add {}", one.kind.label()),
+                    many => format!("Add {} Fields", many.len()),
+                };
+                self.write_controls(*page, controls, |bytes, password, pages| {
+                    Ok((control::put(bytes, password, *page, controls, *framed, pages)?, None))
+                })
+                .map(|()| (label, InvalidationScope::SinglePage(*page)))
+            }
+            DocumentCommand::ChangeControl { page, annot_index, before, after } => {
+                let what = if ControlKind::is_field(&after.kind) || before.rect == after.rect { "Change" } else { "Move" };
+                self.write_controls(*page, std::slice::from_ref(after), |bytes, password, pages| {
+                    let (bytes, held) =
+                        control::change(bytes, password, (*page, *annot_index), (before, after), pages)?;
+                    let (page, annot_index) = (*page, *annot_index);
+                    let again = held.map(|held| match held {
+                        control::Held::Text(value) => DocumentCommand::SetFormTextValue { page, annot_index, value },
+                        control::Held::Option(i) => {
+                            DocumentCommand::SelectFormOption { page, annot_index, option_index: i as i32 }
+                        }
+                    });
+                    Ok((bytes, again))
+                })
+                .map(|()| (format!("{what} {}", after.kind.label()), InvalidationScope::SinglePage(*page)))
+            }
+            DocumentCommand::RemoveControl { page, annot_index } => self
+                .write_controls(*page, &[], |bytes, password, _| {
+                    Ok((control::remove(bytes, password, *page, *annot_index)?, None))
+                })
+                .map(|()| ("Delete Field".to_string(), InvalidationScope::SinglePage(*page))),
+            DocumentCommand::ClearForm => self.clear_form(),
+            _ => return None,
+        };
+        Some(result)
+    }
+
+    fn write_controls(
+        &mut self,
+        page: PageIndex,
+        controls: &[Control],
+        write: impl FnOnce(&[u8], Option<&str>, &control::Pages) -> Result<(Vec<u8>, Option<DocumentCommand>), EngineError>,
+    ) -> Result<(), EngineError> {
+        let (bytes, frames, bold) = {
+            let _guard = self.lib.api_lock.lock();
+            self.open_pages.get_mut().close_all(&self.lib, self.form_handle);
+            let leads_to = controls.iter().filter_map(|c| match c.kind.action() {
+                Some(ControlAction::Page(to)) => Some(*to),
+                _ => None,
+            });
+            let frames = self.frames(std::iter::once(page).chain(leads_to))?;
+            let is_button = |c: &Control| matches!(c.kind, ControlKind::Button { .. });
+            let bold = if controls.iter().any(is_button) {
+                security::standard_font_widths(&self.lib, "Helvetica-Bold").unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (edit::save_doc_to_bytes(&self.lib, self.doc)?, frames, bold)
+        };
+        let pages = control::Pages { frames: &frames, bold: &bold };
+        let (changed, then) = write(&bytes, self.password(), &pages)?;
+        self.reload_from_backing(PdfBacking::Owned(changed), Path::new("edited.pdf"))?;
+        if let Some(cmd) = then {
+            self.run_command(&cmd, Clearing::Delete)?;
+        }
+        Ok(())
+    }
+
+    fn clear_form(&mut self) -> Result<(String, InvalidationScope), EngineError> {
+        let bytes = {
+            let _guard = self.lib.api_lock.lock();
+            self.open_pages.get_mut().close_all(&self.lib, self.form_handle);
+            edit::save_doc_to_bytes(&self.lib, self.doc)?
+        };
+        let (cleared, texts) = control::clear(&bytes, self.password())?;
+        self.reload_from_backing(PdfBacking::Owned(cleared), Path::new("edited.pdf"))?;
+        for (page, annot_index, value) in texts {
+            self.run_command(&DocumentCommand::SetFormTextValue { page, annot_index, value }, Clearing::Delete)?;
+        }
+        Ok(("Clear Form".to_string(), InvalidationScope::AllPages))
+    }
+
+    /// Fill in what the buttons on a page say and do. That takes reading the whole file, so it is
+    /// only done for pages with buttons, and kept.
+    fn describe_buttons(&self, page: PageIndex, layout: &mut PageFormLayout) {
+        const TOO_LARGE: usize = 100 * 1024 * 1024;
+        let is_button = |c: &oxie_core::PlacedControl| matches!(c.control.kind, ControlKind::Button { .. });
+        if !layout.controls.iter().any(is_button) || self.backing.as_slice().len() > TOO_LARGE {
+            return;
+        }
+        let mut kept = self.buttons.borrow_mut();
+        if kept.as_ref().is_none_or(|(rev, _)| *rev != self.current_rev) {
+            let edited = if self.is_dirty() {
+                let _guard = self.lib.api_lock.lock();
+                edit::save_doc_to_bytes(&self.lib, self.doc).ok()
+            } else {
+                None
+            };
+            let bytes = edited.as_deref().unwrap_or(self.backing.as_slice());
+            let found = control::buttons(bytes, self.password()).unwrap_or_default();
+            *kept = Some((self.current_rev, found));
+        }
+        let Some((_, found)) = kept.as_ref() else { return };
+        for placed in &mut layout.controls {
+            if let ControlKind::Button { title, color, action } = &mut placed.control.kind
+                && let Some(info) = found.get(&(page, placed.annot_index))
+            {
+                (*title, *color, *action) = (info.title.clone(), info.color, info.action.clone());
+            }
+        }
     }
 
     /// Run a command that takes something off a page, without letting the rest of it move.
@@ -663,7 +802,10 @@ impl PdfDocumentSession for PdfiumDocumentSession {
             .get(page.as_usize())
             .copied()
             .ok_or(EngineError::PageOutOfRange(page.0))?;
-        form::extract_page_form_layout(&self.lib, self.doc, self.form_handle, page, size, page_text)
+        let mut layout =
+            form::extract_page_form_layout(&self.lib, self.doc, self.form_handle, page, size, page_text)?;
+        self.describe_buttons(page, &mut layout);
+        Ok(layout)
     }
 
     fn release_caches(&self) {
@@ -699,6 +841,8 @@ impl PdfDocumentSession for PdfiumDocumentSession {
             self.reload_from_backing(PdfBacking::Owned(std::fs::read(path)?), path)?;
             let label = if *saved { "Revert to Saved" } else { "Restore Unsaved Edits" };
             (label.to_string(), InvalidationScope::AllPages)
+        } else if let Some(result) = self.edit_controls(cmd) {
+            result?
         } else if let Some((page, area, replaces_text)) = cleared_area(cmd) {
             self.edit_page(cmd, page, area, replaces_text, pre_snapshot.as_deref())?
         } else {

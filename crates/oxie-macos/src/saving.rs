@@ -119,10 +119,16 @@ pub fn save(ctrl: &Ctrl) {
     let (window, title, place) = {
         let c = ctrl.borrow();
         // Writing an unchanged file again gains nothing and would break a signature in it.
-        if !c.has_unsaved_changes() {
+        let edited = c.has_unsaved_changes();
+        let st = c.state.borrow();
+        if crate::new_pdf::is_untitled(&st.path) {
+            drop(st);
+            drop(c);
+            return save_elsewhere(ctrl, "");
+        }
+        if !edited {
             return;
         }
-        let st = c.state.borrow();
         (c.window.clone(), st.title.clone(), st.whereabouts())
     };
     match place {
@@ -201,7 +207,7 @@ fn save_elsewhere(ctrl: &Ctrl, message: &str) {
         (c.window.clone(), path)
     };
     let name = path.file_name().map_or_else(|| "Document.pdf".into(), |n| n.to_string_lossy().into_owned());
-    let to = Destination { message, folder: path.parent(), ..Destination::pdf(&name) };
+    let to = Destination { message, folder: crate::new_pdf::home(&path), ..Destination::pdf(&name) };
     let ctrl = ctrl.clone();
     ask_where(&window, &to, move |chosen| match chosen {
         Some(path) => put_at(&ctrl, path),
@@ -321,7 +327,7 @@ pub fn ask_before_closing(ctrl: &Ctrl) {
             1 => {
                 let window = {
                     let c = ctrl.borrow();
-                    c.state.borrow().forget_draft();
+                    c.state.borrow().throw_away();
                     c.window.clone()
                 };
                 drop(ctrl);

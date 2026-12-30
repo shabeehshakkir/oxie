@@ -58,12 +58,14 @@ pub const FPDF_ANNOT_INK: FPDF_ANNOTATION_SUBTYPE = 15;
 pub const FPDF_ANNOT_WIDGET: FPDF_ANNOTATION_SUBTYPE = 20;
 pub const FPDF_ANNOT_FLAG_PRINT: c_int = 1 << 2;
 
+pub const FPDF_FORMFIELD_PUSHBUTTON: c_int = 1;
 pub const FPDF_FORMFIELD_CHECKBOX: c_int = 2;
 pub const FPDF_FORMFIELD_RADIOBUTTON: c_int = 3;
 pub const FPDF_FORMFIELD_COMBOBOX: c_int = 4;
 pub const FPDF_FORMFIELD_LISTBOX: c_int = 5;
 pub const FPDF_FORMFIELD_TEXTFIELD: c_int = 6;
 pub const FPDF_FORMFLAG_READONLY: c_int = 1 << 0;
+pub const FPDF_FORMFLAG_REQUIRED: c_int = 1 << 1;
 pub const FPDF_FORMFLAG_TEXT_MULTILINE: c_int = 1 << 12;
 
 pub const FPDF_PAGEOBJ_TEXT: c_int = 1;
@@ -440,6 +442,7 @@ pub struct PdfiumFns {
         *mut c_ushort,
         c_ulong,
     ) -> c_ulong,
+    pub FPDFAnnot_GetLink: unsafe extern "C" fn(FPDF_ANNOTATION) -> FPDF_LINK,
     pub FPDFAnnot_GetSubtype: unsafe extern "C" fn(FPDF_ANNOTATION) -> FPDF_ANNOTATION_SUBTYPE,
     pub FPDFAnnot_SetColor: unsafe extern "C" fn(
         FPDF_ANNOTATION,
@@ -738,6 +741,7 @@ impl PdfiumLib {
             FPDFPage_CloseAnnot: sym!(FPDFPage_CloseAnnot),
             FPDFPage_RemoveAnnot: sym!(FPDFPage_RemoveAnnot),
             FPDFAnnot_GetStringValue: sym!(FPDFAnnot_GetStringValue),
+            FPDFAnnot_GetLink: sym!(FPDFAnnot_GetLink),
             FPDFAnnot_GetSubtype: sym!(FPDFAnnot_GetSubtype),
             FPDFAnnot_SetColor: sym!(FPDFAnnot_SetColor),
             FPDFAnnot_SetRect: sym!(FPDFAnnot_SetRect),

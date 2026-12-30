@@ -218,7 +218,7 @@ pub fn export(ctrl: &Rc<RefCell<OxieWindowController>>) {
     let ctrl = ctrl.clone();
     let name = format!("{stem} compressed.pdf");
     let from = ctrl.borrow().state.borrow().path.clone();
-    let to = Destination { folder: from.parent(), ..Destination::pdf(&name) };
+    let to = Destination { folder: crate::new_pdf::home(&from), ..Destination::pdf(&name) };
     ask_where(&window.clone(), &to, move |to| {
         let Some(to) = to else { return };
         match std::fs::read(work.file(chosen)).map_err(Into::into).and_then(|bytes| write_pdf(&bytes, &to)) {

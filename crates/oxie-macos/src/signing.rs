@@ -327,7 +327,7 @@ impl SigningHandler {
         panel.setNameFieldStringValue(&NSString::from_str(&format!("{stem} signed.pdf")));
         #[allow(deprecated)]
         panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[NSString::from_str("pdf")])));
-        if let Some(folder) = source.parent() {
+        if let Some(folder) = crate::new_pdf::home(&source) {
             let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&folder.to_string_lossy()));
             panel.setDirectoryURL(Some(&url));
         }

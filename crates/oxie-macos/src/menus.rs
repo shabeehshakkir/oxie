@@ -51,6 +51,10 @@ pub fn build_main_menu(
     // File menu
     let file_item = NSMenuItem::new(mtm);
     let file_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("File"));
+    add_item(mtm, &file_menu, "New PDF", Some(sel!(newPdf:)), "n");
+    add_item(mtm, &file_menu, "New PDF from Pictures…", Some(sel!(newPdfFromPictures:)), "");
+    add_item(mtm, &file_menu, "New PDF from Clipboard", Some(sel!(newPdfFromClipboard:)), "");
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_item(mtm, &file_menu, "Open...", Some(sel!(openDocument:)), "o");
     add_item_mod(
         mtm,
@@ -66,6 +70,14 @@ pub fn build_main_menu(
         "Library",
         Some(sel!(showLibrary:)),
         "l",
+        NSEventModifierFlags::Command | NSEventModifierFlags::Option,
+    );
+    add_item_mod(
+        mtm,
+        &file_menu,
+        "PDF Studio",
+        Some(sel!(openStudio:)),
+        "n",
         NSEventModifierFlags::Command | NSEventModifierFlags::Option,
     );
     add_item(mtm, &file_menu, "New Tab", Some(sel!(newTab:)), "t");

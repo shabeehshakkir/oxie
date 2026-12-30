@@ -2,8 +2,10 @@ pub mod annotations;
 pub mod citation;
 pub mod cited;
 pub mod preview;
+pub mod control;
 pub mod crop;
 pub mod diff;
+pub mod design;
 pub mod document;
 pub mod docx;
 pub mod engine;
@@ -25,6 +27,9 @@ pub mod viewport;
 
 pub use annotations::{AnnotationStore, HighlightColor, NoteKind, PageMarkup, StudyAnnotation};
 pub use citation::{CitationStyle, RefKind, Reference};
+pub use control::{
+    Control, ControlAction, ControlKind, PlacedControl, control_for_blank, label_beside, resized_control, web_address,
+};
 pub use crop::{
     AutoCropMode, PageMargins, compute_move_pages_dest, detect_content_bounds_bgra,
     parse_margin_spec, split_groups_from_dividers, union_content_bounds, unrotate_page_rect,

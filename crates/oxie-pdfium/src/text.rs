@@ -121,6 +121,41 @@ fn dest_point(lib: &PdfiumLib, dest: FPDF_DEST) -> Option<(f32, f32)> {
     }
 }
 
+/// What a link leads to. `place` makes the target of a destination and its page.
+/// Caller must hold `lib.api_lock`.
+pub(crate) fn link_target(
+    lib: &PdfiumLib,
+    doc: FPDF_DOCUMENT,
+    link: FPDF_LINK,
+    mut place: impl FnMut(FPDF_DEST, u32) -> LinkTarget,
+) -> Option<LinkTarget> {
+    let mut to = |dest: FPDF_DEST| {
+        if dest.is_null() {
+            return None;
+        }
+        let page = unsafe { (lib.fns.FPDFDest_GetDestPageIndex)(doc, dest) };
+        u32::try_from(page).ok().map(|page| place(dest, page))
+    };
+    if let Some(target) = to(unsafe { (lib.fns.FPDFLink_GetDest)(doc, link) }) {
+        return Some(target);
+    }
+    let action = unsafe { (lib.fns.FPDFLink_GetAction)(link) };
+    if action.is_null() {
+        return None;
+    }
+    match unsafe { (lib.fns.FPDFAction_GetType)(action) } {
+        PDFACTION_GOTO => to(unsafe { (lib.fns.FPDFAction_GetDest)(doc, action) }),
+        PDFACTION_URI => {
+            let len = unsafe { (lib.fns.FPDFAction_GetURIPath)(doc, action, std::ptr::null_mut(), 0) };
+            let mut buf = vec![0u8; len as usize];
+            let written = unsafe { (lib.fns.FPDFAction_GetURIPath)(doc, action, buf.as_mut_ptr().cast(), len) };
+            let uri = String::from_utf8_lossy(buf.get(..(written as usize).saturating_sub(1))?).into_owned();
+            (!uri.is_empty()).then_some(LinkTarget::ExternalUri(uri))
+        }
+        _ => None,
+    }
+}
+
 pub fn extract_page_links(
     lib: &PdfiumLib,
     doc: FPDF_DOCUMENT,
@@ -172,58 +207,8 @@ pub fn extract_page_links(
         }
         let rect = frame.rect_from_pdf([raw_rect.left, raw_rect.bottom, raw_rect.right, raw_rect.top]);
 
-        let dest = unsafe { (lib.fns.FPDFLink_GetDest)(doc, link) };
-        if !dest.is_null() {
-            let idx = unsafe { (lib.fns.FPDFDest_GetDestPageIndex)(doc, dest) };
-            if idx >= 0 {
-                links.push(PageLink {
-                    rect,
-                    target: target_of(dest, idx as u32),
-                });
-                continue;
-            }
-        }
-
-        let action = unsafe { (lib.fns.FPDFLink_GetAction)(link) };
-        if !action.is_null() {
-            let kind = unsafe { (lib.fns.FPDFAction_GetType)(action) };
-            if kind == PDFACTION_GOTO {
-                let d = unsafe { (lib.fns.FPDFAction_GetDest)(doc, action) };
-                if !d.is_null() {
-                    let idx = unsafe { (lib.fns.FPDFDest_GetDestPageIndex)(doc, d) };
-                    if idx >= 0 {
-                        links.push(PageLink {
-                            rect,
-                            target: target_of(d, idx as u32),
-                        });
-                    }
-                }
-            } else if kind == PDFACTION_URI {
-                let len = unsafe {
-                    (lib.fns.FPDFAction_GetURIPath)(doc, action, std::ptr::null_mut(), 0)
-                };
-                if len > 1 {
-                    let mut buf = vec![0u8; len as usize];
-                    let written = unsafe {
-                        (lib.fns.FPDFAction_GetURIPath)(
-                            doc,
-                            action,
-                            buf.as_mut_ptr().cast(),
-                            len,
-                        )
-                    };
-                    if written > 1 {
-                        let slice = &buf[..(written as usize).saturating_sub(1)];
-                        let uri = String::from_utf8_lossy(slice).to_string();
-                        if !uri.is_empty() {
-                            links.push(PageLink {
-                                rect,
-                                target: LinkTarget::ExternalUri(uri),
-                            });
-                        }
-                    }
-                }
-            }
+        if let Some(target) = link_target(lib, doc, link, &mut target_of) {
+            links.push(PageLink { rect, target });
         }
     }
 

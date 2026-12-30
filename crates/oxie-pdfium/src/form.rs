@@ -4,12 +4,13 @@
 use std::ffi::{c_int, c_ulong};
 
 use oxie_core::{
-    EngineError, FormField, FormFieldKind, FormFieldSource, PageFormLayout, PageFrame, PageIndex, PageRect,
+    Control, ControlAction, ControlKind, EngineError, FormField, FormFieldKind, FormFieldSource, LinkTarget,
+    PageFormLayout, PageFrame, PageIndex, PageRect, PlacedControl,
     PageSize, PageText, TextChar, TypedNote, VectorBox, VectorSegment, analyze_page_form,
 };
 
 use crate::bindings::{
-    FPDF_ANNOT_FREETEXT, FPDF_ANNOT_INK, FPDF_ANNOT_STAMP, FPDF_ANNOT_WIDGET, FPDF_DOCUMENT, FPDF_FORMFIELD_CHECKBOX, FPDF_FORMFIELD_COMBOBOX,
+    FPDF_ANNOT_FREETEXT, FPDF_ANNOT_INK, FPDF_ANNOT_LINK, FPDF_ANNOT_STAMP, FPDF_ANNOT_WIDGET, FPDF_ANNOTATION, FPDF_DOCUMENT, FPDF_FORMFIELD_PUSHBUTTON, FPDF_FORMFLAG_REQUIRED, FPDF_FORMFIELD_CHECKBOX, FPDF_FORMFIELD_COMBOBOX,
     FPDF_FORMFIELD_LISTBOX, FPDF_FORMFIELD_RADIOBUTTON, FPDF_FORMFIELD_TEXTFIELD, FPDF_FORMHANDLE,
     FPDF_FORMFLAG_READONLY, FPDF_FORMFLAG_TEXT_MULTILINE, FPDF_PAGE, FPDF_PAGEOBJ_FORM,
     FPDF_PAGEOBJ_IMAGE, FPDF_PAGEOBJ_PATH, FPDF_PAGEOBJECT, FPDF_SEGMENT_BEZIERTO, FPDF_SEGMENT_LINETO,
@@ -26,6 +27,12 @@ const IDENTITY_MATRIX: FS_MATRIX = FS_MATRIX {
     e: 0.0,
     f: 0.0,
 };
+
+fn annot_rect(lib: &PdfiumLib, annot: FPDF_ANNOTATION, frame: &PageFrame) -> Option<PageRect> {
+    let mut r = FS_RECTF { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 };
+    let ok = unsafe { (lib.fns.FPDFAnnot_GetRect)(annot, &mut r) } != 0;
+    ok.then(|| frame.rect_from_pdf([r.left, r.bottom, r.right, r.top]))
+}
 
 fn concat_matrix(outer: FS_MATRIX, inner: FS_MATRIX) -> FS_MATRIX {
     FS_MATRIX {
@@ -78,6 +85,7 @@ pub fn extract_page_form_layout(
     let signatures = crate::signature::list(lib, page, page_size);
     let shapes = crate::shape::list(lib, page, page_size).into_iter().map(|(_, s)| s).collect();
     let mut acro_fields = Vec::new();
+    let mut controls = Vec::new();
 
     if !form_handle.is_null() {
         let annot_count = unsafe { (lib.fns.FPDFPage_GetAnnotCount)(page) }.max(0);
@@ -87,22 +95,29 @@ pub fn extract_page_form_layout(
                 continue;
             }
             let subtype = unsafe { (lib.fns.FPDFAnnot_GetSubtype)(annot) };
+            if subtype == FPDF_ANNOT_LINK
+                && let Some(rect) = annot_rect(lib, annot, &frame)
+            {
+                let link = unsafe { (lib.fns.FPDFAnnot_GetLink)(annot) };
+                let to_page = |_, page| LinkTarget::InternalPage(PageIndex::new(page), None);
+                let action = match crate::text::link_target(lib, doc, link, to_page) {
+                    Some(LinkTarget::InternalPage(page, _)) => ControlAction::Page(page),
+                    Some(LinkTarget::ExternalUri(uri)) => ControlAction::Web(uri),
+                    None => ControlAction::None,
+                };
+                let control =
+                    Control { kind: ControlKind::Link { action }, rect, name: String::new(), required: false };
+                controls.push(PlacedControl { annot_index: i as u32, control });
+            }
             if subtype != FPDF_ANNOT_WIDGET {
                 unsafe { (lib.fns.FPDFPage_CloseAnnot)(annot) };
                 continue;
             }
 
-            let mut fs_rect = FS_RECTF {
-                left: 0.0,
-                top: 0.0,
-                right: 0.0,
-                bottom: 0.0,
-            };
-            if unsafe { (lib.fns.FPDFAnnot_GetRect)(annot, &mut fs_rect) } == 0 {
+            let Some(rect) = annot_rect(lib, annot, &frame) else {
                 unsafe { (lib.fns.FPDFPage_CloseAnnot)(annot) };
                 continue;
-            }
-            let rect = frame.rect_from_pdf([fs_rect.left, fs_rect.bottom, fs_rect.right, fs_rect.top]);
+            };
             let ftype = unsafe { (lib.fns.FPDFAnnot_GetFormFieldType)(form_handle, annot) };
             let flags = unsafe { (lib.fns.FPDFAnnot_GetFormFieldFlags)(form_handle, annot) };
             let read_only = (flags & FPDF_FORMFLAG_READONLY) != 0;
@@ -171,6 +186,21 @@ pub fn extract_page_form_layout(
             };
 
             unsafe { (lib.fns.FPDFPage_CloseAnnot)(annot) };
+            let control_kind = match &kind {
+                Some(FormFieldKind::TextField { multiline, .. }) => {
+                    ControlKind::Text { multiline: *multiline, comb: None }
+                }
+                Some(FormFieldKind::CheckBox { .. }) => ControlKind::CheckBox,
+                Some(FormFieldKind::ComboBox { options, .. }) => ControlKind::Choice { options: options.clone() },
+                // The document session adds what it says and does.
+                None if ftype == FPDF_FORMFIELD_PUSHBUTTON => {
+                    ControlKind::Button { title: String::new(), color: [128; 3], action: ControlAction::None }
+                }
+                _ => ControlKind::Other,
+            };
+            let required = (flags & FPDF_FORMFLAG_REQUIRED) != 0;
+            let control = Control { kind: control_kind, rect, name: name.clone(), required };
+            controls.push(PlacedControl { annot_index: i as u32, control });
             if let Some(kind) = kind {
                 acro_fields.push(FormField {
                     id: 0,
@@ -246,6 +276,7 @@ pub fn extract_page_form_layout(
         .then(|| (images.pixels / images.area).sqrt());
     layout.signatures = signatures;
     layout.shapes = shapes;
+    layout.controls = controls;
     layout.attach_annotations(notes, &marks);
     Ok(layout)
 }

@@ -1616,6 +1616,12 @@ pub fn apply_command_to_doc(
             let _ = regions;
             Err(EngineError::Edit("redaction is applied by the document session".to_string()))
         }
+        DocumentCommand::PutControls { .. }
+        | DocumentCommand::ChangeControl { .. }
+        | DocumentCommand::RemoveControl { .. }
+        | DocumentCommand::ClearForm => {
+            Err(EngineError::Edit("fields are changed by the document session".to_string()))
+        }
     }
 }
 
@@ -2061,6 +2067,22 @@ fn import_pdf_pages_into(
     }
     refresh_page_sizes(lib, doc, page_sizes);
     Ok(imported_count)
+}
+
+/// Make a new PDF with the pages that `command` adds to it. Caller must hold `lib.api_lock`.
+pub fn create_pdf(lib: &PdfiumLib, command: &DocumentCommand, dest: &Path) -> Result<(), EngineError> {
+    let doc = unsafe { (lib.fns.FPDF_CreateNewDocument)() };
+    if doc.is_null() {
+        return Err(EngineError::Edit("A new PDF could not be made.".to_string()));
+    }
+    let mut sizes = Vec::new();
+    let made = apply_command_to_doc(lib, doc, std::ptr::null_mut(), &mut sizes, command, Clearing::Delete)
+        .and_then(|_| save_doc_to_bytes(lib, doc));
+    unsafe { (lib.fns.FPDF_CloseDocument)(doc) };
+    if sizes.is_empty() {
+        return Err(EngineError::Edit("There is nothing to make a PDF of.".to_string()));
+    }
+    write_working_copy(&made?, dest)
 }
 
 /// Merge multiple PDF files in order into a single new PDF written atomically to `dest`.

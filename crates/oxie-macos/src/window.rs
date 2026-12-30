@@ -42,6 +42,7 @@ use crate::state::{
     AfterSave, DocumentTabState, EditTool, ToolGroup, FormFillMode, SharedGraphicsHandle, TabStateRc,
     edit_color_for_index,
 };
+use crate::field_bar::{FieldBar, FieldPick};
 use crate::shape_bar::{Pick, ShapeBar};
 use crate::shape_tool::Change;
 use crate::signing::{SigningHandler, short_status};
@@ -70,6 +71,7 @@ pub struct OxieWindowController {
     form_sub_bar: FormSubBar,
     text_sub_bar: TextSubBar,
     shape_bar: ShapeBar,
+    field_bar: FieldBar,
     mark_bar: MarkBar,
     hud: FloatingHud,
     next_volume: NextVolume,
@@ -442,6 +444,19 @@ impl OxieWindowController {
         );
         main_container.addSubview(&shape_bar.view);
 
+        let wh_field = weak_holder.clone();
+        let field_bar = FieldBar::new(
+            mtm,
+            Box::new(move |pick| {
+                if let Some(rc) = wh_field.borrow().upgrade()
+                    && let Ok(c) = rc.try_borrow()
+                {
+                    c.pick_field(pick);
+                }
+            }),
+        );
+        main_container.addSubview(&field_bar.view);
+
         let wh_mark = weak_holder.clone();
         let mark_bar = MarkBar::new(
             mtm,
@@ -739,6 +754,7 @@ impl OxieWindowController {
             form_sub_bar,
             text_sub_bar,
             shape_bar,
+            field_bar,
             mark_bar,
             hud,
             next_volume,
@@ -1015,6 +1031,9 @@ impl OxieWindowController {
         self.shape_bar
             .set_visible(self.open_tools.is_some() && edit_tool == EditTool::Shape);
         self.shape_bar.sync(self.state.borrow().shape_style);
+        self.field_bar.set_visible(self.open_tools.is_some() && edit_tool == EditTool::Fields);
+        let fields = self.pdf_view.fields();
+        self.field_bar.sync(fields.kind(), fields.picked().is_some());
         let styles = edit_tool.markup_kind().filter(|k| MarkStyle::choices(*k).len() > 1);
         if let Some(kind) = styles {
             self.mark_bar.sync(kind, [active_rgba[0], active_rgba[1], active_rgba[2]]);
@@ -1070,6 +1089,8 @@ impl OxieWindowController {
         self.text_sub_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.shape_bar
+            .reposition(sz.width, sz.height, top_margin, self.find_visible);
+        self.field_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.mark_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
@@ -1770,6 +1791,12 @@ impl OxieWindowController {
         self.highlight_bar.set_visible(true);
     }
 
+    /// Open the Edit tools, ready for typing on an empty page.
+    pub fn begin_writing(&mut self) {
+        self.toggle_tools(ToolGroup::Edit);
+        self.select_edit_tool(EditTool::Text);
+    }
+
     /// Open the Edit tools and run one of the signing actions.
     pub fn start_signing(&mut self, action: objc2::runtime::Sel) {
         if self.open_tools != Some(ToolGroup::Edit) {
@@ -1796,8 +1823,34 @@ impl OxieWindowController {
         self.form_sub_bar.set_visible(false);
         self.text_sub_bar.set_visible(false);
         self.shape_bar.set_visible(false);
+        self.field_bar.set_visible(false);
         self.mark_bar.open.set(false);
         self.mark_bar.set_visible(false);
+        self.pdf_view.render_now();
+        self.refresh_status();
+    }
+
+    fn pick_field(&self, pick: FieldPick) {
+        match pick {
+            FieldPick::Kind(kind) => {
+                self.pdf_view.settle_field();
+                self.pdf_view.fields().choose_kind(kind);
+            }
+            FieldPick::Options => self.pdf_view.show_field_options(),
+            FieldPick::Blanks => {
+                self.pdf_view.settle_field();
+                let mut st = self.state.borrow_mut();
+                let page = st.active_page();
+                let controls = crate::field_tool::fields_for_blanks(&st, page);
+                if controls.is_empty() {
+                    drop(st);
+                    let text = "Lines and boxes to fill in are found by their shape. Place fields yourself where there are none.";
+                    crate::saving::tell(&self.window, "No blanks were found on this page.", text);
+                    return;
+                }
+                st.submit_command(DocumentCommand::PutControls { page, controls, framed: false });
+            }
+        }
         self.pdf_view.render_now();
         self.refresh_status();
     }
@@ -1844,6 +1897,11 @@ impl OxieWindowController {
         self.state.borrow().has_changes()
     }
 
+    /// Whether closing it now would lose something.
+    pub fn needs_saving(&self) -> bool {
+        self.has_unsaved_changes() || crate::new_pdf::has_content(&self.state.borrow().path)
+    }
+
     pub fn select_form_mode(&mut self, mode: FormFillMode) {
         {
             let mut st = self.state.borrow_mut();
@@ -1865,7 +1923,7 @@ impl OxieWindowController {
             st.hand_tool = false;
             st.hover_page_pt = None;
             st.needs_redraw = true;
-            if tool == EditTool::FormFill {
+            if matches!(tool, EditTool::FormFill | EditTool::Fields) {
                 let vis = st.layout.visible_pages(st.viewport.visible_doc_rect());
                 for p in vis {
                     let pg = PageIndex::new(p as u32);
@@ -1910,6 +1968,7 @@ impl OxieWindowController {
             st.selection_snapshot().is_some() && st.edit_tool.is_markup_selection()
         };
         self.pdf_view.recolor_placement();
+        self.pdf_view.recolor_field([rgba[0], rgba[1], rgba[2]]);
         if has_markup_sel {
             self.commit_selection_markup();
         } else {

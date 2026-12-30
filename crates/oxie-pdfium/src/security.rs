@@ -418,9 +418,11 @@ pub(crate) fn pdf_areas(
     Ok(out)
 }
 
+/// What the codes 0x80 to 0x9f mean in WinAnsi.
+pub(crate) const WIN_ANSI_HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
+
 /// Letter widths of one of the fonts every PDF reader supplies. Caller must hold `lib.api_lock`.
 pub(crate) fn standard_font_widths(lib: &PdfiumLib, name: &str) -> Option<Vec<f64>> {
-    const HIGH: &str = "€\u{81}‚ƒ„…†‡ˆ‰Š‹Œ\u{8d}Ž\u{8f}\u{90}‘’“”•–—˜™š›œ\u{9d}žŸ";
     let name = CString::new(name).ok()?;
     let doc = unsafe { (lib.fns.FPDF_CreateNewDocument)() };
     if doc.is_null() {
@@ -430,7 +432,7 @@ pub(crate) fn standard_font_widths(lib: &PdfiumLib, name: &str) -> Option<Vec<f6
     let widths = (!font.is_null()).then(|| {
         let widths = (0..=255u8).map(|code| {
             let ch = match code {
-                0x80..=0x9f => HIGH.chars().nth(usize::from(code - 0x80)).unwrap_or(' '),
+                0x80..=0x9f => WIN_ANSI_HIGH.chars().nth(usize::from(code - 0x80)).unwrap_or(' '),
                 _ => char::from(code),
             };
             let mut width = 0.0;

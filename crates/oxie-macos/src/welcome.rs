@@ -530,10 +530,11 @@ fn add_start_side(mtm: MainThreadMarker, root: &NSView) {
         root.addSubview(&b);
         b
     };
-    let open = button("Open PDF…", sel!(openDocument:), 168.0);
+    let open = button("Open PDF…", sel!(openDocument:), 172.0);
     open.setBezelColor(Some(&NSColor::controlAccentColor()));
-    button("Open Library", sel!(showLibrary:), 128.0);
-    button("Merge PDFs…", sel!(toolsMergePdfs:), 88.0);
+    button("Open Library", sel!(showLibrary:), 134.0);
+    button("Open PDF Studio", sel!(openStudio:), 96.0);
+    button("Merge PDFs…", sel!(toolsMergePdfs:), 58.0);
     let hint = centered("Or drop a PDF anywhere here", (11.0, 0.0), &NSColor::tertiaryLabelColor(), 34.0, 15.0);
     hint.setIdentifier(Some(&NSString::from_str(crate::updates::HINT_ID)));
 }

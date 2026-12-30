@@ -29,13 +29,14 @@ fn tools_end(group: ToolGroup) -> f64 {
     TOOLS_X + group.tools().len() as f64 * TOOL_STEP
 }
 
-const TOOL_SPECS: [(EditTool, &str, &str); 9] = [
+const TOOL_SPECS: [(EditTool, &str, &str); 10] = [
     (EditTool::FormFill, "checklist", "Fill Forms, Tick Boxes & Edit Table Columns"),
     (EditTool::Highlight, "highlighter", "Highlight Text (click again for styles)"),
     (EditTool::Underline, "underline", "Underline Text (click again for styles)"),
     (EditTool::Strikeout, "strikethrough", "Strikethrough Text"),
     (EditTool::Text, "character.textbox", "Add Text"),
     (EditTool::Sign, "signature", "Sign"),
+    (EditTool::Fields, "rectangle.and.hand.point.up.left", "Add Fields, Buttons & Links"),
     (EditTool::Ink, "scribble.variable", "Draw Freehand Ink"),
     (EditTool::Shape, "square.on.circle", "Shapes, Lines & Arrows"),
     (EditTool::Eraser, "eraser", "Erase Annotation"),

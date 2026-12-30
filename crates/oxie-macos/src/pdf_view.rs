@@ -24,13 +24,15 @@ use objc2_quartz_core::{CALayer, CAMetalLayer};
 use oxie_core::{
     BASELINE_DROP, CheckStyle, DocumentCommand, FILL_INSET_PT, HighlightColor, FormField, FormFieldKind,
     FormFieldSource, LinkTarget, PageFormLayout, PageIndex, PagePoint, PageRect, PageTurner,
-    ScrollPhase, SignatureArt, ViewportPoint,
+    ScrollPhase, SignatureArt, ViewportPoint, ControlAction, ControlKind, web_address,
     comb_characters, comb_font_size, fit_text, free_text_height, resize_free_rect, FREE_LINE_CENTER,
 };
 
 use crate::hover_preview::{HoverPreview, REST_MS};
 use crate::placement::{Placement, PlacementView, Purpose, kept_on_page};
 use crate::pen_tool::PenTool;
+use crate::field_options::Answer;
+use crate::field_tool::FieldTool;
 use crate::shape_tool::{Change, ShapeTool, ShapeView};
 use crate::signature_store;
 use crate::notes::NoteItem;
@@ -193,6 +195,7 @@ pub struct OxiePdfViewIvars {
     last_safe_top: Cell<f64>,
     placement: RefCell<Option<Placement>>,
     shapes: ShapeTool,
+    fields: FieldTool,
     pen: PenTool,
     preview: HoverPreview,
     on_sign: Box<dyn Fn(objc2::runtime::Sel)>,
@@ -209,6 +212,11 @@ define_class!(
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(showFieldOptions))]
+        fn field_options_due(&self) {
+            self.show_field_options();
         }
 
         #[unsafe(method(formMarkTick:))]
@@ -564,21 +572,27 @@ define_class!(
                 (ruler, hand, edit_tool, form_mode, over_link, over_text, hover_changed, over_cb, over_cell, stamp_moved)
             };
 
-            let over_shape = edit_tool == EditTool::Shape && {
-                let st = rc.borrow();
-                st.screen_to_page_point(loc).is_some_and(|(page, at)| self.ivars().shapes.would_move(&st, page, at))
+            let over_shape = {
+                let (st, v) = (rc.borrow(), self.ivars());
+                st.screen_to_page_point(loc).is_some_and(|(page, at)| match edit_tool {
+                    EditTool::Shape => v.shapes.would_move(&st, page, at),
+                    EditTool::Fields => v.fields.would_move(&st, page, at),
+                    _ => false,
+                })
             };
+            let uses_buttons = matches!(edit_tool, EditTool::Browse | EditTool::FormFill);
+            let over_link = over_link || (uses_buttons && rc.borrow().button_at(loc).is_some());
             if hand || over_shape {
                 NSCursor::openHandCursor().set();
             } else if over_cb
                 || (edit_tool == EditTool::FormFill && form_mode.check_style().is_some())
                 || edit_tool == EditTool::Eraser
-                || (over_link && edit_tool != EditTool::Shape)
+                || (over_link && !matches!(edit_tool, EditTool::Shape | EditTool::Fields))
             {
                 NSCursor::pointingHandCursor().set();
             } else if over_cell || edit_tool == EditTool::Text || edit_tool.is_markup_selection() {
                 NSCursor::IBeamCursor().set();
-            } else if matches!(edit_tool, EditTool::Ink | EditTool::Shape | EditTool::Sign) {
+            } else if matches!(edit_tool, EditTool::Ink | EditTool::Shape | EditTool::Fields | EditTool::Sign) {
                 NSCursor::crosshairCursor().set();
             } else if edit_tool == EditTool::FormFill || over_text {
                 NSCursor::IBeamCursor().set();
@@ -649,6 +663,28 @@ define_class!(
                 }
                 if active_tool == EditTool::Sign {
                     self.sign_at(page, at);
+                    return;
+                }
+            }
+            if active_tool == EditTool::Fields {
+                if let Some((page, at)) = clicked_page_pt {
+                    self.ivars().fields.press(&mut rc.borrow_mut(), page, at);
+                } else {
+                    self.settle_field();
+                }
+                self.render_now();
+                self.notify_change();
+                if event.clickCount() == 2 && self.ivars().fields.picked().is_none() {
+                    // Still held down by this click.
+                    self.ivars().fields.release(&mut rc.borrow_mut());
+                    self.show_field_options();
+                }
+                return;
+            }
+            if matches!(active_tool, EditTool::FormFill | EditTool::Browse) {
+                let action = rc.borrow().button_at(loc).cloned();
+                if let Some(action) = action {
+                    self.run_button(&action);
                     return;
                 }
             }
@@ -908,6 +944,18 @@ define_class!(
                 return;
             }
 
+            if self.ivars().fields.is_dragging() {
+                let even = event.modifierFlags().contains(objc2_app_kit::NSEventModifierFlags::Shift);
+                {
+                    let st = rc.borrow();
+                    if let Some((page, to)) = st.screen_to_page_point(loc) {
+                        self.ivars().fields.drag(&st, page, to, even);
+                    }
+                }
+                self.track_field();
+                return;
+            }
+
             if !self.ivars().is_dragging_selection.get() {
                 return;
             }
@@ -963,6 +1011,12 @@ define_class!(
                     self.render_now();
                     return;
                 }
+                if self.ivars().fields.is_dragging() {
+                    self.ivars().fields.release(&mut rc.borrow_mut());
+                    self.render_now();
+                    self.notify_change();
+                    return;
+                }
                 if self.ivars().shapes.is_dragging() {
                     self.ivars().shapes.release();
                     self.track_shape();
@@ -1010,6 +1064,9 @@ define_class!(
                 .modifierFlags()
                 .contains(objc2_app_kit::NSEventModifierFlags::Shift);
             if self.ivars().shapes.has_selection() && self.shape_key(code, shift) {
+                return;
+            }
+            if self.ivars().fields.has_selection() && self.field_key(code, shift) {
                 return;
             }
             let mut handled = true;
@@ -1325,6 +1382,7 @@ impl OxiePdfView {
             last_safe_top: Cell::new(-1.0),
             placement: RefCell::new(None),
             shapes: ShapeTool::default(),
+            fields: FieldTool::default(),
             pen: PenTool::default(),
             preview: HoverPreview::default(),
             on_sign: cb.on_sign,
@@ -2515,6 +2573,7 @@ impl OxiePdfView {
         self.track_inline_editor();
         self.track_placement();
         self.track_shape();
+        self.track_field();
         self.ivars().pen.track(&rc.borrow());
         let has_ghosts = !self.ivars().ghosts.borrow().is_empty();
         if has_ghosts && rc.borrow().is_page_view_current() {
@@ -2732,6 +2791,7 @@ impl OxiePdfView {
     pub fn settle_placement(&self) {
         self.ivars().pen.cancel();
         self.settle_shape();
+        self.settle_field();
         self.settle_mark();
         drop(self.take_placement());
     }
@@ -2828,6 +2888,127 @@ impl OxiePdfView {
 
     fn keep_until_drawn(&self, view: Option<Retained<ShapeView>>) {
         self.ivars().ghosts.borrow_mut().extend(view.map(Retained::into_super));
+    }
+
+    pub fn fields(&self) -> &FieldTool {
+        &self.ivars().fields
+    }
+
+    fn track_field(&self) {
+        let Some(rc) = self.ivars().state.borrow().clone() else { return };
+        let ask = self.ivars().fields.track(&mut rc.borrow_mut(), self, MainThreadMarker::from(self));
+        if ask {
+            // Not while the page is being drawn.
+            let none = None::<&AnyObject>;
+            let _: () = unsafe {
+                msg_send![self, performSelector: sel!(showFieldOptions), withObject: none, afterDelay: 0.0_f64]
+            };
+        }
+    }
+
+    /// Put down the picked field, button or link where it is now.
+    pub fn settle_field(&self) {
+        crate::field_options::close();
+        if let Some(rc) = self.ivars().state.borrow().clone() {
+            self.ivars().fields.settle(&mut rc.borrow_mut());
+        }
+    }
+
+    /// Change what is picked, and show that.
+    fn edit_field(&self, change: impl FnOnce(&FieldTool, &mut DocumentTabState)) {
+        if let Some(rc) = self.ivars().state.borrow().clone() {
+            change(&self.ivars().fields, &mut rc.borrow_mut());
+        }
+        self.render_now();
+        self.notify_change();
+    }
+
+    /// Give a picked button this color.
+    pub fn recolor_field(&self, color: [u8; 3]) {
+        if let Some(rc) = self.ivars().state.borrow().clone() {
+            self.ivars().fields.recolor(&mut rc.borrow_mut(), color);
+        }
+    }
+
+    /// Ask what the picked field, button or link is called and does.
+    pub fn show_field_options(&self) {
+        let fields = &self.ivars().fields;
+        let (Some((_, control)), Some(frame), Some(rc)) =
+            (fields.picked(), fields.frame(), self.ivars().state.borrow().clone())
+        else {
+            return;
+        };
+        if control.kind == ControlKind::Other {
+            return;
+        }
+        let page_count = rc.borrow().page_count();
+        let this = self.retain();
+        let done = Box::new(move |answer| {
+            this.edit_field(|fields, st| match answer {
+                Answer::Changed(control) => fields.change(st, control),
+                Answer::Delete => fields.delete(st),
+            });
+            if let Some(window) = this.window() {
+                window.makeFirstResponder(Some(&this));
+            }
+        });
+        crate::field_options::show(self, frame, control, page_count, done);
+    }
+
+    /// Keys for the picked field. Gives whether this was one.
+    fn field_key(&self, code: u16, far: bool) -> bool {
+        let step = if far { 10.0 } else { 1.0 };
+        let by = match code {
+            36 | 76 => {
+                self.show_field_options();
+                return true;
+            }
+            53 => {
+                self.settle_field();
+                self.render_now();
+                self.notify_change();
+                return true;
+            }
+            51 | 117 => {
+                self.edit_field(FieldTool::delete);
+                return true;
+            }
+            123 => (-step, 0.0),
+            124 => (step, 0.0),
+            125 => (0.0, step),
+            126 => (0.0, -step),
+            _ => return false,
+        };
+        self.edit_field(|fields, st| fields.nudge(st, by.0, by.1));
+        true
+    }
+
+    /// Do what a button in the PDF is for.
+    fn run_button(&self, action: &ControlAction) {
+        let Some(rc) = self.ivars().state.borrow().clone() else { return };
+        match action {
+            ControlAction::None => return,
+            ControlAction::Page(page) => rc.borrow_mut().go_to_page(*page),
+            ControlAction::Web(address) => {
+                // Only addresses: anything else could open a program.
+                let url = web_address(address).and_then(|a| NSURL::URLWithString(&NSString::from_str(&a)));
+                if let Some(url) = url {
+                    NSWorkspace::sharedWorkspace().openURL(&url);
+                }
+                return;
+            }
+            ControlAction::Print => {
+                let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::from(self));
+                let none = None::<&AnyObject>;
+                let _: () = unsafe {
+                    msg_send![&*app, sendAction: sel!(printDocument:), to: none, from: none]
+                };
+                return;
+            }
+            ControlAction::ClearForm => rc.borrow_mut().submit_command(DocumentCommand::ClearForm),
+        }
+        self.render_now();
+        self.notify_change();
     }
 
     /// Keys for the selected shape. Gives whether this was one.

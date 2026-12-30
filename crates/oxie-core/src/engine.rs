@@ -4,6 +4,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::annotations::{NoteKind, PageMarkup};
+use crate::control::Control;
 use crate::crop::{AutoCropMode, PageMargins};
 use crate::redact::{EncryptOptions, RedactionRegion, ScrubOptions};
 use crate::document::{
@@ -355,6 +356,26 @@ pub enum DocumentCommand {
     RedactRegions {
         regions: Vec<RedactionRegion>,
     },
+    /// Put form fields, buttons or links on a page.
+    PutControls {
+        page: PageIndex,
+        controls: Vec<Control>,
+        /// Draw their boxes. Blanks on the page have their own.
+        framed: bool,
+    },
+    ChangeControl {
+        page: PageIndex,
+        annot_index: u32,
+        /// As it was read. Only what differs is written.
+        before: Control,
+        after: Control,
+    },
+    RemoveControl {
+        page: PageIndex,
+        annot_index: u32,
+    },
+    /// Empty every field in the document.
+    ClearForm,
 }
 
 /// Abstract PDF engine factory.

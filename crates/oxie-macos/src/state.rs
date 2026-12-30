@@ -62,7 +62,7 @@ impl ToolGroup {
                 EditTool::Shape,
                 EditTool::Eraser,
             ],
-            Self::Edit => &[EditTool::FormFill, EditTool::Text, EditTool::Sign, EditTool::Eraser],
+            Self::Edit => &[EditTool::FormFill, EditTool::Text, EditTool::Sign, EditTool::Fields, EditTool::Eraser],
         }
     }
 }
@@ -80,6 +80,8 @@ pub enum EditTool {
     Text,
     Ink,
     Shape,
+    /// Making form fields, buttons and links, not using them.
+    Fields,
     Eraser,
 }
 
@@ -95,6 +97,7 @@ impl EditTool {
             Self::Text => "Add Text",
             Self::Ink => "Draw Ink",
             Self::Shape => "Shapes",
+            Self::Fields => "Fields & Links",
             Self::Eraser => "Eraser",
         }
     }
@@ -349,6 +352,10 @@ pub struct DocumentTabState {
     /// What to do once the document is saved.
     pub after_save: AfterSave,
     pub form_requested: HashSet<PageIndex>,
+    /// Pages that were edited since their layout was read.
+    stale_layouts: HashSet<PageIndex>,
+    /// The field, button or link that is being changed, which is drawn by its tool.
+    pub picked_control: Option<(PageIndex, u32)>,
     pub form_has_text: HashSet<PageIndex>,
     pub ocr_pages: HashSet<PageIndex>,
     ocr_notified: bool,
@@ -534,6 +541,8 @@ impl DocumentTabState {
             scan_resolution: HashMap::new(),
             after_save: AfterSave::Stay,
             form_requested: HashSet::new(),
+            stale_layouts: HashSet::new(),
+            picked_control: None,
             form_has_text: HashSet::new(),
             ocr_pages: HashSet::new(),
             ocr_notified: false,
@@ -582,6 +591,9 @@ impl DocumentTabState {
     }
 
     pub fn save_reading_state(&self) {
+        if crate::new_pdf::is_untitled(&self.path) {
+            return;
+        }
         let saved = SavedDocState {
             last_page: self.active_page().0,
             zoom: self.viewport.zoom,
@@ -709,7 +721,10 @@ impl DocumentTabState {
 
     /// The document is the file at `path` from now on.
     pub fn adopt(&mut self, path: PathBuf) {
-        self.path = path;
+        let old = std::mem::replace(&mut self.path, path);
+        if old != self.path {
+            crate::new_pdf::discard(&old);
+        }
         self.note_file();
         self.file_size_bytes = std::fs::metadata(&self.path).map_or(self.file_size_bytes, |m| m.len());
         self.title = crate::library::read(|l| l.titles.get(&self.path).cloned()).unwrap_or_else(|| self.original_title());
@@ -737,6 +752,12 @@ impl DocumentTabState {
         if let Some(drafts) = crate::drafts::all() {
             drafts.forget(&self.path);
         }
+    }
+
+    /// The user does not want what is not saved.
+    pub fn throw_away(&self) {
+        self.forget_draft();
+        crate::new_pdf::discard(&self.path);
     }
 
     /// Whether `path` is where unsaved edits are kept, and no longer or not yet useful otherwise.
@@ -854,6 +875,27 @@ impl DocumentTabState {
             rr.width,
             rr.height,
         )))
+    }
+
+    /// Whether what is known about the fields of a page includes every edit so far.
+    pub fn layout_is_current(&self, page: PageIndex) -> bool {
+        self.pending_edits == 0 && !self.stale_layouts.contains(&page) && self.form_layouts.contains_key(&page)
+    }
+
+    /// What the button at a point does.
+    pub fn button_at(&self, pt: ViewportPoint) -> Option<&oxie_core::ControlAction> {
+        let (page, at) = self.screen_to_page_point(pt)?;
+        let controls = &self.form_layouts.get(&page)?.controls;
+        controls.iter().rev().find_map(|c| match &c.control.kind {
+            oxie_core::ControlKind::Button { action, .. } if c.control.rect.contains(at) => Some(action),
+            _ => None,
+        })
+    }
+
+    pub fn go_to_page(&mut self, page: PageIndex) {
+        let layout = self.layout.clone();
+        self.viewport.jump_to_page(page, &layout, true);
+        self.bump_and_request();
     }
 
     pub fn selection_snapshot(&self) -> Option<(PageIndex, Vec<PageRect>, String)> {
@@ -1355,7 +1397,8 @@ impl DocumentTabState {
                     self.active_inline_field = renumber(self.active_inline_field);
                     self.hovered_field = renumber(self.hovered_field);
                     self.form_layouts.insert(page, layout);
-                    if has_acro || self.edit_tool == EditTool::FormFill {
+                    self.stale_layouts.remove(&page);
+                    if has_acro || matches!(self.edit_tool, EditTool::FormFill | EditTool::Fields) {
                         any_visual = true;
                     }
                 }
@@ -1385,9 +1428,11 @@ impl DocumentTabState {
                             }
                             // While filling a form, keep the current layout until its
                             // replacement arrives so Tab and clicks keep working.
-                            if !matches!(self.edit_tool, EditTool::FormFill | EditTool::Browse) {
+                            if !matches!(self.edit_tool, EditTool::FormFill | EditTool::Fields | EditTool::Browse) {
                                 self.form_layouts.remove(&page);
                             }
+                            self.stale_layouts.insert(page);
+                            self.links_requested.remove(&page);
                             self.form_requested.remove(&page);
                             self.form_has_text.remove(&page);
                             self.ocr_pages.remove(&page);
@@ -1417,6 +1462,7 @@ impl DocumentTabState {
                             self.scan_resolution.clear();
                             self.links_requested.clear();
                             self.form_layouts.clear();
+                            self.stale_layouts.clear();
                             self.form_requested.clear();
                             self.form_has_text.clear();
                             self.ocr_pages.clear();
@@ -2010,6 +2056,33 @@ impl DocumentTabState {
                 for r in text.selection_rects(lo, hi) {
                     let rr = rotate_page_rect(r, orig, self.rotation);
                     push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, color, 1.5);
+                }
+            }
+        }
+
+        if self.edit_tool == EditTool::Fields {
+            for page_layout in &self.layout.pages()[visible_range.clone()] {
+                let page = page_layout.page;
+                let (Some(form), Some(orig)) =
+                    (self.form_layouts.get(&page), self.page_sizes.get(page.as_usize()).copied())
+                else {
+                    continue;
+                };
+                for placed in &form.controls {
+                    if self.picked_control == Some((page, placed.annot_index)) {
+                        continue;
+                    }
+                    let rr = rotate_page_rect(placed.control.rect, orig, self.rotation);
+                    let [r, g, b] = if placed.control.kind.is_field() { [0.12, 0.50, 1.0] } else { [0.55, 0.34, 0.90] };
+                    push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, [r, g, b, 0.14], 2.0);
+                    for edge in [
+                        PageRect::new(rr.x, rr.y, rr.width, 1.0),
+                        PageRect::new(rr.x, rr.y + rr.height - 1.0, rr.width, 1.0),
+                        PageRect::new(rr.x, rr.y, 1.0, rr.height),
+                        PageRect::new(rr.x + rr.width - 1.0, rr.y, 1.0, rr.height),
+                    ] {
+                        push_page_overlay(&mut scene.overlays, vp, page_layout.rect, edge, [r, g, b, 0.75], 0.0);
+                    }
                 }
             }
         }

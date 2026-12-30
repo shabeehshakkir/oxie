@@ -110,7 +110,7 @@ fn export_to(
     };
     let name = format!("{}{ending}.{extension}", doc_stem(&path));
     let ctrl = ctrl.clone();
-    let to = Destination { extension, folder: path.parent(), ..Destination::pdf(&name) };
+    let to = Destination { extension, folder: crate::new_pdf::home(&path), ..Destination::pdf(&name) };
     ask_where(&window, &to, move |chosen| {
         if let Some(path) = chosen {
             ctrl.borrow().state.borrow_mut().submit_save(mode(path));
@@ -791,15 +791,8 @@ pub fn prompt_insert_pdf_pages(ctrl: &Rc<RefCell<OxieWindowController>>) {
     }
 }
 
-/// Insert one or more image files (PNG, JPEG, HEIC, TIFF, WebP) as new PDF pages.
-pub fn prompt_insert_images(ctrl: &Rc<RefCell<OxieWindowController>>) {
-    let (mtm, active_page, page_count) = {
-        let c = ctrl.borrow();
-        let mtm = MainThreadMarker::from(&*c.window);
-        let st = c.state.borrow();
-        (mtm, st.active_page(), st.page_count())
-    };
-
+/// Let the user choose pictures, and read them.
+pub fn choose_images(mtm: MainThreadMarker) -> Option<Vec<ImagePageData>> {
     let open = NSOpenPanel::openPanel(mtm);
     open.setCanChooseFiles(true);
     open.setCanChooseDirectories(false);
@@ -816,7 +809,7 @@ pub fn prompt_insert_images(ctrl: &Rc<RefCell<OxieWindowController>>) {
         NSString::from_str("bmp"),
     ])));
     if open.runModal() != NSModalResponseOK {
-        return;
+        return None;
     }
 
     let mut images = Vec::new();
@@ -833,8 +826,21 @@ pub fn prompt_insert_images(ctrl: &Rc<RefCell<OxieWindowController>>) {
             "No Supported Images",
             "Could not decode any of the selected image files.",
         );
-        return;
+        return None;
     }
+
+    Some(images)
+}
+
+/// Insert one or more image files (PNG, JPEG, HEIC, TIFF, WebP) as new PDF pages.
+pub fn prompt_insert_images(ctrl: &Rc<RefCell<OxieWindowController>>) {
+    let (mtm, active_page, page_count) = {
+        let c = ctrl.borrow();
+        let mtm = MainThreadMarker::from(&*c.window);
+        let st = c.state.borrow();
+        (mtm, st.active_page(), st.page_count())
+    };
+    let Some(images) = choose_images(mtm) else { return };
 
     let at_index = active_page.0.saturating_add(1).min(page_count);
     if let Ok(c) = ctrl.try_borrow() {
@@ -850,7 +856,23 @@ fn decode_image_to_bgra(path: &Path) -> Option<ImagePageData> {
         NSImage::alloc(),
         &NSString::from_str(&path.to_string_lossy()),
     )?;
-    let src_sz = img.size();
+    image_to_bgra(&img)
+}
+
+/// The picture that was copied last, if there is one.
+pub fn copied_image(from: &objc2_app_kit::NSPasteboard) -> Option<ImagePageData> {
+    let img = NSImage::initWithPasteboard(NSImage::alloc(), from)?;
+    image_to_bgra(&img)
+}
+
+fn image_to_bgra(img: &NSImage) -> Option<ImagePageData> {
+    // In pixels: a picture made for a sharp screen has more of them than its size says.
+    let mut src_sz = img.size();
+    for rep in img.representations().iter() {
+        if rep.pixelsWide() as f64 > src_sz.width {
+            src_sz = NSSize::new(rep.pixelsWide() as f64, rep.pixelsHigh() as f64);
+        }
+    }
     let max_dim = src_sz.width.max(src_sz.height);
     if max_dim < 1.0 {
         return None;
@@ -1162,4 +1184,21 @@ pub fn prompt_convert_to_word(ctrl: &Rc<RefCell<OxieWindowController>>) {
 /// Export all extracted text from the active PDF as a clean UTF-8 `.txt` file.
 pub fn prompt_export_plain_text(ctrl: &Rc<RefCell<OxieWindowController>>) {
     export_to(ctrl, "", "txt", |dest_path| SaveMode::ExportPlainText { dest_path });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copied_picture_becomes_a_page() {
+        let board = objc2_app_kit::NSPasteboard::pasteboardWithUniqueName();
+        assert!(copied_image(&board).is_none());
+        let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/OxieIcon.png");
+        let data = objc2_foundation::NSData::with_bytes(&std::fs::read(icon).unwrap());
+        // SAFETY: A constant of AppKit.
+        assert!(board.setData_forType(Some(&data), unsafe { objc2_app_kit::NSPasteboardTypePNG }));
+        let page = copied_image(&board).unwrap();
+        assert!(page.width_px > 0 && page.height_px > 0);
+    }
 }

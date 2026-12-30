@@ -51,6 +51,7 @@ objc2-foundation = { workspace = true, features = [
     "NSURLResponse",
     "NSURLSession",
     "NSURLCache",
+    "NSFileManager",
     "NSOperation",
 ] }
 objc2-app-kit = { workspace = true, features = [
@@ -155,8 +156,8 @@ objc2-app-kit = { workspace = true, features = [
 ] }
 objc2-quartz-core = { workspace = true, features = ["CALayer", "CAMetalLayer", "CAAnimation", "CAMediaTiming"] }
 objc2-metal = { workspace = true, features = ["MTLDevice", "MTLPixelFormat", "MTLTexture"] }
-objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFBase", "CFString", "CFArray", "CFDictionary", "CFAttributedString"] }
-objc2-core-graphics = { workspace = true, features = ["CGGeometry", "CGColor", "CGPath", "CGAffineTransform", "CGFont"] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes", "CFBase", "CFString", "CFArray", "CFDictionary", "CFAttributedString", "CFData", "CFURL"] }
+objc2-core-graphics = { workspace = true, features = ["CGGeometry", "CGColor", "CGPath", "CGAffineTransform", "CGFont", "CGContext", "CGDataConsumer", "CGPDFContext"] }
 objc2-core-text = { workspace = true, features = ["objc2-core-graphics", "CTFont", "CTLine", "CTRun", "CTStringAttributes", "CTFontDescriptor"] }
 objc2-pdf-kit.workspace = true
 objc2-core-spotlight.workspace = true

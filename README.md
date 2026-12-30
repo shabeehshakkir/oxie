@@ -19,6 +19,17 @@ After that Oxie keeps itself up to date: it looks for a new version every few ho
 - Ask This PDF (⌥⌘A, or ✦ in the toolbar) opens a panel beside the page that answers questions with Apple's on-device model and shows the pages it read. Nothing leaves the Mac. It needs macOS 26, Apple silicon and Apple Intelligence. Answers can be wrong, so check the pages.
 - Highlights and notes in your library show up in Spotlight and open at their place. Turn this off with Oxie › Show Notes in Spotlight.
 
+## PDF Studio
+
+- Open PDF Studio on the start window, or File › PDF Studio (⌥⌘N), makes brochures, flyers, reports, price lists and invitations. Choose a layout, change the words and pictures, and pick colors and fonts for the whole design.
+- Export PDF (⌘S) makes a normal PDF with text that can be selected and buttons that work.
+- Designs are kept on this Mac as you work and wait under Your Designs. Nothing is uploaded.
+
+## New PDFs and forms
+
+- File › New PDF (⌘N) starts with an empty page. New PDF from Pictures… and from Clipboard make pages of pictures.
+- Edit › Fields & Links puts text fields, checkboxes, choices, buttons and links on a page. Fill Blanks turns the printed lines and boxes of a page into fields.
+
 ## Saving
 
 - Nothing is written to your PDF until you press ⌘S. File › Revert to Saved goes back to the last saved version.

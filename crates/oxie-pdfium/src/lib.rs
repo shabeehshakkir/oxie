@@ -1,6 +1,7 @@
 mod lock;
 mod bindings;
 mod compress;
+mod control;
 mod document;
 mod edit;
 mod form;
@@ -18,7 +19,7 @@ mod text;
 use std::path::Path;
 use std::sync::Arc;
 
-use oxie_core::{EngineError, PdfDocumentSession, PdfEngine};
+use oxie_core::{DocumentCommand, EngineError, PdfDocumentSession, PdfEngine};
 
 pub use bindings::PdfiumLib;
 pub use compress::{Progress, Quality, compress_pdf};
@@ -55,6 +56,12 @@ impl PdfiumEngine {
 
     pub fn library(&self) -> &Arc<PdfiumLib> {
         &self.lib
+    }
+
+    /// Make a new PDF at `dest` whose pages are added by `command`.
+    pub fn create_file(&self, command: &DocumentCommand, dest: &Path) -> Result<(), EngineError> {
+        let _guard = self.lib.api_lock.lock();
+        edit::create_pdf(&self.lib, command, dest)
     }
 
     /// Merge multiple PDF files in order into a single new PDF written atomically to `dest`.

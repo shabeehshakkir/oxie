@@ -14,7 +14,7 @@ use objc2_app_kit::{
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSNotification, NSObject, NSObjectProtocol, NSRect, NSString, NSURL, NSUserActivity,
 };
-use oxie_core::{EngineError, LayoutMode, PageIndex, ReadingTheme};
+use oxie_core::{DocumentCommand, EngineError, LayoutMode, PageIndex, ReadingTheme};
 use tracing::info;
 
 use crate::menus::build_main_menu;
@@ -113,6 +113,9 @@ define_class!(
             if let Some(drafts) = crate::drafts::all() {
                 initial.extend(drafts.waiting());
             }
+            initial.extend(crate::new_pdf::left_over());
+            // A new PDF that was not kept.
+            initial.retain(|p| p.exists() || !crate::new_pdf::is_untitled(p));
             if initial.is_empty() {
                 self.show_welcome(mtm);
             } else {
@@ -210,6 +213,52 @@ define_class!(
         #[unsafe(method(openDocument:))]
         fn action_open(&self, _sender: Option<&AnyObject>) {
             self.open_panel(MainThreadMarker::from(self), true);
+        }
+
+        #[unsafe(method(newPdf:))]
+        fn action_new_pdf(&self, _sender: Option<&AnyObject>) {
+            // The paper that is usual where the Mac is.
+            let paper = objc2_app_kit::NSPrintInfo::sharedPrintInfo().paperSize();
+            let size = oxie_core::PageSize::new(paper.width as f32, paper.height as f32);
+            if self.create(&DocumentCommand::InsertBlankPage { at_index: 0, size })
+                && let Some(c) = self.ivars().windows.borrow().last()
+            {
+                c.borrow_mut().begin_writing();
+            }
+        }
+
+        #[unsafe(method(openStudio:))]
+        fn action_open_studio(&self, _sender: Option<&AnyObject>) {
+            let this = self as *const Self as usize;
+            crate::designer::show(
+                MainThreadMarker::from(self),
+                Box::new(move |path| {
+                    // SAFETY: The delegate lives as long as the app, and this runs on the main thread.
+                    let this = unsafe { &*(this as *const Self) };
+                    this.open_file_path(MainThreadMarker::from(this), path);
+                }),
+            );
+            if let Some(w) = self.ivars().welcome.borrow().as_ref() {
+                w.hide();
+            }
+        }
+
+        #[unsafe(method(newPdfFromPictures:))]
+        fn action_new_from_pictures(&self, _sender: Option<&AnyObject>) {
+            if let Some(images) = crate::tools::choose_images(MainThreadMarker::from(self)) {
+                self.create(&DocumentCommand::InsertImagePages { images, at_index: 0 });
+            }
+        }
+
+        #[unsafe(method(newPdfFromClipboard:))]
+        fn action_new_from_clipboard(&self, _sender: Option<&AnyObject>) {
+            let mtm = MainThreadMarker::from(self);
+            match crate::tools::copied_image(&objc2_app_kit::NSPasteboard::generalPasteboard()) {
+                Some(image) => {
+                    self.create(&DocumentCommand::InsertImagePages { images: vec![image], at_index: 0 });
+                }
+                None => show_error_alert(mtm, "There Is No Picture on the Clipboard", "Copy a picture first, then try again."),
+            }
         }
 
         #[unsafe(method(newTab:))]
@@ -700,7 +749,7 @@ define_class!(
                 name: &suggested,
                 extension: "md",
                 message: "",
-                folder: path.parent(),
+                folder: crate::new_pdf::home(&path),
             };
             crate::saving::ask_where(&window.clone(), &to, move |to| {
                 if let Some(Err(e)) = to.map(|to| std::fs::write(to, markdown)) {
@@ -991,7 +1040,7 @@ define_class!(
                 .cloned();
             match ctrl {
                 None => true,
-                Some(ctrl) if !ctrl.borrow().has_unsaved_changes() => true,
+                Some(ctrl) if !ctrl.borrow().needs_saving() => true,
                 Some(ctrl) => {
                     crate::saving::ask_before_closing(&ctrl);
                     false
@@ -1056,6 +1105,8 @@ define_class!(
                 {
                     c.close_redact_panel();
                     c.stop_asking();
+                    // Whatever was in a new one has been asked about.
+                    crate::new_pdf::discard(&c.state.borrow().path);
                 }
             }
             let removed = {
@@ -1133,12 +1184,13 @@ impl OxieAppDelegate {
     }
 
     fn confirm_quit(&self) -> NSApplicationTerminateReply {
+        crate::designer::settle();
         let unsaved: Vec<_> = self
             .ivars()
             .windows
             .borrow()
             .iter()
-            .filter(|c| c.borrow().has_unsaved_changes())
+            .filter(|c| c.borrow().needs_saving())
             .cloned()
             .collect();
         if unsaved.is_empty() {
@@ -1169,7 +1221,7 @@ impl OxieAppDelegate {
             NSApplicationTerminateReply::TerminateCancel
         } else if choice == NSAlertFirstButtonReturn + 1 {
             for c in unsaved {
-                c.borrow().state.borrow().forget_draft();
+                c.borrow().state.borrow().throw_away();
             }
             NSApplicationTerminateReply::TerminateNow
         } else {
@@ -1430,8 +1482,8 @@ impl OxieAppDelegate {
     }
 
     fn active_controller(&self) -> Option<Rc<RefCell<OxieWindowController>>> {
-        // Commands for a document must not reach one behind the library.
-        if library_window::focused().is_some() {
+        // Commands for a document must not reach one behind the library or a design.
+        if library_window::focused().is_some() || crate::designer::is_focused() {
             return None;
         }
         let mtm = MainThreadMarker::from(self);
@@ -1469,6 +1521,23 @@ impl OxieAppDelegate {
             self.open_file_path(mtm, path.clone());
         }
         paths
+    }
+
+    /// Open a new PDF with these pages. Gives whether that worked.
+    fn create(&self, pages: &DocumentCommand) -> bool {
+        let mtm = MainThreadMarker::from(self);
+        let Some(shared) = self.ivars().shared.borrow().clone() else { return false };
+        let engine = shared.borrow().pdf_engine.clone();
+        match crate::new_pdf::create(&engine, pages) {
+            Ok(path) => {
+                self.open_file_path(mtm, path.clone());
+                self.window_showing(&path).is_some()
+            }
+            Err(e) => {
+                show_error_alert(mtm, "Could Not Make a New PDF", &e.to_string());
+                false
+            }
+        }
     }
 
     /// Let the documents behind others rest, but not at once: tabs are often left for a
@@ -1519,7 +1588,9 @@ impl OxieAppDelegate {
         };
         match opened {
             Ok(ctrl) => {
-                recent::record_recent(&path);
+                if !crate::new_pdf::is_untitled(&path) {
+                    recent::record_recent(&path);
+                }
                 if let Some(w) = self.ivars().welcome.borrow().as_ref() {
                     w.reload_recent();
                     w.hide();
