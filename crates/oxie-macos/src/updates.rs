@@ -12,11 +12,11 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{ClassType, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSAutoresizingMaskOptions,
-    NSBezelStyle, NSButton, NSColor, NSControlSize, NSLayoutAttribute, NSMenu, NSMenuItem, NSPanel, NSProgressIndicator,
-    NSProgressIndicatorStyle, NSTitlebarAccessoryViewController, NSToolbar, NSToolbarItem, NSToolbarItemIdentifier,
-    NSToolbarItemVisibilityPriorityHigh, NSToolbarSidebarTrackingSeparatorItemIdentifier, NSView, NSWindow,
-    NSWindowDidBecomeKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSAccessibility, NSAppearance, NSAppearanceCustomization, NSAppearanceNameDarkAqua, NSApplication, NSBezelStyle,
+    NSButton, NSColor, NSControlSize, NSFont, NSMenu, NSMenuItem, NSPanel, NSProgressIndicator, NSProgressIndicatorStyle,
+    NSTextField, NSToolbar, NSToolbarItem, NSToolbarItemIdentifier, NSToolbarItemVisibilityPriorityHigh,
+    NSToolbarSidebarTrackingSeparatorItemIdentifier, NSUserInterfaceItemIdentification, NSView, NSWindow,
+    NSWindowDidBecomeKeyNotification, NSWindowOrderingMode, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSBundle, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint,
@@ -26,8 +26,9 @@ use tracing::warn;
 
 /// The button in a toolbar.
 pub const TOOLBAR_ID: &str = "oxie.update";
-/// Its place in windows without a toolbar, beside the buttons to close and minimize.
-const ACCESSORY: &str = "OxieUpdate";
+/// The line at the bottom of the start window that makes room for the news of an update.
+pub const HINT_ID: &str = "OxieHint";
+const NEWS_ID: &str = "OxieUpdateNews";
 const RELEASES: &str = "https://github.com/shabeehshakkir/oxie/releases/latest";
 /// The version that ran last, and the PDFs to open again after an update.
 const LAST_VERSION: &str = "LastVersion";
@@ -261,6 +262,16 @@ pub fn take_reopened() -> Vec<PathBuf> {
     paths.filter(|p| p.exists()).collect()
 }
 
+const SPINNER: f64 = 16.0;
+
+fn spinner(mtm: MainThreadMarker, at: NSPoint) -> Retained<NSProgressIndicator> {
+    let spinner = NSProgressIndicator::initWithFrame(mtm.alloc(), NSRect::new(at, NSSize::new(SPINNER, SPINNER)));
+    spinner.setStyle(NSProgressIndicatorStyle::Spinning);
+    spinner.setControlSize(NSControlSize::Small);
+    spinner.setDisplayedWhenStopped(false);
+    spinner
+}
+
 impl Updates {
     /// Install the update that is ready, or look for one.
     fn act(&self) {
@@ -319,7 +330,7 @@ impl Updates {
         }
         match window.toolbar() {
             Some(toolbar) => self.place_in_toolbar(&toolbar),
-            None => self.place_in_title_bar(window),
+            None => self.place_in_start_window(window),
         }
     }
 
@@ -344,33 +355,70 @@ impl Updates {
         }
     }
 
-    fn place_in_title_bar(&self, window: &NSWindow) {
-        let all = window.titlebarAccessoryViewControllers();
-        let name = NSString::from_str(ACCESSORY);
-        let there = all.iter().position(|a| a.title().is_some_and(|t| t == name));
-        match (there, self.ivars().notice.get() != Notice::None) {
-            (Some(at), true) => self.fill(&all.objectAtIndex(at).view()),
-            (Some(at), false) => window.removeTitlebarAccessoryViewControllerAtIndex(at as isize),
-            (None, true) => {
-                let button = self.button();
-                button.setAutoresizingMask(
-                    NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMaxYMargin,
-                );
-                let size = button.frame().size;
-                let holder = NSView::initWithFrame(
-                    self.mtm().alloc(),
-                    NSRect::new(NSPoint::ZERO, NSSize::new(size.width + 12.0, size.height)),
-                );
-                button.setFrameOrigin(NSPoint::new(12.0, 0.0));
-                holder.addSubview(&button);
-                let accessory = NSTitlebarAccessoryViewController::new(self.mtm());
-                accessory.setTitle(Some(&name));
-                accessory.setView(&holder);
-                accessory.setLayoutAttribute(NSLayoutAttribute::Leading);
-                window.addTitlebarAccessoryViewController(&accessory);
-            }
-            (None, false) => {}
+    /// Say it in words where the hint is, as the start window has room for that.
+    fn place_in_start_window(&self, window: &NSWindow) {
+        let Some(root) = window.contentView() else { return };
+        let parts = root.subviews();
+        let find = |id: &str| parts.iter().find(|v| v.identifier().is_some_and(|i| i.to_string() == id));
+        let Some(hint) = find(HINT_ID) else { return };
+        let version = self.ivars().ready.borrow().as_ref().map(|r| r.version.clone()).unwrap_or_default();
+        let (text, title) = match self.ivars().notice.get() {
+            Notice::None => (String::new(), ""),
+            Notice::Ready => (format!("Oxie {version} is ready"), "Update"),
+            Notice::Working => ("Updating Oxie…".to_string(), ""),
+            Notice::Done => ("Oxie was updated".to_string(), "What’s New"),
+        };
+        let old = find(NEWS_ID);
+        let said = old.as_ref().and_then(|o| o.accessibilityLabel()).map(|l| l.to_string()).unwrap_or_default();
+        if said == text {
+            return;
         }
+        if let Some(old) = old {
+            old.removeFromSuperview();
+        }
+        hint.setHidden(!text.is_empty());
+        if text.is_empty() {
+            return;
+        }
+
+        let mtm = self.mtm();
+        let row = NSView::initWithFrame(mtm.alloc(), NSRect::ZERO);
+        row.setIdentifier(Some(&NSString::from_str(NEWS_ID)));
+        row.setAccessibilityLabel(Some(&NSString::from_str(&text)));
+        let label = NSTextField::labelWithString(&NSString::from_str(&text), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        label.sizeToFit();
+        let side: Retained<NSView> = if title.is_empty() {
+            let spinner = spinner(mtm, NSPoint::ZERO);
+            unsafe { spinner.startAnimation(None) };
+            Retained::into_super(spinner)
+        } else {
+            let button = unsafe {
+                NSButton::buttonWithTitle_target_action(&NSString::from_str(title), Some(self), Some(sel!(pressed:)), mtm)
+            };
+            button.setBezelStyle(NSBezelStyle::Push);
+            crate::glass::apply_capsule_shape(&button);
+            button.sizeToFit();
+            Retained::into_super(Retained::into_super(button))
+        };
+        let (a, b, gap) = (label.frame().size, side.frame().size, 10.0);
+        let height = a.height.max(b.height);
+        label.setFrameOrigin(NSPoint::new(0.0, ((height - a.height) * 0.5).round()));
+        side.setFrameOrigin(NSPoint::new(a.width + gap, ((height - b.height) * 0.5).round()));
+        let (place, width) = (hint.frame(), a.width + gap + b.width);
+        row.setFrame(NSRect::new(
+            NSPoint::new(
+                (place.origin.x + (place.size.width - width) * 0.5).round(),
+                (place.origin.y + (place.size.height - height) * 0.5).round(),
+            ),
+            NSSize::new(width, height),
+        ));
+        row.addSubview(&label);
+        row.addSubview(&side);
+        row.setHidden(true);
+        root.addSubview_positioned_relativeTo(&row, NSWindowOrderingMode::Above, Some(&hint));
+        crate::motion::set_shown(&row, true);
     }
 
     /// The button with room for all it may say, so that nothing moves when it changes.
@@ -387,17 +435,8 @@ impl Updates {
         let holder = NSView::initWithFrame(mtm.alloc(), NSRect::new(NSPoint::ZERO, size));
         holder.setWantsLayer(true);
         holder.addSubview(&button);
-        let side = 16.0;
-        let spinner = NSProgressIndicator::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(
-                NSPoint::new((size.width - side) * 0.5, (size.height - side) * 0.5),
-                NSSize::new(side, side),
-            ),
-        );
-        spinner.setStyle(NSProgressIndicatorStyle::Spinning);
-        spinner.setControlSize(NSControlSize::Small);
-        spinner.setDisplayedWhenStopped(false);
+        let side = SPINNER * 0.5;
+        let spinner = spinner(mtm, NSPoint::new(size.width * 0.5 - side, size.height * 0.5 - side));
         holder.addSubview(&spinner);
         holder.widthAnchor().constraintEqualToConstant(size.width).setActive(true);
         holder.heightAnchor().constraintEqualToConstant(size.height).setActive(true);

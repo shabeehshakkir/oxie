@@ -8,6 +8,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
+    NSUserInterfaceItemIdentification,
     NSAccessibility, NSApplication, NSAutoresizingMaskOptions, NSBackingStoreType, NSBezelStyle,
     NSBezierPath, NSBox, NSBoxType, NSButton, NSColor, NSControlSize,
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingDestination, NSDraggingInfo, NSEvent,
@@ -512,6 +513,7 @@ fn add_start_side(mtm: MainThreadMarker, root: &NSView) {
         let l = label(mtm, text, font, color, rect(12.0, y, LEFT - 24.0, h));
         l.setAlignment(NSTextAlignment::Center);
         root.addSubview(&l);
+        l
     };
     centered("Oxie", (28.0, 0.4), &NSColor::labelColor(), 248.0, 36.0);
     centered("Read, mark up and edit PDFs", (12.5, 0.0), &NSColor::secondaryLabelColor(), 228.0, 17.0);
@@ -532,7 +534,8 @@ fn add_start_side(mtm: MainThreadMarker, root: &NSView) {
     open.setBezelColor(Some(&NSColor::controlAccentColor()));
     button("Open Library", sel!(showLibrary:), 128.0);
     button("Merge PDFs…", sel!(toolsMergePdfs:), 88.0);
-    centered("Or drop a PDF anywhere here", (11.0, 0.0), &NSColor::tertiaryLabelColor(), 28.0, 15.0);
+    let hint = centered("Or drop a PDF anywhere here", (11.0, 0.0), &NSColor::tertiaryLabelColor(), 34.0, 15.0);
+    hint.setIdentifier(Some(&NSString::from_str(crate::updates::HINT_ID)));
 }
 
 fn add_recent_side(
