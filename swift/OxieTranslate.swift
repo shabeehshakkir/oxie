@@ -97,14 +97,23 @@ public func translate(
                 session = TranslationSession(installedSource: source, target: target)
             }
             if status != .installed { return say(status == .supported ? 4 : 5, 0, name(source)) }
+            var problem: Error?
+            var some = false
             for (i, text) in texts.enumerated() {
                 if Task.isCancelled { return }
                 do {
                     say(0, Int32(i), try await session.translate(text).targetText)
+                    some = true
                 } catch TranslationError.nothingToTranslate {
                     say(0, Int32(i), text)
+                } catch TranslationError.notInstalled {
+                    throw TranslationError.notInstalled
+                } catch {
+                    // One text that does not work must not hold up the others.
+                    problem = error
                 }
             }
+            if let problem, !some { throw problem }
             say(1, 0, "")
         } catch TranslationError.notInstalled {
             say(4, 0, name(source))

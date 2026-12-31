@@ -1194,6 +1194,10 @@ impl DocumentTabState {
         None
     }
 
+    pub fn is_in_view(&self, page: PageIndex) -> bool {
+        self.layout.visible_pages(self.viewport.visible_doc_rect()).contains(&page.as_usize())
+    }
+
     /// Draw these translations in the place of the paragraphs of a page.
     pub fn show_translated(&mut self, page: PageIndex, items: Vec<(PageParagraph, String)>) {
         let Some(size) = self.page_sizes.get(page.as_usize()).copied() else { return };

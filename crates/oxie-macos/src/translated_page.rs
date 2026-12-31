@@ -6,11 +6,11 @@ use std::ffi::c_void;
 use std::ptr::{NonNull, null};
 
 use objc2_core_foundation::{
-    CFAttributedString, CFDictionary, CFRange, CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
+    CFArray, CFAttributedString, CFDictionary, CFRange, CFRetained, CFString, CFType, CGAffineTransform, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{CGBitmapContextCreate, CGColor, CGColorSpace, CGContext, CGPath};
 use objc2_core_text::{
-    CTFont, CTFontSymbolicTraits, CTFrame, CTFramesetter, CTParagraphStyle, CTParagraphStyleSetting,
+    CTFont, CTFontSymbolicTraits, CTFrame, CTFramesetter, CTLine, CTParagraphStyle, CTParagraphStyleSetting,
     CTParagraphStyleSpecifier, CTTextAlignment, kCTFontAttributeName, kCTForegroundColorAttributeName,
     kCTParagraphStyleAttributeName,
 };
@@ -24,8 +24,9 @@ const LAYOUT: u32 = 2 | (2 << 12);
 /// Text gets this much smaller at most.
 const SMALLEST: f32 = 0.5;
 
-/// Lines of text that were laid out, one frame for each column the paragraph goes through.
-struct Laid(Vec<CFRetained<CTFrame>>);
+/// Lines of text that were laid out, one frame for each column the paragraph goes through, and
+/// how far they go up to stand where the old ones stood.
+struct Laid(Vec<CFRetained<CTFrame>>, f64);
 
 // SAFETY: A frame does not change once it is made, and is only used behind the lock.
 unsafe impl Send for Laid {}
@@ -77,7 +78,7 @@ impl PagePainter for TranslatedPages {
         let s = scale.unwrap_or(size.width as f32 / rotation.rotate_size(*paper_size).width_pt.max(1.0));
         let place = Place { s, origin, rotation, page: *paper_size };
         let seen: Vec<usize> = (0..blocks.len())
-            .filter(|i| blocks[*i].source.areas.iter().any(|a| place.pixels(*a, w, h).is_some()))
+            .filter(|i| blocks[*i].source.areas.iter().any(|a| place.pixels(reach(*a, &blocks[*i].source), w, h).is_some()))
             .collect();
         for &i in &seen {
             let block = &mut blocks[i];
@@ -107,10 +108,15 @@ impl PagePainter for TranslatedPages {
             }
         }
         for &i in &seen {
-            for frame in blocks[i].laid.iter().flat_map(|l| &l.0) {
-                CGContext::set_text_matrix(c, CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 });
+            let Some(Laid(frames, up)) = &blocks[i].laid else { continue };
+            let still = CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 };
+            CGContext::save_g_state(c);
+            CGContext::concat_ctm(c, CGAffineTransform { ty: *up, ..still });
+            for frame in frames {
+                CGContext::set_text_matrix(c, still);
                 unsafe { frame.draw(&context) };
             }
+            CGContext::restore_g_state(c);
         }
     }
 }
@@ -180,13 +186,39 @@ fn upright(r: PageRect, page_height: f32) -> CGRect {
     CGRect::new(CGPoint::new(r.x.into(), (page_height - r.bottom()).into()), CGSize::new(r.width.into(), r.height.into()))
 }
 
+/// All that new words in `a` may touch, as they can be wider and hang lower than the old ones.
+fn reach(a: PageRect, p: &PageParagraph) -> PageRect {
+    let a = p.print.room.unwrap_or(a);
+    let more = p.print.size;
+    PageRect::new(a.x - 2.0, a.y - more, a.width + 4.0, a.height + more * 2.0)
+}
+
+/// How far the first line has to go up to stand where the old one stood.
+fn rise(frame: &CTFrame, p: &PageParagraph, page_height: f32) -> f64 {
+    let (base, size) = (p.print.base, f64::from(p.print.size));
+    // SAFETY: There is room for the one place that is asked for.
+    let line = unsafe {
+        if base <= 0.0 || frame.lines().count() == 0 {
+            return 0.0;
+        }
+        let mut at = CGPoint::new(0.0, 0.0);
+        frame.line_origins(CFRange { location: 0, length: 1 }, NonNull::from(&mut at));
+        at.y
+    };
+    // The place of a line counts from the bottom of the space that the text was set in.
+    let bottom = CGPath::bounding_box(Some(&*unsafe { frame.path() })).origin.y;
+    let up = f64::from(page_height - base) - (bottom + line);
+    if up.abs() < size { up } else { 0.0 }
+}
+
 /// Set the text into the areas, in the size it was printed in or as much smaller as it takes.
 fn lay_out(p: &PageParagraph, text: &str, page_height: f32) -> Laid {
     let mut k = 1.0;
     loop {
         let (frames, fits) = set(p, text, page_height, k);
         if fits || k <= SMALLEST {
-            return Laid(frames);
+            let up = frames.first().map_or(0.0, |f| rise(f, p, page_height));
+            return Laid(frames, up);
         }
         k -= 0.03;
     }
@@ -227,6 +259,7 @@ fn set(p: &PageParagraph, text: &str, page_height: f32, k: f32) -> (Vec<CFRetain
             break;
         }
         // The last line needs room below it that the printed letters do not take up.
+        let a = print.room.as_ref().unwrap_or(a);
         let room = PageRect::new(a.x, a.y, a.width + 1.0, a.height + size * 0.35);
         unsafe {
             let path = CGPath::with_rect(upright(room, page_height), null());
@@ -235,7 +268,22 @@ fn set(p: &PageParagraph, text: &str, page_height: f32, k: f32) -> (Vec<CFRetain
             frames.push(frame);
         }
     }
-    (frames, done >= all)
+    let whole = !frames.iter().any(|f| breaks_a_word(f, text));
+    (frames, done >= all && whole)
+}
+
+/// Whether a line ends in the middle of a word because the word is too long for it.
+fn breaks_a_word(frame: &CTFrame, text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    // Scripts that have no spaces may break anywhere.
+    let is_letter = |i: usize| units.get(i).and_then(|u| char::from_u32(u32::from(*u))).is_some_and(|c| c.is_alphabetic() && (c as u32) < 0x0E00);
+    // SAFETY: The array holds the lines of the frame.
+    let lines = unsafe { CFRetained::cast_unchecked::<CFArray<CTLine>>(frame.lines()) };
+    lines.iter().any(|l| {
+        let range = unsafe { l.string_range() };
+        let end = (range.location + range.length).max(0) as usize;
+        end > 0 && is_letter(end - 1) && is_letter(end)
+    })
 }
 
 /// The font of the paragraph, or one like it.
@@ -262,7 +310,7 @@ mod tests {
 
     fn paragraph(area: PageRect) -> PageParagraph {
         let print = Print { font: "Helvetica".into(), size: 12.0, leading: 14.0, ..Print::default() };
-        PageParagraph { text: "Old".into(), areas: vec![area], heading: false, in_table: false, print }
+        PageParagraph { text: "Old".into(), areas: vec![area], print, ..PageParagraph::default() }
     }
 
     #[test]
@@ -273,6 +321,35 @@ mod tests {
         assert!(!set(&p, &long, 400.0, 1.0).1);
         let shown: isize = lay_out(&p, &long, 400.0).0.iter().map(|f| unsafe { f.visible_string_range() }.length).sum();
         assert_eq!(shown as usize, long.len());
+    }
+
+    #[test]
+    fn long_words_are_not_broken() {
+        let p = paragraph(PageRect::new(20.0, 20.0, 60.0, 28.0));
+        assert!(!set(&p, "leveranciersselectie", 400.0, 1.0).1);
+        assert!(lay_out(&p, "leveranciersselectie", 400.0).0.iter().all(|f| !breaks_a_word(f, "leveranciersselectie")));
+    }
+
+    #[test]
+    fn new_words_stand_where_the_old_ones_stood_also_across_pictures() {
+        let page = PageSize { width_pt: 100.0, height_pt: 60.0 };
+        let mut p = paragraph(PageRect::new(10.0, 20.0, 60.0, 12.0));
+        p.print.base = 30.0;
+        let pages = TranslatedPages::default();
+        pages.put(PageIndex::new(0), page, vec![(p, "HgH".to_string())]);
+        let paint = |top: f32, height: u32| {
+            let mut buf = vec![255_u8; 100 * height as usize * 4];
+            pages.paint(PageIndex::new(0), &mut buf, PixelSize::new(100, height), Some(1.0), (0.0, top), PageRotation::Deg0);
+            buf
+        };
+        let whole = paint(0.0, 60);
+        let lowest = (0..60).rev().find(|y| (10..17).any(|x| whole[(y * 100 + x) * 4] < 120)).unwrap();
+        assert!((29..=30).contains(&lowest), "{lowest}");
+        // The letter that hangs lower goes on in the picture below.
+        let halves = [paint(0.0, 32), paint(32.0, 28)].concat();
+        let differs = whole.iter().zip(&halves).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+        assert_eq!(differs, 0);
+        assert!(halves[32 * 400..].iter().any(|v| *v < 200));
     }
 
     #[test]

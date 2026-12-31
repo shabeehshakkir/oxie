@@ -203,3 +203,24 @@ fn parts_of_a_paragraph_are_one_area_unless_a_column_ends() {
     let parts = [r(50.0, 100.0, 200.0, 40.0), r(48.0, 141.5, 190.0, 30.0), r(300.0, 60.0, 200.0, 30.0)];
     assert_eq!(super::joined(&parts, 12.0), [r(48.0, 100.0, 202.0, 71.5), r(300.0, 60.0, 200.0, 30.0)]);
 }
+
+#[test]
+fn words_outside_of_paragraphs_are_found_each_in_its_place() {
+    let mut s = Sheet::new();
+    for (i, y) in [100.0, 114.0, 128.0, 142.0].into_iter().enumerate() {
+        s.text(72.0, y, ["Method", "Search", "Sorting", "Li et al. (2015)"][i]).text(250.0, y, ["Duration", "short", "very long", "12"][i]);
+        s.text(420.0, y, ["Result", "good", "bad", "good"][i]);
+    }
+    s.text(72.0, 300.0, "Introduction . . . . . . . . . . . . . . . . . . 12");
+    let all = paragraphs_on(s.0);
+    let on_page: Vec<_> = all.iter().filter(|p| !p.in_table).collect();
+    let texts: Vec<_> = on_page.iter().map(|p| p.text.as_str()).collect();
+    for word in ["Method", "Duration", "Result", "Search", "short", "Sorting", "very long", "bad"] {
+        assert_eq!(texts.iter().filter(|t| **t == word).count(), 1, "{word} in {texts:?}");
+    }
+    assert!(!texts.iter().any(|t| t.contains("2015")), "{texts:?}");
+    assert!(texts.iter().any(|t| t.starts_with("Introduction")), "{texts:?}");
+    let duration = on_page.iter().find(|p| p.text == "Duration").unwrap();
+    let room = duration.print.room.unwrap();
+    assert!((duration.areas[0].x - 250.0).abs() < 2.0 && room.right() > duration.areas[0].right() + 20.0 && room.right() < 420.0, "{duration:?}");
+}

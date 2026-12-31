@@ -564,7 +564,7 @@ pub fn area_of_picture(area: PageRect, page: &WordPage) -> PageRect {
 }
 
 /// Fonts that only have signs for formulas.
-fn is_math_font(font: &str) -> bool {
+pub(super) fn is_math_font(font: &str) -> bool {
     const PARTS: [&str; 26] = [
         "CMEX", "CMSY", "CMMI", "CMBSY", "MSAM", "MSBM", "MTSY", "MTEX", "MTMI", "Math", "Symbol", "StandardSym", "AdvP4C", "AdvPSMP",
         "AdvPSMSAM", "AdvPSSym", "EUSM", "EUFM", "rsfs", "txsy", "txex", "txmi", "pxsy", "pxex", "stmary", "Extra",

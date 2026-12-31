@@ -5,6 +5,7 @@
 //! `layout` puts them in reading order and makes paragraphs, and `write` makes the file.
 
 mod layout;
+mod loose;
 mod read;
 #[cfg(test)]
 mod tests;
@@ -109,13 +110,16 @@ pub fn tables_on(mut page: WordPage) -> Vec<ExtractedTable> {
 }
 
 /// A paragraph as it is read on a page.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct PageParagraph {
     pub text: String,
     pub areas: Vec<PageRect>,
     pub heading: bool,
     /// It is a row of cells or words set in columns.
     pub in_table: bool,
+    /// Words by themselves, found where no paragraph is. What is `in_table` comes once more in
+    /// these, each cell in its place.
+    pub loose: bool,
     pub print: Print,
 }
 
@@ -133,6 +137,10 @@ pub struct Print {
     pub first_indent: f32,
     pub centered: bool,
     pub color: [u8; 3],
+    /// Where the first line stands, from the top of the page. 0 if that is not known.
+    pub base: f32,
+    /// The space it has for longer words, if that is known.
+    pub room: Option<PageRect>,
 }
 
 impl Print {
@@ -160,6 +168,8 @@ impl Print {
             first_indent: p.first_indent.max(0.0),
             centered: p.align == Align::Center,
             color: look.color,
+            base: p.base,
+            room: None,
         }
     }
 }
@@ -179,19 +189,19 @@ fn joined(areas: &[PageRect], leading: f32) -> Vec<PageRect> {
     out
 }
 
-/// The paragraphs on a page in reading order. A row of a table counts as one. Formulas, code and
-/// what is only numbers are left out.
+/// The paragraphs on a page in reading order, and then all other words. A row of a table counts
+/// as one. Formulas, code and what is only numbers are left out.
 pub fn paragraphs_on(mut page: WordPage) -> Vec<PageParagraph> {
     let picture = |area| Picture { area, data: Vec::new(), is_jpeg: false };
     page.pictures = picture_areas(&page).into_iter().map(picture).collect();
     let serifs = page.faces.iter().map(|f| (f.font.clone(), f.serif)).collect();
-    let doc = layout::compose(vec![page], &[]);
-    let mut out = Vec::new();
+    let doc = layout::compose(vec![page.clone()], &[]);
+    let mut out: Vec<PageParagraph> = Vec::new();
     let mut add = |text: String, areas: Vec<PageRect>, heading: bool, in_table: bool, print: Print| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let has_words = text.split(|c: char| !c.is_alphabetic()).any(|w| w.chars().count() > 2 || w.chars().any(|c| c as u32 > 0x2E7F));
         if has_words {
-            out.push(PageParagraph { text, areas, heading, in_table, print });
+            out.push(PageParagraph { text, areas, heading, in_table, loose: false, print });
         }
     };
     for block in doc.sections.into_iter().flat_map(|s| s.blocks) {
@@ -218,6 +228,8 @@ pub fn paragraphs_on(mut page: WordPage) -> Vec<PageParagraph> {
     for note in doc.notes {
         add(layout::text_of(&Paragraph { runs: note, ..Paragraph::default() }), Vec::new(), false, false, Print::default());
     }
+    let taken: Vec<PageRect> = out.iter().filter(|p| !p.in_table).flat_map(|p| p.areas.clone()).collect();
+    out.extend(loose::pieces(&page, &taken));
     out
 }
 
@@ -317,6 +329,8 @@ pub(crate) struct Paragraph {
     pub line_below: bool,
     pub page_break: bool,
     pub right_to_left: bool,
+    /// Where its first line stands, from the top of the page.
+    pub base: f32,
     /// Where it is on its page, in each column that it goes through.
     pub areas: Vec<PageRect>,
     /// Pages that begin here, for links that lead to them.

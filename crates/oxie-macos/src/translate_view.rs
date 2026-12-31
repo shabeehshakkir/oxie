@@ -2,7 +2,7 @@
 //! are seen in their own language until their translation is there.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -238,7 +238,7 @@ impl TranslateHandler {
 
     /// Whether a paragraph can be shown where this translation is.
     fn has_place(&self, p: &PageParagraph) -> bool {
-        !self.on_page() || !(p.in_table || p.areas.is_empty())
+        if self.on_page() { !(p.in_table || p.areas.is_empty()) } else { !p.loose }
     }
 
     /// Put what is translated of a page in the place of what is printed there.
@@ -317,9 +317,13 @@ impl TranslateHandler {
         let Some(page) = v.page.get() else { return };
         let found = v.state.borrow_mut().paragraphs_of(page);
         match found {
-            Some(p) if !afresh && *p == **v.paragraphs.borrow() => self.put_on_page(page),
             Some(p) => {
-                v.paragraphs.replace(p);
+                let p: Vec<_> = p.iter().filter(|p| self.has_place(p)).cloned().collect();
+                if !afresh && p == **v.paragraphs.borrow() {
+                    self.put_on_page(page);
+                    return;
+                }
+                v.paragraphs.replace(Rc::new(p));
                 self.show_paragraphs();
                 v.text.scrollRangeToVisible(NSRange::new(0, 0));
             }
@@ -367,7 +371,12 @@ impl TranslateHandler {
         let mut missing: Vec<usize> =
             (0..paragraphs.len()).filter(|i| self.has_place(&paragraphs[*i]) && !v.known.texts.borrow().contains_key(&paragraphs[*i].text)).collect();
         // Tables have many short rows, and mostly names and numbers in them.
-        missing.sort_by_key(|i| paragraphs[*i].in_table);
+        missing.sort_by_key(|i| (paragraphs[*i].in_table, paragraphs[*i].loose));
+        if self.on_page() {
+            // Cells often say the same.
+            let mut seen = HashSet::new();
+            missing.retain(|i| seen.insert(&paragraphs[*i].text));
+        }
         if missing.is_empty() {
             self.finished();
             return;
@@ -435,7 +444,11 @@ impl TranslateHandler {
         v.copy.setHidden(false);
         let next = v.page.get().map(|p| PageIndex::new(p.0 + 1)).filter(|p| p.0 < v.state.borrow().page_count());
         let power = crate::power::now();
-        if let Some(next) = next.filter(|_| self.popover().is_none() && !power.on_battery && !power.low_power) {
+        if let Some(next) = next.filter(|p| {
+            // What is in view as well is not left as it is.
+            let seen = self.on_page() && v.state.borrow().is_in_view(*p);
+            self.popover().is_none() && (seen || !(power.on_battery || power.low_power))
+        }) {
             v.ahead.replace(Some((next, None)));
             self.look_ahead();
         }
@@ -894,7 +907,7 @@ impl TranslationView {
     pub fn show_text(&self, text: &str, at: NSRect) {
         let v = self.handler.ivars();
         let Some(popover) = self.handler.popover() else { return };
-        let part = |t: &str| PageParagraph { text: t.trim().to_string(), areas: Vec::new(), heading: false, in_table: false, print: Default::default() };
+        let part = |t: &str| PageParagraph { text: t.trim().to_string(), ..Default::default() };
         let parts = text.split("\n\n").filter(|t| !t.trim().is_empty()).map(part).collect();
         popover.showRelativeToRect_ofView_preferredEdge(at, &v.pdf_view, NSRectEdge::MaxY);
         self.use_kept_language();

@@ -1142,6 +1142,7 @@ impl Flow {
         let is_code = lines.iter().all(Line::is_code);
         let area = lines.iter().map(|l| l.rect).reduce(PageRect::union).unwrap_or(first.rect);
         p.areas = vec![area];
+        p.base = first.base;
         p.shade = shade_behind(&page.source, area);
         p.right_to_left = read::runs_right_to_left(lines.iter().flat_map(Line::letters));
         let text = first.text();
