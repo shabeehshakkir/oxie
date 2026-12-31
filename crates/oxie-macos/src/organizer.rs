@@ -660,9 +660,9 @@ define_class!(
             add("Rotate Clockwise", 2);
             add("Rotate Counter-Clockwise", 3);
             add("Duplicate", 4);
-            add("Extract to New PDF...", 5);
+            add("Extract to New PDF…", 5);
             menu.addItem(&NSMenuItem::separatorItem(mtm));
-            add("Crop Margins...", 6);
+            add("Crop Margins…", 6);
             add("Reset Crop", 7);
             let has_div = self.ivars().org.borrow().dividers.contains(&page);
             add(
@@ -970,8 +970,8 @@ define_class!(
             let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Insert"));
             for (title, symbol, action) in [
                 ("Blank Page", "doc", sel!(orgInsertBlank:)),
-                ("Pages from PDF...", "doc.on.doc", sel!(orgInsertPdf:)),
-                ("Images...", "photo", sel!(orgInsertImages:)),
+                ("Pages from PDF…", "doc.on.doc", sel!(orgInsertPdf:)),
+                ("Images…", "photo", sel!(orgInsertImages:)),
             ] {
                 let item = unsafe {
                     NSMenuItem::initWithTitle_action_keyEquivalent(

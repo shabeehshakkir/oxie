@@ -39,6 +39,7 @@ objc2-foundation = { workspace = true, features = [
     "NSIndexSet",
     "NSDate",
     "NSDateFormatter",
+    "NSLocale",
     "NSFormatter",
     "NSPathUtilities",
     "NSRunLoop",

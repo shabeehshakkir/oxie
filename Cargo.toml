@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
@@ -45,6 +45,7 @@ objc2-core-text = "0.3.2"
 objc2-security = "0.3.2"
 objc2-pdf-kit = "0.3.2"
 objc2-core-spotlight = "0.3.2"
+flate2 = "1"
 lopdf = { version = "0.48", default-features = false }
 dispatch2 = "0.3.1"
 block2 = "0.6.2"

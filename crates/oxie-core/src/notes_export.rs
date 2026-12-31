@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::docx::{Paragraph, build_simple_docx};
+use crate::word::{Role, simple_document};
 
 /// The notes of one document.
 #[derive(Debug, Clone, Default)]
@@ -22,24 +22,24 @@ pub struct ExportedNote {
 }
 
 pub fn notes_to_docx(title: &str, sections: &[NotesSection]) -> Vec<u8> {
-    let mut out = vec![Paragraph::styled("Heading1", title)];
+    let mut out = vec![(Role::Title, title.to_string(), false)];
     for s in sections {
-        out.push(Paragraph::styled("Heading2", &s.title));
+        out.push((Role::Heading(1), s.title.clone(), false));
         if !s.detail.is_empty() {
-            out.push(Paragraph::styled("Normal", &s.detail));
+            out.push((Role::Body, s.detail.clone(), false));
         }
         for n in &s.notes {
             if n.quote.is_empty() {
-                out.push(Paragraph::styled("Normal", &format!("{} (p. {})", n.note, n.page)));
+                out.push((Role::Body, format!("{} (p. {})", n.note, n.page), false));
                 continue;
             }
-            out.push(Paragraph::styled("Normal", &format!("“{}” (p. {})", n.quote, n.page)));
+            out.push((Role::Body, format!("“{}” (p. {})", n.quote, n.page), false));
             if !n.note.is_empty() {
-                out.push(Paragraph { italic: true, ..Paragraph::styled("Normal", &format!("Note: {}", n.note)) });
+                out.push((Role::Body, format!("Note: {}", n.note), true));
             }
         }
     }
-    build_simple_docx(title, &out)
+    simple_document(title, &out)
 }
 
 pub fn notes_to_markdown(title: &str, sections: &[NotesSection]) -> String {
@@ -83,7 +83,7 @@ mod tests {
             "# Highlights\n\n## Flow & shop\n\nB. Smith\n\n> a <quote> (p. 3)\n\nNote: mine too\n\nonly a comment (p. 4)\n"
         );
         let docx = notes_to_docx("Highlights", &sections);
-        let text = String::from_utf8_lossy(&docx);
+        let text = crate::word::part_of(&docx, "word/document.xml").unwrap();
         assert!(text.contains("Flow &amp; shop"));
         assert!(text.contains("“a &lt;quote&gt;” (p. 3)"));
         assert!(text.contains("<w:i/>"));

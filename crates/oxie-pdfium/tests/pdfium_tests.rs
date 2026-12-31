@@ -1850,11 +1850,11 @@ fn pdfium_export_docx_and_plain_text() {
     assert!(docx_out.reveal_in_finder);
     let docx_bytes = fs::read(&docx_path).expect("read docx");
     assert!(docx_bytes.starts_with(b"PK\x03\x04"));
-    let raw = String::from_utf8_lossy(&docx_bytes);
+    let raw = oxie_core::word::part_of(&docx_bytes, "word/document.xml").expect("document in docx");
     assert!(raw.contains("Annual Report"));
     assert!(raw.contains("Summary paragraph"));
     assert!(raw.contains("<w:tbl>"));
-    assert!(raw.contains("<w:br w:type=\"page\"/>"));
+    assert!(raw.contains("<w:pageBreakBefore/>"));
     assert!(raw.contains("Second page details."));
 
     let txt_out = session
@@ -1865,8 +1865,15 @@ fn pdfium_export_docx_and_plain_text() {
     assert!(txt_out.reveal_in_finder);
     let txt = fs::read_to_string(&txt_path).expect("read txt");
     assert!(txt.contains("Annual Report"));
-    assert!(txt.contains("--- Page 2 ---"));
     assert!(txt.contains("Second page details."));
+
+    // The same comes out of a copy, without the document it was made from.
+    let aside = pdf_path.with_file_name(format!("oxie_export_{n}_aside.txt"));
+    let export = session.begin_export(&SaveMode::ExportPlainText { dest_path: aside.clone() }).unwrap();
+    drop(session);
+    assert_eq!(export.expect("is done on the side")().unwrap().path, aside);
+    assert_eq!(fs::read_to_string(&aside).unwrap(), txt);
+    let _ = fs::remove_file(&aside);
 
     let _ = fs::remove_file(&pdf_path);
     let _ = fs::remove_file(&docx_path);
@@ -2086,7 +2093,7 @@ fn export_docx_uses_ocr_on_scanned_pdf() {
 
     let docx_bytes = fs::read(&docx_path).expect("read docx");
     assert!(docx_bytes.starts_with(b"PK\x03\x04"));
-    let raw = String::from_utf8_lossy(&docx_bytes);
+    let raw = oxie_core::word::part_of(&docx_bytes, "word/document.xml").expect("document in docx");
     assert!(
         raw.contains("Quarterly") && raw.contains("Summary"),
         "docx missing OCR text"
@@ -2525,7 +2532,7 @@ fn encrypt_pdf_aes256_requires_password_and_opens_with_password() {
 #[test]
 fn diff_documents_and_table_export_integration() {
     use oxie_core::{
-        OcrMode, TableFormat, diff_documents, extract_tables_from_layout, format_table,
+        OcrMode, TableFormat, diff_documents, format_table,
     };
 
     let s1 = concat!(
@@ -2568,7 +2575,7 @@ fn diff_documents_and_table_export_integration() {
     assert_eq!(diff.total_insertions, 1);
 
     let layout = d1.extract_page_form_layout(PageIndex::new(0), Some(&t1)).unwrap();
-    let tables = extract_tables_from_layout(&layout, Some(&t1));
+    let tables = layout.tables;
     assert_eq!(tables.len(), 1);
     let csv = format_table(&tables[0], TableFormat::Csv);
     assert!(csv.contains("Metric,Value"), "csv={csv:?}");

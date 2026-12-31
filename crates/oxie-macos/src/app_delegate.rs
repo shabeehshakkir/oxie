@@ -281,14 +281,7 @@ define_class!(
 
         #[unsafe(method(showAbout:))]
         fn action_about(&self, _sender: Option<&AnyObject>) {
-            let mtm = MainThreadMarker::from(self);
-            let alert = NSAlert::new(mtm);
-            alert.setMessageText(&NSString::from_str("Oxie"));
-            alert.setInformativeText(&NSString::from_str(
-                "Fast macOS PDF viewer written in Rust with Metal rendering and bundled PDFium.",
-            ));
-            alert.setAlertStyle(NSAlertStyle::Informational);
-            alert.runModal();
+            crate::about::show(MainThreadMarker::from(self));
         }
 
         #[unsafe(method(revealLogs:))]
@@ -402,13 +395,6 @@ define_class!(
 
         #[unsafe(method(annotateSelection:))]
         fn action_annotate(&self, _sender: Option<&AnyObject>) {
-            if let Some(c) = self.active_controller() {
-                c.borrow().annotate_selection();
-            }
-        }
-
-        #[unsafe(method(understandSelection:))]
-        fn action_understand(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {
                 c.borrow().annotate_selection();
             }
@@ -556,28 +542,6 @@ define_class!(
             if let Some(c) = self.active_controller() {
                 let p = c.borrow().active_page();
                 OxieWindowController::handle_page_action(&c, crate::sidebar::PageAction::RotateCCW(p));
-            }
-        }
-
-        #[unsafe(method(docInsertBlank:))]
-        fn action_doc_insert_blank(&self, _sender: Option<&AnyObject>) {
-            if let Some(c) = self.active_controller() {
-                let p = c.borrow().active_page();
-                OxieWindowController::handle_page_action(
-                    &c,
-                    crate::sidebar::PageAction::InsertBlankAfter(p),
-                );
-            }
-        }
-
-        #[unsafe(method(docInsertPdf:))]
-        fn action_doc_insert_pdf(&self, _sender: Option<&AnyObject>) {
-            if let Some(c) = self.active_controller() {
-                let p = c.borrow().active_page();
-                OxieWindowController::handle_page_action(
-                    &c,
-                    crate::sidebar::PageAction::InsertPdfAfter(p),
-                );
             }
         }
 

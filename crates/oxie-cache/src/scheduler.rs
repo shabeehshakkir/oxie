@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use oxie_core::{
-    DocumentCommand, DocumentId, EngineError, MutationSummary, OcrMode, PageFormLayout, PageIndex, PageLink,
+    DocumentCommand, DocumentId, EngineError, Export, MutationSummary, OcrMode, PageFormLayout, PageIndex, PageLink,
     PageMarkup, PageReading, PageRotation, PageText, PdfDocumentSession, PixelSize, RenderOutcome, SaveMode,
     SaveOutcome, TileKey, TileRenderRequest,
 };
@@ -467,6 +467,25 @@ impl Drop for RenderScheduler {
     }
 }
 
+/// Export on a thread of its own. It goes on if the document is closed meanwhile.
+fn export_aside(export: Export, tx: Sender<SchedulerEvent>, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+    let work = move || {
+        speed::set(false);
+        let result = catch_unwind(AssertUnwindSafe(export))
+            .unwrap_or_else(|_| Err(EngineError::Edit("Something went wrong inside Oxie.".to_string())));
+        let event = match result {
+            Ok(outcome) => SchedulerEvent::SaveCompleted(outcome),
+            Err(e) => SchedulerEvent::SaveFailed { path: PathBuf::new(), message: e.to_string() },
+        };
+        if tx.send(event).is_ok()
+            && let Some(cb) = &wake
+        {
+            cb();
+        }
+    };
+    thread::Builder::new().name("oxie-export".to_string()).spawn(work).expect("spawn oxie export");
+}
+
 /// Whether a job is only done ahead of time.
 fn can_wait(priority: JobPriority, shared: &SharedState) -> bool {
     priority >= JobPriority::TextExtract && !shared.hurry.load(AtomicOrdering::Acquire)
@@ -757,8 +776,14 @@ fn worker_loop(
                 Ok(None) => None,
                 Err(e) => Some(SchedulerEvent::MutationFailed(e.to_string())),
             },
-            SchedulerRequest::Save(mode) => match session.save_pdf(&mode) {
-                Ok(outcome) => Some(SchedulerEvent::SaveCompleted(outcome)),
+            SchedulerRequest::Save(mode) => match session.begin_export(&mode).and_then(|export| match export {
+                Some(export) => {
+                    export_aside(export, tx.clone(), wake.clone());
+                    Ok(None)
+                }
+                None => session.save_pdf(&mode).map(Some),
+            }) {
+                Ok(outcome) => outcome.map(SchedulerEvent::SaveCompleted),
                 Err(e) => {
                     let path = match mode {
                         SaveMode::SaveInPlace { path } | SaveMode::WorkingCopy { path } => path,

@@ -586,11 +586,6 @@ impl PdfDiffView {
     pub fn hide(&self) {
         crate::motion::set_shown(&self.view, false);
     }
-
-    #[allow(dead_code)]
-    pub fn is_open(&self) -> bool {
-        !self.view.isHidden()
-    }
 }
 
 fn infer_page_size(img: Option<&NSImage>, rects: &[PageRect], fallback: PageSize) -> PageSize {

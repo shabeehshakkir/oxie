@@ -1,3 +1,4 @@
+mod about;
 mod annotations_io;
 mod ask;
 mod ask_panel;

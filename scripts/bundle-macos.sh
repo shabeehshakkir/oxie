@@ -40,6 +40,8 @@ cp "${PDFIUM_DYLIB}" "${CONTENTS}/Frameworks/libpdfium.dylib"
 cp "${ROOT_DIR}/crates/oxie-macos/resources/Info.plist" "${CONTENTS}/Info.plist"
 plutil -replace CFBundleShortVersionString -string "${VERSION}" "${CONTENTS}/Info.plist"
 plutil -replace CFBundleVersion -string "$(git -C "${ROOT_DIR}" rev-list --count HEAD 2>/dev/null || echo 1)" "${CONTENTS}/Info.plist"
+# The About window shows the day of the release.
+plutil -insert OxieReleaseDate -string "$(git -C "${ROOT_DIR}" log -1 --format=%cs 2>/dev/null || date +%F)" "${CONTENTS}/Info.plist"
 # PDFium and the libraries in it ask for their licences to be passed on.
 "${ROOT_DIR}/scripts/build-ask.sh" "${CONTENTS}/Frameworks/libOxieAsk.dylib"
 mkdir -p "${CONTENTS}/Resources/Licenses"

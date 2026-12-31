@@ -21,7 +21,7 @@ pub fn build_main_menu(
     add_item(
         mtm,
         &app_menu,
-        "Reveal Crash & Activity Logs...",
+        "Reveal Crash & Activity Logs…",
         Some(sel!(revealLogs:)),
         "",
     );
@@ -56,11 +56,11 @@ pub fn build_main_menu(
     add_item(mtm, &file_menu, "New PDF from Pictures…", Some(sel!(newPdfFromPictures:)), "");
     add_item(mtm, &file_menu, "New PDF from Clipboard", Some(sel!(newPdfFromClipboard:)), "");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item(mtm, &file_menu, "Open...", Some(sel!(openDocument:)), "o");
+    add_item(mtm, &file_menu, "Open…", Some(sel!(openDocument:)), "o");
     add_item_mod(
         mtm,
         &file_menu,
-        "Welcome & Recent...",
+        "Welcome & Recent…",
         Some(sel!(showWelcome:)),
         "o",
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
@@ -88,7 +88,7 @@ pub fn build_main_menu(
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
     );
     add_item(mtm, &file_menu, "Revert to Saved", Some(sel!(revertDocument:)), "");
-    add_item(mtm, &file_menu, "Rename...", Some(sel!(renameDocument:)), "");
+    add_item(mtm, &file_menu, "Rename…", Some(sel!(renameDocument:)), "");
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_export_group(mtm, &file_menu);
     add_item(mtm, &file_menu, "Print…", Some(sel!(printDocument:)), "p");
@@ -141,7 +141,7 @@ pub fn build_main_menu(
     add_item_mod(
         mtm,
         &edit_menu,
-        "Highlight & Add Note...",
+        "Highlight & Add Note…",
         Some(sel!(annotateSelection:)),
         "n",
         NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
@@ -188,7 +188,7 @@ pub fn build_main_menu(
     sign_item.setSubmenu(Some(&sign_menu));
     edit_menu.addItem(&sign_item);
     edit_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_item(mtm, &edit_menu, "Find...", Some(sel!(toggleFind:)), "f");
+    add_item(mtm, &edit_menu, "Find…", Some(sel!(toggleFind:)), "f");
     add_item(
         mtm,
         &edit_menu,
@@ -384,7 +384,7 @@ pub fn build_main_menu(
     add_item_mod(
         mtm,
         &go_menu,
-        "Go to Page...",
+        "Go to Page…",
         Some(sel!(goToPageDialog:)),
         "g",
         NSEventModifierFlags::Command | NSEventModifierFlags::Option,
@@ -416,7 +416,7 @@ pub fn build_main_menu(
     add_icon_item(mtm, &page_menu, "Move Page Up", "arrow.up", sel!(docMovePageUp:));
     add_icon_item(mtm, &page_menu, "Move Page Down", "arrow.down", sel!(docMovePageDown:));
     page_menu.addItem(&NSMenuItem::separatorItem(mtm));
-    add_icon_item(mtm, &page_menu, "Extract Page...", "square.and.arrow.up", sel!(docExtractPage:));
+    add_icon_item(mtm, &page_menu, "Extract Page…", "square.and.arrow.up", sel!(docExtractPage:));
     add_icon_item(mtm, &page_menu, "Delete Page", "trash", sel!(docDeletePage:));
     page_item.setSubmenu(Some(&page_menu));
     main_menu.addItem(&page_item);
@@ -462,9 +462,9 @@ type Entry = (&'static str, &'static str, Sel);
 
 fn protect_items() -> [Entry; 3] {
     [
-        ("Redact Text...", "eye.slash", sel!(toolsRedactText:)),
-        ("Remove Hidden Data...", "eraser", sel!(toolsScrubMetadata:)),
-        ("Protect with Password...", "lock", sel!(toolsEncryptPdf:)),
+        ("Redact Text…", "eye.slash", sel!(toolsRedactText:)),
+        ("Remove Hidden Data…", "eraser", sel!(toolsScrubMetadata:)),
+        ("Protect with Password…", "lock", sel!(toolsEncryptPdf:)),
     ]
 }
 
@@ -491,33 +491,33 @@ fn add_document_tools(mtm: MainThreadMarker, menu: &NSMenu) {
         let ask = add_icon_item(mtm, menu, "Ask This PDF", "sparkles", sel!(askThisPdf:));
         set_shortcut(&ask, "a", NSEventModifierFlags::Option);
     }
-    let ocr = add_icon_item(mtm, menu, "Recognize Text...", "text.viewfinder", sel!(toolsRecognizeOcr:));
+    let ocr = add_icon_item(mtm, menu, "Recognize Text…", "text.viewfinder", sel!(toolsRecognizeOcr:));
     set_shortcut(&ocr, "o", NSEventModifierFlags::Shift);
-    let compare = add_icon_item(mtm, menu, "Compare PDFs...", "rectangle.split.2x1", sel!(toolsComparePdf:));
+    let compare = add_icon_item(mtm, menu, "Compare PDFs…", "rectangle.split.2x1", sel!(toolsComparePdf:));
     set_shortcut(&compare, "d", NSEventModifierFlags::Option);
-    add_icon_item(mtm, menu, "Merge PDFs...", "arrow.triangle.merge", sel!(toolsMergePdfs:));
-    add_icon_item(mtm, menu, "Split PDF...", "scissors", sel!(toolsSplitPdf:));
+    add_icon_item(mtm, menu, "Merge PDFs…", "arrow.triangle.merge", sel!(toolsMergePdfs:));
+    add_icon_item(mtm, menu, "Split PDF…", "scissors", sel!(toolsSplitPdf:));
 }
 
 fn add_crop_item(mtm: MainThreadMarker, menu: &NSMenu) {
-    let crop = add_icon_item(mtm, menu, "Crop Margins...", "crop", sel!(toolsCropMargins:));
+    let crop = add_icon_item(mtm, menu, "Crop Margins…", "crop", sel!(toolsCropMargins:));
     set_shortcut(&crop, "k", NSEventModifierFlags::Option);
 }
 
 fn add_pages_group(mtm: MainThreadMarker, menu: &NSMenu) {
     let sub = add_group(mtm, menu, "Add Pages", "doc.badge.plus");
-    add_icon_item(mtm, &sub, "Blank Pages...", "doc", sel!(toolsAddBlankPages:));
-    add_icon_item(mtm, &sub, "Pages from PDF...", "doc.on.doc", sel!(toolsInsertPdfPages:));
-    add_icon_item(mtm, &sub, "Images...", "photo", sel!(toolsInsertImages:));
-    add_icon_item(mtm, &sub, "Whole PDFs at End...", "text.append", sel!(toolsAppendPdfs:));
+    add_icon_item(mtm, &sub, "Blank Pages…", "doc", sel!(toolsAddBlankPages:));
+    add_icon_item(mtm, &sub, "Pages from PDF…", "doc.on.doc", sel!(toolsInsertPdfPages:));
+    add_icon_item(mtm, &sub, "Images…", "photo", sel!(toolsInsertImages:));
+    add_icon_item(mtm, &sub, "Whole PDFs at End…", "text.append", sel!(toolsAppendPdfs:));
 }
 
 fn add_export_group(mtm: MainThreadMarker, menu: &NSMenu) {
     let sub = add_group(mtm, menu, "Export As", "square.and.arrow.up");
     add_icon_item(mtm, &sub, "Compressed PDF…", "arrow.down.right.and.arrow.up.left", sel!(toolsCompressPdf:));
-    add_icon_item(mtm, &sub, "Word...", "doc.richtext", sel!(toolsConvertToWord:));
-    add_icon_item(mtm, &sub, "Plain Text...", "doc.plaintext", sel!(toolsExportPlainText:));
-    let notes = add_icon_item(mtm, &sub, "Notes (Markdown)...", "note.text", sel!(exportNotesMarkdown:));
+    add_icon_item(mtm, &sub, "Word…", "doc.richtext", sel!(toolsConvertToWord:));
+    add_icon_item(mtm, &sub, "Plain Text…", "doc.plaintext", sel!(toolsExportPlainText:));
+    let notes = add_icon_item(mtm, &sub, "Notes (Markdown)…", "note.text", sel!(exportNotesMarkdown:));
     set_shortcut(&notes, "e", NSEventModifierFlags::Shift);
 }
 

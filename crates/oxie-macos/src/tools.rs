@@ -113,7 +113,11 @@ fn export_to(
     let to = Destination { extension, folder: crate::new_pdf::home(&path), ..Destination::pdf(&name) };
     ask_where(&window, &to, move |chosen| {
         if let Some(path) = chosen {
-            ctrl.borrow().state.borrow_mut().submit_save(mode(path));
+            let c = ctrl.borrow();
+            let mut st = c.state.borrow_mut();
+            st.status_flash = Some("Exporting…".to_string());
+            st.status_dirty = true;
+            st.submit_save(mode(path));
         }
     });
 }
@@ -470,7 +474,7 @@ pub fn prompt_crop_margins(
 
     if let Ok(c) = ctrl.try_borrow() {
         let mut st = c.state.borrow_mut();
-        st.status_flash = Some("Applying crop...".to_string());
+        st.status_flash = Some("Applying crop…".to_string());
         st.status_dirty = true;
         st.submit_command(cmd);
     }
@@ -568,7 +572,7 @@ pub fn prompt_recognize_text_ocr(ctrl: &Rc<RefCell<OxieWindowController>>) {
 
     if let Ok(c) = ctrl.try_borrow() {
         let mut st = c.state.borrow_mut();
-        st.status_flash = Some("Running OCR...".to_string());
+        st.status_flash = Some("Running OCR…".to_string());
         st.status_dirty = true;
         st.submit_command(DocumentCommand::ApplyOcrLayer {
             pages,

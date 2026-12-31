@@ -94,6 +94,10 @@ impl PageRect {
         pt.x >= self.x && pt.x <= self.right() && pt.y >= self.y && pt.y <= self.bottom()
     }
 
+    pub fn contains_rect(self, other: PageRect) -> bool {
+        other.x >= self.x && other.right() <= self.right() && other.y >= self.y && other.bottom() <= self.bottom()
+    }
+
     pub fn intersects(self, other: PageRect) -> bool {
         self.x < other.right()
             && self.right() > other.x

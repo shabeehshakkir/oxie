@@ -6,7 +6,6 @@ pub mod control;
 pub mod crop;
 pub mod diff;
 pub mod document;
-pub mod docx;
 pub mod engine;
 pub mod fill_text;
 pub mod form;
@@ -21,6 +20,7 @@ pub mod signature;
 pub mod stroke;
 pub mod table_export;
 pub mod text_structure;
+pub mod word;
 pub mod tiling;
 pub mod viewport;
 
@@ -43,7 +43,7 @@ pub use redact::{
     rects_intersect,
 };
 pub use table_export::{
-    ExtractedTable, TableFormat, extract_table_at_point, extract_tables_from_layout, format_table,
+    ExtractedTable, TableFormat, format_table,
 };
 
 pub use document::{
@@ -51,10 +51,9 @@ pub use document::{
     PageLink, PageRotation, PageSize, PageText, ReadingTheme, TextChar, coalesce_line_rects,
     paper_size_name, rotate_page_rect, unrotate_page_point,
 };
-pub use docx::{DocxPageInput, build_docx, build_plain_text};
 pub use engine::{
     DocumentCommand, DocumentMutator, EngineError, ImagePageData, InvalidationScope, MarkupKind,
-    MutationSummary, OcrMode, PageReading, PdfDocumentSession, PdfEngine, RenderOutcome, SaveMode, SaveOutcome,
+    MutationSummary, OcrMode, PageReading, Export, PdfDocumentSession, PdfEngine, RenderOutcome, SaveMode, SaveOutcome,
     TileRenderRequest,
 };
 pub use fill_text::{

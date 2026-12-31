@@ -8,6 +8,7 @@ use crate::shape::Shape;
 use crate::signature::PlacedSignature;
 use crate::document::{PageIndex, PageSize, PageText};
 use crate::geometry::{PagePoint, PageRect};
+use crate::table_export::ExtractedTable;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FormFieldSource {
@@ -181,6 +182,7 @@ pub struct PageFormLayout {
     pub shapes: Vec<Shape>,
     /// Form fields, buttons and links.
     pub controls: Vec<PlacedControl>,
+    pub tables: Vec<ExtractedTable>,
 }
 
 impl PageFormLayout {
@@ -195,7 +197,18 @@ impl PageFormLayout {
             signatures: Vec::new(),
             shapes: Vec::new(),
             controls: Vec::new(),
+            tables: Vec::new(),
         }
+    }
+
+    pub fn table_at(&self, pt: PagePoint) -> Option<&ExtractedTable> {
+        const NEAR: f32 = 4.0;
+        let area = |t: &ExtractedTable| t.bounds.width * t.bounds.height;
+        let here = |t: &&ExtractedTable| {
+            let b = t.bounds;
+            PageRect::new(b.x - NEAR, b.y - NEAR, b.width + NEAR * 2.0, b.height + NEAR * 2.0).contains(pt)
+        };
+        self.tables.iter().filter(here).min_by(|a, b| area(a).total_cmp(&area(b)))
     }
 
     pub fn field(&self, id: u32) -> Option<&FormField> {
@@ -869,6 +882,7 @@ pub fn analyze_page_form(
         signatures: Vec::new(),
             shapes: Vec::new(),
             controls: Vec::new(),
+            tables: Vec::new(),
     }
 }
 

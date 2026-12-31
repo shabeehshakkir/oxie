@@ -883,7 +883,7 @@ impl OxieWindowController {
             self.refresh_status();
         }
         if thumbs_dirty {
-            self.sidebar.thumbs_table.reloadData();
+            self.sidebar.reload_pages();
         }
         if self.organizer.is_open() && (thumbs_dirty || visual || status_dirty) {
             self.organizer.reload();
@@ -962,7 +962,7 @@ impl OxieWindowController {
                         "0 / 0".to_string()
                     } else {
                         format!(
-                            "{}/{}...",
+                            "{}/{}…",
                             st.search_index.indexed_count(),
                             st.search_index.total_pages()
                         )
@@ -1436,7 +1436,7 @@ impl OxieWindowController {
     fn toggle_bookmark_on(&self, page: PageIndex) {
         self.state.borrow_mut().toggle_bookmark(page);
         self.sidebar.reload_bookmarks();
-        self.sidebar.thumbs_table.reloadData();
+        self.sidebar.reload_pages();
         self.refresh_status();
     }
 

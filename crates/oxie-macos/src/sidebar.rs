@@ -204,6 +204,8 @@ pub struct SidebarHandlerIvars {
     menu_row: Cell<isize>,
     /// Set while the lists are changed from code, so selecting a row does not navigate.
     syncing: Cell<bool>,
+    /// A page was just chosen in the list of pages, which has it selected already.
+    picked: Cell<bool>,
     /// Tab to go back to when the search ends.
     tab_before_search: Cell<Option<isize>>,
     outline_view: RefCell<Option<Retained<NSOutlineView>>>,
@@ -486,7 +488,10 @@ impl SidebarHandler {
             },
             TAG_SEARCH if row > 0 => self.act(SidebarAction::JumpToMatch(row as usize - 1)),
             TAG_SEARCH => {}
-            _ => self.act(SidebarAction::Jump(PageIndex::new(row as u32))),
+            _ => {
+                self.ivars().picked.set(true);
+                self.act(SidebarAction::Jump(PageIndex::new(row as u32)));
+            }
         }
     }
 
@@ -825,6 +830,11 @@ impl SidebarComponents {
     pub fn set_active_page(&self, page: PageIndex) {
         let iv = self.handler.ivars();
         let old = iv.active_page.replace(page);
+        let picked = iv.picked.take();
+        // The arrow keys go on from the selected row, so it has to be the page being read.
+        if !picked && (old != page || self.thumbs_table.selectedRow() < 0) {
+            self.select_page(page);
+        }
         if old == page {
             return;
         }
@@ -843,6 +853,23 @@ impl SidebarComponents {
             self.bookmarks_table
                 .reloadDataForRowIndexes_columnIndexes(&NSIndexSet::indexSetWithIndex(0), &column);
         }
+    }
+
+    fn select_page(&self, page: PageIndex) {
+        if (page.0 as isize) < self.thumbs_table.numberOfRows() {
+            let syncing = &self.handler.ivars().syncing;
+            let was = syncing.replace(true);
+            self.thumbs_table.selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(page.as_usize()), false);
+            syncing.set(was);
+        }
+    }
+
+    /// Reloading forgets the selected row, and the arrow keys would start at the first page.
+    pub fn reload_pages(&self) {
+        let selected = self.thumbs_table.selectedRow();
+        self.thumbs_table.reloadData();
+        let page = if selected < 0 { self.handler.ivars().active_page.get() } else { PageIndex::new(selected as u32) };
+        self.select_page(page);
     }
 
     pub fn reload_outline(&self) {
@@ -1047,6 +1074,7 @@ pub fn build_sidebar(
             note_rows: RefCell::new(Vec::new()),
             menu_row: Cell::new(-1),
             syncing: Cell::new(false),
+            picked: Cell::new(false),
             tab_before_search: Cell::new(None),
             outline_view: RefCell::new(None),
             thumbs_view: RefCell::new(None),
@@ -1176,10 +1204,10 @@ pub fn build_sidebar(
     add_org("Rotate Page Counter-Clockwise", 2);
     org_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_org("Insert Blank Page After", 3);
-    add_org("Insert PDF Pages After...", 4);
+    add_org("Insert PDF Pages After…", 4);
     add_org("Move Page Up", 5);
     add_org("Move Page Down", 6);
-    add_org("Extract Page to New PDF...", 7);
+    add_org("Extract Page to New PDF…", 7);
     org_menu.addItem(&NSMenuItem::separatorItem(mtm));
     add_org("Add Bookmark", 9);
     org_menu.addItem(&NSMenuItem::separatorItem(mtm));

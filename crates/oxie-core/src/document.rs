@@ -91,7 +91,7 @@ pub fn unrotate_page_point(pt: PagePoint, orig_size: PageSize, rot: PageRotation
 }
 
 /// Physical page size in PDF points (1/72 inch).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PageSize {
     pub width_pt: f32,
     pub height_pt: f32,

@@ -15,6 +15,7 @@ mod security;
 mod shape;
 mod signature;
 mod text;
+mod word;
 
 use std::path::Path;
 use std::sync::Arc;

@@ -84,6 +84,9 @@ pub enum PageReading {
     Picture(Box<dyn FnOnce() -> Result<PageText, EngineError> + Send>),
 }
 
+/// Work that needs nothing from the open document any more, so another thread can do it.
+pub type Export = Box<dyn FnOnce() -> Result<SaveOutcome, EngineError> + Send>;
+
 /// Recognition quality preset for hardware-accelerated OCR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum OcrMode {
@@ -466,6 +469,11 @@ pub trait PdfDocumentSession: Send {
 
     /// Redo the most recently undone mutation, if available.
     fn redo(&mut self) -> Result<Option<MutationSummary>, EngineError> {
+        Ok(None)
+    }
+
+    /// Get ready to write the document in another format. `None` if `save_pdf` has to do it.
+    fn begin_export(&self, _mode: &SaveMode) -> Result<Option<Export>, EngineError> {
         Ok(None)
     }
 

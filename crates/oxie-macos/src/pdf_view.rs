@@ -56,6 +56,7 @@ fn srgb([r, g, b]: [f32; 3], alpha: f64) -> Retained<NSColor> {
 }
 
 const LONG_PRESS_MS: u64 = 400;
+const MIDDLE_BUTTON: isize = 2;
 const DRAG_CANCEL_THRESHOLD_PT: f32 = 12.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +184,8 @@ pub struct OxiePdfViewIvars {
     active_editor: RefCell<Option<ActiveInlineEditor>>,
     is_dragging_selection: Cell<bool>,
     is_panning: Cell<bool>,
+    /// The middle button is held down to move the page.
+    middle_pan: Cell<bool>,
     last_pan_pt: Cell<ViewportPoint>,
     last_click_pt: Cell<ViewportPoint>,
     page_turner: Cell<PageTurner>,
@@ -246,7 +249,7 @@ define_class!(
 
         #[unsafe(method(copyTableTsv:))]
         fn copy_table_tsv(&self, _sender: Option<&NSMenuItem>) {
-            self.copy_table_at_last_click(oxie_core::TableFormat::Tsv, "Copied table for Excel (TSV)");
+            self.copy_table_at_last_click(oxie_core::TableFormat::Tsv, "Copied table");
         }
 
         #[unsafe(method(copyTableMarkdown:))]
@@ -909,18 +912,7 @@ define_class!(
             }
 
             if self.ivars().is_panning.get() {
-                let prev = self.ivars().last_pan_pt.get();
-                let dx = loc.x - prev.x;
-                let dy = loc.y - prev.y;
-                self.ivars().last_pan_pt.set(loc);
-                {
-                    let mut st = rc.borrow_mut();
-                    let layout = st.layout.clone();
-                    st.viewport.scroll_by(-dx, -dy, &layout);
-                    st.bump_and_request();
-                }
-                self.render_now();
-                self.notify_change();
+                self.pan_to(loc);
                 return;
             }
 
@@ -988,6 +980,35 @@ define_class!(
             }
             drop(st);
             self.render_now();
+        }
+
+        /// The middle button moves the page with any tool, like the hand does.
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            if event.buttonNumber() != MIDDLE_BUTTON || self.ivars().state.borrow().is_none() {
+                return;
+            }
+            self.ivars().preview.close();
+            self.clear_ghosts();
+            self.ivars().middle_pan.set(true);
+            self.ivars().last_pan_pt.set(self.event_point(event));
+            NSCursor::closedHandCursor().set();
+        }
+
+        #[unsafe(method(otherMouseDragged:))]
+        fn other_mouse_dragged(&self, event: &NSEvent) {
+            if self.ivars().middle_pan.get() {
+                self.pan_to(self.event_point(event));
+                NSCursor::closedHandCursor().set();
+            }
+        }
+
+        #[unsafe(method(otherMouseUp:))]
+        fn other_mouse_up(&self, event: &NSEvent) {
+            if event.buttonNumber() == MIDDLE_BUTTON && self.ivars().middle_pan.replace(false) {
+                // Back to the cursor for what is under it now.
+                let _: () = unsafe { msg_send![self, mouseMoved: event] };
+            }
         }
 
         #[unsafe(method(mouseUp:))]
@@ -1231,19 +1252,12 @@ define_class!(
                 let on_table = {
                     let st = rc.borrow();
                     st.screen_to_page_point(loc).is_some_and(|(page, ppt)| {
-                        st.form_layouts.get(&page).is_some_and(|fl| {
-                            oxie_core::extract_table_at_point(
-                                fl,
-                                st.search_index.page_text(page),
-                                ppt,
-                            )
-                            .is_some()
-                        })
+                        st.form_layouts.get(&page).is_some_and(|fl| fl.table_at(ppt).is_some())
                     })
                 };
                 if on_table {
+                    add_self("Copy Table", sel!(copyTableTsv:));
                     add_self("Copy Table as CSV", sel!(copyTableCsv:));
-                    add_self("Copy Table for Excel (TSV)", sel!(copyTableTsv:));
                     add_self("Copy Table as Markdown", sel!(copyTableMarkdown:));
                     menu.addItem(&NSMenuItem::separatorItem(mtm));
                 }
@@ -1253,7 +1267,7 @@ define_class!(
                     let short: String = txt.split_whitespace().take(3).collect::<Vec<_>>().join(" ");
                     let label = if short.chars().count() > 26 {
                         format!(
-                            "Look Up \"{}...\"",
+                            "Look Up \"{}…\"",
                             &short[..short.char_indices().nth(23).map_or(short.len(), |(i, _)| i)]
                         )
                     } else {
@@ -1298,12 +1312,12 @@ define_class!(
                     color_menu_item.setSubmenu(Some(&color_submenu));
                     menu.addItem(&color_menu_item);
 
-                    add("Highlight & Add Note...", sel!(annotateSelection:));
+                    add("Highlight & Add Note…", sel!(annotateSelection:));
                     add("Copy Clean Text", sel!(copySelection:));
                     add("Copy Exact Text", sel!(copyExactSelection:));
                     add("Copy with Citation", sel!(copyWithCitation:));
                     add("Search in Document", sel!(useSelectionForFind:));
-                    add_self("Redact Selection...", sel!(redactSelection:));
+                    add_self("Redact Selection…", sel!(redactSelection:));
                     menu.addItem(&NSMenuItem::separatorItem(mtm));
                 }
 
@@ -1370,6 +1384,7 @@ impl OxiePdfView {
             active_editor: RefCell::new(None),
             is_dragging_selection: Cell::new(false),
             is_panning: Cell::new(false),
+            middle_pan: Cell::new(false),
             last_pan_pt: Cell::new(ViewportPoint::new(0.0, 0.0)),
             last_click_pt: Cell::new(ViewportPoint::new(120.0, 120.0)),
             page_turner: Cell::new(PageTurner::default()),
@@ -1465,8 +1480,7 @@ impl OxiePdfView {
             let Some(fl) = st.form_layouts.get(&page) else {
                 return;
             };
-            oxie_core::extract_table_at_point(fl, st.search_index.page_text(page), ppt)
-                .map(|tbl| oxie_core::format_table(&tbl, format))
+            fl.table_at(ppt).map(|table| oxie_core::format_table(table, format))
         };
         if let Some(text) = formatted {
             write_pasteboard(&text);
@@ -2260,6 +2274,22 @@ impl OxiePdfView {
             .unwrap_or_else(|| self.ivars().last_click_pt.get());
         self.ivars().last_click_pt.set(pt);
         pt
+    }
+
+    /// Move the page along with the pointer.
+    fn pan_to(&self, loc: ViewportPoint) {
+        let Some(rc) = self.ivars().state.borrow().clone() else {
+            return;
+        };
+        let prev = self.ivars().last_pan_pt.replace(loc);
+        {
+            let mut st = rc.borrow_mut();
+            let layout = st.layout.clone();
+            st.viewport.scroll_by(prev.x - loc.x, prev.y - loc.y, &layout);
+            st.bump_and_request();
+        }
+        self.render_now();
+        self.notify_change();
     }
 
     fn active_selection_anchor(&self) -> Option<(String, NSRect)> {
@@ -3101,10 +3131,4 @@ pub fn write_pasteboard(text: &str) {
     unsafe {
         let _ = pb.setString_forType(&NSString::from_str(text), NSPasteboardTypeString);
     }
-}
-
-#[allow(dead_code)]
-fn _keep_sel() {
-    let _ = sel!(scrollWheel:);
-    let _ = std::mem::size_of::<*const AnyObject>();
 }

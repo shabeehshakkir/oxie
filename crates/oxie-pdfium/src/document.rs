@@ -6,8 +6,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use memmap2::Mmap;
+use crate::word::FlatCopy;
+use oxie_core::word;
 use oxie_core::{
-    Control, ControlAction, ControlKind, DocumentCommand, DocumentMetadata, EngineError, InvalidationScope,
+    Control, ControlAction, ControlKind, DocumentCommand, DocumentMetadata, EngineError, Export, InvalidationScope,
     MutationSummary, OcrMode, PageReading, OutlineItem, PageFormLayout, PageFrame, PageIndex, PageLink, PageMarkup, PageRect, PageRotation, PageSize,
     PageText, PdfDocumentSession, PixelSize, RedactionRegion, RenderOutcome, SaveMode, SaveOutcome, TileRenderRequest,
 };
@@ -124,9 +126,17 @@ impl PdfiumDocumentSession {
             .transpose()
             .map_err(|_| EngineError::InvalidDocument("password contains NUL byte".to_string()))?;
 
-        let backing = PdfBacking::Mmap(mmap);
+        Self::from_backing(lib, PdfBacking::Mmap(mmap), c_password, path)
+    }
+
+    fn from_backing(
+        lib: Arc<PdfiumLib>,
+        backing: PdfBacking,
+        password: Option<CString>,
+        path: &Path,
+    ) -> Result<Self, EngineError> {
         let (doc, metadata, page_sizes, outline) =
-            load_doc_from_slice(&lib, backing.as_slice(), c_password.as_ref(), path)?;
+            load_doc_from_slice(&lib, backing.as_slice(), password.as_ref(), path)?;
         let mut form_info = Box::new(FPDF_FORMFILLINFO::new_v1());
         let form_handle = {
             let _guard = lib.api_lock.lock();
@@ -139,7 +149,7 @@ impl PdfiumDocumentSession {
             form_handle,
             form_info,
             backing,
-            password: c_password,
+            password,
             metadata,
             page_sizes,
             outline,
@@ -479,6 +489,19 @@ impl PdfiumDocumentSession {
         Ok(wrong)
     }
 
+    /// Every page as it goes into a Word document.
+    fn word_pages(&self, with_pictures: bool) -> Result<Vec<word::WordPage>, EngineError> {
+        let copy = FlatCopy::new(&self.lib, self.doc, self.password.as_ref())?;
+        let mut pages = Vec::with_capacity(self.page_sizes.len());
+        for (i, size) in self.page_sizes.iter().enumerate() {
+            let index = PageIndex::new(i as u32);
+            let text = self.extract_page_text_with_options(index, true, OcrMode::Accurate)?;
+            let recognized = text.from_ocr.then_some(text);
+            pages.push(copy.read(self.doc, index, *size, &self.page_sizes, recognized, with_pictures)?);
+        }
+        Ok(pages)
+    }
+
     fn embedded_text(&self, page: PageIndex) -> Result<PageText, EngineError> {
         let size = self.page_sizes.get(page.as_usize()).copied().ok_or(EngineError::PageOutOfRange(page.0))?;
         text::extract_page_text(&self.lib, self.doc, page, size)
@@ -805,6 +828,7 @@ impl PdfDocumentSession for PdfiumDocumentSession {
         let mut layout =
             form::extract_page_form_layout(&self.lib, self.doc, self.form_handle, page, size, page_text)?;
         self.describe_buttons(page, &mut layout);
+        layout.tables = crate::word::read_tables(&self.lib, self.doc, page, size, page_text);
         Ok(layout)
     }
 
@@ -932,6 +956,21 @@ impl PdfDocumentSession for PdfiumDocumentSession {
         )))
     }
 
+    fn begin_export(&self, mode: &SaveMode) -> Result<Option<Export>, EngineError> {
+        let (SaveMode::ExportDocx { dest_path, .. } | SaveMode::ExportPlainText { dest_path }) = mode else {
+            return Ok(None);
+        };
+        // Long documents take a while, so a copy is exported and this one can still be read.
+        let bytes = {
+            let _guard = self.lib.api_lock.lock();
+            edit::save_doc_to_bytes(&self.lib, self.doc)?
+        };
+        let mut copy =
+            Self::from_backing(self.lib.clone(), PdfBacking::Owned(bytes), self.password.clone(), dest_path)?;
+        let mode = mode.clone();
+        Ok(Some(Box::new(move || copy.save_pdf(&mode))))
+    }
+
     fn save_pdf(&mut self, mode: &SaveMode) -> Result<SaveOutcome, EngineError> {
         match mode {
             SaveMode::SaveInPlace { path } => {
@@ -1002,33 +1041,8 @@ impl PdfDocumentSession for PdfiumDocumentSession {
                 })
             }
             SaveMode::ExportDocx { dest_path, title } => {
-                let count = self.page_sizes.len() as u32;
-                let mut docx_pages = Vec::with_capacity(count as usize);
-                for p in 0..count {
-                    let page_idx = PageIndex::new(p);
-                    let page_size = self.page_sizes[p as usize];
-                    let page_text =
-                        self.extract_page_text_with_options(page_idx, true, OcrMode::Accurate)?;
-                    let form_layout = form::extract_page_form_layout(
-                        &self.lib,
-                        self.doc,
-                        self.form_handle,
-                        page_idx,
-                        page_size,
-                        Some(&page_text),
-                    )
-                    .ok();
-                    docx_pages.push(oxie_core::DocxPageInput {
-                        page_size,
-                        text: page_text,
-                        form_layout,
-                    });
-                }
-                let docx_bytes = oxie_core::build_docx(
-                    title,
-                    self.metadata.author.as_deref(),
-                    &docx_pages,
-                );
+                let pages = self.word_pages(true)?;
+                let docx_bytes = word::build_word(title, self.metadata.author.as_deref(), pages, &self.outline);
                 edit::atomic_write_bytes(&docx_bytes, dest_path)?;
                 let name = dest_path
                     .file_name()
@@ -1042,15 +1056,7 @@ impl PdfDocumentSession for PdfiumDocumentSession {
                 })
             }
             SaveMode::ExportPlainText { dest_path } => {
-                let count = self.page_sizes.len() as u32;
-                let mut texts = Vec::with_capacity(count as usize);
-                for p in 0..count {
-                    let page_idx = PageIndex::new(p);
-                    texts.push(
-                        self.extract_page_text_with_options(page_idx, true, OcrMode::Accurate)?,
-                    );
-                }
-                let content = oxie_core::build_plain_text(&texts);
+                let content = word::build_plain_text(self.word_pages(false)?);
                 edit::atomic_write_bytes(content.as_bytes(), dest_path)?;
                 let name = dest_path
                     .file_name()

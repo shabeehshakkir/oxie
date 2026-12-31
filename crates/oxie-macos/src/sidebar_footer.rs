@@ -86,7 +86,7 @@ define_class!(
 
         #[unsafe(method(footerInsertMenu:))]
         fn insert_menu(&self, sender: &NSButton) {
-            self.pop_up(sender, &[&[("Blank Page", 3), ("Pages from PDF...", 4)]]);
+            self.pop_up(sender, &[&[("Blank Page", 3), ("Pages from PDF…", 4)]]);
         }
 
         #[unsafe(method(footerMoreMenu:))]
@@ -95,7 +95,7 @@ define_class!(
                 sender,
                 &[
                     &[("Move Page Up", 5), ("Move Page Down", 6)],
-                    &[("Extract Page to New PDF...", 7)],
+                    &[("Extract Page to New PDF…", 7)],
                     &[("Delete Page", 8)],
                 ],
             );
