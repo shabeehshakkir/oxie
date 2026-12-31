@@ -85,6 +85,8 @@ pub struct OxieWindowController {
     /// The panel at the right shows the translation, not Ask.
     side_translates: bool,
     translate_popover: Option<TranslationView>,
+    /// The page itself in another language, with a bar above it.
+    page_translation: Option<TranslationView>,
     /// The place for it at the right edge, if this Mac can have it.
     ask_hid_sidebar: bool,
     ask_place: Option<(Retained<NSView>, Retained<NSSplitViewItem>)>,
@@ -770,6 +772,7 @@ impl OxieWindowController {
             translation: None,
             side_translates: false,
             translate_popover: None,
+            page_translation: None,
             ask_place,
             ask_hid_sidebar: false,
             diff_view,
@@ -881,7 +884,7 @@ impl OxieWindowController {
             if let Some(panel) = &self.ask {
                 panel.pages_read();
             }
-            if let Some(panel) = &self.translation {
+            for panel in self.translation.iter().chain(&self.page_translation) {
                 panel.pages_ready(&ready_pages);
             }
             self.pdf_view.fulfill_pending_understand(&ready_pages);
@@ -943,7 +946,7 @@ impl OxieWindowController {
     }
 
     pub fn refresh_status(&self) {
-        if let Some(panel) = &self.translation {
+        for panel in self.translation.iter().chain(&self.page_translation) {
             panel.page_shown();
         }
         self.watch_page(self.window.isMainWindow());
@@ -1124,6 +1127,9 @@ impl OxieWindowController {
         self.mark_bar
             .reposition(sz.width, sz.height, top_margin, self.find_visible);
         self.search_bar.reposition(sz.width, sz.height, top_margin);
+        if let Some(bar) = &self.page_translation {
+            bar.reposition(sz.width, sz.height, top_margin, self.find_visible);
+        }
         self.sidebar.lay_out();
         self.organizer.set_top_chrome(top_chrome);
         self.diff_view.set_top_chrome(top_chrome);
@@ -1335,14 +1341,51 @@ impl OxieWindowController {
         self.toggle_side(false);
     }
 
-    /// The same for the translation of the page, which takes the place of Ask.
-    pub fn toggle_translation(&mut self) {
-        self.toggle_side(true);
-    }
-
     fn toggle_side(&mut self, translates: bool) {
         let open = !self.side_is_open() || self.side_translates != translates;
         self.set_side_open(open, translates);
+    }
+
+    /// Show the page in another language, or as it is printed again.
+    pub fn toggle_translation(&mut self) {
+        if self.page_translation.as_ref().is_some_and(TranslationView::is_open) {
+            self.end_page_translation();
+            return;
+        }
+        if self.side_translates {
+            self.set_side_open(false, true);
+        }
+        if self.open_tools.is_some() {
+            self.close_highlight_bar();
+        }
+        self.set_organizer_open(false);
+        let mtm = MainThreadMarker::from(&*self.window);
+        if self.page_translation.is_none() {
+            let known = self.translation.as_ref().map(TranslationView::known).unwrap_or_default();
+            let bar = TranslationView::on_page(mtm, self.state.clone(), self.pdf_view.clone(), known);
+            if let Some(over) = unsafe { self.pdf_view.superview() } {
+                over.addSubview(&bar.view);
+            }
+            self.page_translation = Some(bar);
+        }
+        self.sync_top_chrome();
+        if let Some(bar) = &self.page_translation {
+            bar.begin();
+            crate::motion::set_shown(&bar.view, true);
+        }
+    }
+
+    pub fn end_page_translation(&self) {
+        if let Some(bar) = self.page_translation.as_ref().filter(|b| b.is_open()) {
+            bar.end();
+            crate::motion::set_shown(&bar.view, false);
+        }
+    }
+
+    /// Show the translation beside the page, which takes the place of Ask.
+    pub fn translate_beside(&mut self) {
+        self.end_page_translation();
+        self.set_side_open(true, true);
     }
 
     /// Show the translation of the selected text beside it.
@@ -1381,7 +1424,8 @@ impl OxieWindowController {
             place.addSubview(view);
         };
         if self.side_translates && self.translation.is_none() {
-            let panel = TranslationView::new(mtm, self.state.clone(), self.pdf_view.clone());
+            let known = self.page_translation.as_ref().map(TranslationView::known).unwrap_or_default();
+            let panel = TranslationView::new(mtm, self.state.clone(), self.pdf_view.clone(), known);
             put(&panel.view);
             self.translation = Some(panel);
         } else if !self.side_translates && self.ask.is_none() {
@@ -1441,6 +1485,9 @@ impl OxieWindowController {
     }
 
     pub fn set_organizer_open(&mut self, open: bool) {
+        if open {
+            self.end_page_translation();
+        }
         // The grid shows the same pages as the sidebar, larger: give it the room.
         if let Some(sidebar) = self.split_vc.splitViewItems().firstObject() {
             if open && !self.organizer.is_open() {
@@ -1858,6 +1905,8 @@ impl OxieWindowController {
             self.close_highlight_bar();
             return;
         }
+        // The tools work on what is printed.
+        self.end_page_translation();
         self.open_tools = Some(group);
         self.highlight_bar.show_group(group);
         self.select_edit_tool(group.tools()[0]);

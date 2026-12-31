@@ -650,7 +650,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "oxie-cache"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -660,7 +660,7 @@ dependencies = [
 
 [[package]]
 name = "oxie-core"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "flate2",
  "regex",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "oxie-macos"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "block2",
  "dispatch2",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "oxie-pdfium"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libc",
  "libloading",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "oxie-renderer"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "objc2",
  "objc2-core-foundation",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "oxie-search"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "oxie-core",
  "regex",
@@ -734,7 +734,7 @@ dependencies = [
 
 [[package]]
 name = "oxie-sign"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "libc",
  "lopdf",

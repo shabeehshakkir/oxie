@@ -320,8 +320,15 @@ impl Mailbox {
     }
 }
 
+/// Draws over the picture of a page once it is made.
+pub trait PagePainter: Send + Sync {
+    /// `scale` is in pixels per point, and `origin` is where the picture begins on the whole page.
+    fn paint(&self, page: PageIndex, buf: &mut [u8], size: PixelSize, scale: Option<f32>, origin: (f32, f32), rotation: PageRotation);
+}
+
 struct SharedState {
     mailbox: Mutex<Mailbox>,
+    painter: Mutex<Option<Arc<dyn PagePainter>>>,
     cv: Condvar,
     epoch: Arc<AtomicU64>,
     cancel_all: AtomicBool,
@@ -357,6 +364,7 @@ impl RenderScheduler {
                 unhurried: false,
                 push: None,
             }),
+            painter: Mutex::new(None),
             cv: Condvar::new(),
             epoch,
             cancel_all: AtomicBool::new(false),
@@ -376,6 +384,11 @@ impl RenderScheduler {
             pool,
             worker: Some(worker),
         }
+    }
+
+    /// Draw over pages from now on, or no longer. What is in memory has to be made anew.
+    pub fn set_painter(&self, painter: Option<Arc<dyn PagePainter>>) {
+        *self.shared.painter.lock() = painter;
     }
 
     /// Read text at full speed from now on, or go back to doing it on the side.
@@ -616,12 +629,14 @@ fn worker_loop(
                         || shared.epoch.load(AtomicOrdering::Acquire) != epoch
                 };
                 match session.render_tile(&req, &mut buf, &cancel) {
-                    Ok(RenderOutcome::Completed) => Some(SchedulerEvent::TileReady {
-                        key: tile_key,
-                        size: req.pixel_size,
-                        bytes: buf,
-                        epoch,
-                    }),
+                    Ok(RenderOutcome::Completed) => {
+                        let painter = shared.painter.lock().clone();
+                        if let Some(painter) = painter {
+                            let scale = Some(req.scale_px_per_pt);
+                            painter.paint(req.page, &mut buf, req.pixel_size, scale, req.tile_origin_px, req.rotation);
+                        }
+                        Some(SchedulerEvent::TileReady { key: tile_key, size: req.pixel_size, bytes: buf, epoch })
+                    }
                     Ok(RenderOutcome::Cancelled) => {
                         pool.release(buf);
                         None
@@ -644,12 +659,13 @@ fn worker_loop(
             } => {
                 let mut buf = Vec::new();
                 match session.render_overview(page, target_width_px, rotation, &mut buf) {
-                    Ok(size) => Some(SchedulerEvent::OverviewReady {
-                        doc_id,
-                        page,
-                        size,
-                        bytes: buf,
-                    }),
+                    Ok(size) => {
+                        let painter = shared.painter.lock().clone();
+                        if let Some(painter) = painter {
+                            painter.paint(page, &mut buf, size, None, (0.0, 0.0), rotation);
+                        }
+                        Some(SchedulerEvent::OverviewReady { doc_id, page, size, bytes: buf })
+                    }
                     Err(e) => Some(SchedulerEvent::Error {
                         job: key,
                         message: e.to_string(),

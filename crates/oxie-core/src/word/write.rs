@@ -44,7 +44,7 @@ fn hex([r, g, b]: [u8; 3]) -> String {
 }
 
 /// The name that a font has on a computer, for one named in a PDF.
-fn font_name(look: &Look, body: &str) -> String {
+pub(super) fn font_name(look: &Look, body: &str) -> String {
     let name = look.font.rsplit('+').next().unwrap_or("");
     let key: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect();
     let starts = |list: &[&str]| list.iter().any(|s| key.starts_with(s));

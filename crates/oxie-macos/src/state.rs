@@ -40,6 +40,7 @@ use crate::library::{self, Mark};
 use crate::reading_state::{self, PageWatch, SavedDocState};
 use crate::recent;
 use crate::signing::SignJob;
+use crate::translated_page::TranslatedPages;
 
 const MAX_THUMBNAIL_CACHE: usize = 128;
 const OVERVIEW_TARGET_WIDTH_PX: u32 = 384;
@@ -361,6 +362,12 @@ pub struct DocumentTabState {
     paragraphs: HashMap<PageIndex, Option<Rc<Vec<PageParagraph>>>>,
     /// Where the paragraph is that was clicked in the translation.
     pub shown_areas: Option<(PageIndex, Vec<PageRect>)>,
+    /// What is drawn in place of the words on the pages, while they are shown in another language.
+    translated: Option<Arc<TranslatedPages>>,
+    /// Where that is, without having to wait for a page that is being drawn.
+    translated_areas: HashMap<PageIndex, Vec<PageRect>>,
+    /// Tiles from before this one may show words that are not to be seen any more.
+    translated_since: u64,
     /// The field, button or link that is being changed, which is drawn by its tool.
     pub picked_control: Option<(PageIndex, u32)>,
     pub form_has_text: HashSet<PageIndex>,
@@ -553,6 +560,9 @@ impl DocumentTabState {
             stale_layouts: HashSet::new(),
             paragraphs: HashMap::new(),
             shown_areas: None,
+            translated: None,
+            translated_areas: HashMap::new(),
+            translated_since: 0,
             picked_control: None,
             form_has_text: HashSet::new(),
             ocr_pages: HashSet::new(),
@@ -1184,6 +1194,41 @@ impl DocumentTabState {
         None
     }
 
+    /// Draw these translations in the place of the paragraphs of a page.
+    pub fn show_translated(&mut self, page: PageIndex, items: Vec<(PageParagraph, String)>) {
+        let Some(size) = self.page_sizes.get(page.as_usize()).copied() else { return };
+        let pages = match &self.translated {
+            Some(pages) => pages.clone(),
+            None if items.is_empty() => return,
+            None => {
+                let pages = Arc::new(TranslatedPages::default());
+                self.scheduler.set_painter(Some(pages.clone()));
+                self.translated = Some(pages.clone());
+                pages
+            }
+        };
+        let areas = items.iter().flat_map(|(p, _)| p.areas.clone()).collect();
+        if pages.put(page, size, items) {
+            self.translated_areas.insert(page, areas);
+            self.redraw_translated(Some(page));
+        }
+    }
+
+    /// Show all pages as they are again.
+    pub fn show_as_printed(&mut self) {
+        if self.translated.take().is_some() {
+            self.translated_areas.clear();
+            self.scheduler.set_painter(None);
+            self.redraw_translated(None);
+        }
+    }
+
+    fn redraw_translated(&mut self, page: Option<PageIndex>) {
+        self.shared.borrow_mut().cache.mark_stale(self.doc_id, page);
+        self.bump_and_request();
+        self.translated_since = self.scheduler.epoch();
+    }
+
     pub fn ensure_page_text_priority(&mut self, page: PageIndex) {
         if !self.search_index.has_page(page) {
             self.scheduler.submit(SchedulerRequest::ExtractText {
@@ -1299,8 +1344,12 @@ impl DocumentTabState {
                     key,
                     size,
                     bytes,
-                    ..
+                    epoch,
                 } => {
+                    if epoch < self.translated_since {
+                        self.scheduler.recycle_buffer(bytes);
+                        continue;
+                    }
                     // A tile finished just after the view moved is still good: an edit that
                     // outdates it is reported after it, and marks it stale.
                     if key.rotation == self.rotation {
@@ -2033,7 +2082,16 @@ impl DocumentTabState {
             let Some(orig) = self.page_sizes.get(page.as_usize()).copied() else {
                 continue;
             };
+            let translated = self.translated_areas.get(&page);
             for item in self.page_notes(page) {
+                // The words they belong to are not there now.
+                let covered = |r: &PageRect| {
+                    let middle = PagePoint::new(r.x + r.width * 0.5, r.y + r.height * 0.5);
+                    translated.is_some_and(|areas| areas.iter().any(|a| a.contains(middle)))
+                };
+                if item.rects.first().is_some_and(covered) {
+                    continue;
+                }
                 let color = HighlightColor::nearest(item.color);
                 if matches!(item.source, NoteRef::Stored(_)) {
                     for r in &item.rects {

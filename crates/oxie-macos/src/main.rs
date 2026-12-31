@@ -66,6 +66,7 @@ mod spotlight;
 mod power;
 mod translate;
 mod translate_view;
+mod translated_page;
 mod understand_popover;
 mod updates;
 mod welcome;

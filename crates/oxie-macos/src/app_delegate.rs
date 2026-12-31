@@ -628,6 +628,13 @@ define_class!(
             }
         }
 
+        #[unsafe(method(translateBeside:))]
+        fn action_translate_beside(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                c.borrow_mut().translate_beside();
+            }
+        }
+
         #[unsafe(method(translateSelection:))]
         fn action_translate_selection(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {
@@ -1097,6 +1104,7 @@ define_class!(
                 {
                     c.close_redact_panel();
                     c.stop_asking();
+                    c.end_page_translation();
                     // Whatever was in a new one has been asked about.
                     crate::new_pdf::discard(&c.state.borrow().path);
                 }

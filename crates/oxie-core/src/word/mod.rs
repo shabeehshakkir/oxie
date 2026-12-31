@@ -114,7 +114,69 @@ pub struct PageParagraph {
     pub text: String,
     pub areas: Vec<PageRect>,
     pub heading: bool,
+    /// It is a row of cells or words set in columns.
     pub in_table: bool,
+    pub print: Print,
+}
+
+/// How a paragraph is printed, to put other words in its place.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Print {
+    /// The name of the font on a computer. It may not be there.
+    pub font: String,
+    pub serif: bool,
+    pub bold: bool,
+    pub italic: bool,
+    pub size: f32,
+    /// From one line to the next.
+    pub leading: f32,
+    pub first_indent: f32,
+    pub centered: bool,
+    pub color: [u8; 3],
+}
+
+impl Print {
+    /// As most of the letters are.
+    fn of(p: &Paragraph, serifs: &std::collections::HashMap<String, bool>) -> Self {
+        let mut looks: Vec<(&Look, usize)> = Vec::new();
+        for run in &p.runs {
+            let Inline::Text(text) = &run.what else { continue };
+            let count = text.chars().filter(|c| !c.is_whitespace()).count();
+            let same = |l: &Look| (&l.font, l.bold, l.italic, l.color) == (&run.look.font, run.look.bold, run.look.italic, run.look.color);
+            match looks.iter_mut().find(|l| same(l.0)) {
+                Some(l) => l.1 += count,
+                None => looks.push((&run.look, count)),
+            }
+        }
+        let Some((look, _)) = looks.into_iter().max_by_key(|l| l.1) else { return Self::default() };
+        let size = if p.size > 0.0 { p.size } else { look.size };
+        Self {
+            font: write::font_name(look, ""),
+            serif: serifs.get(&look.font).copied().unwrap_or_default(),
+            bold: look.bold,
+            italic: look.italic,
+            size,
+            leading: if p.leading > 0.0 { p.leading } else { size * 1.2 },
+            first_indent: p.first_indent.max(0.0),
+            centered: p.align == Align::Center,
+            color: look.color,
+        }
+    }
+}
+
+/// Areas right below each other as one, without the small gap between them.
+fn joined(areas: &[PageRect], leading: f32) -> Vec<PageRect> {
+    let mut out: Vec<PageRect> = Vec::new();
+    for a in areas {
+        match out.last_mut() {
+            Some(l) if (-2.0..leading.max(4.0) * 0.8).contains(&(a.y - l.bottom())) && a.x < l.right() && l.x < a.right() => {
+                let (x, right) = (l.x.min(a.x), l.right().max(a.right()));
+                *l = PageRect::new(x, l.y, right - x, a.bottom().max(l.bottom()) - l.y);
+            }
+            _ => out.push(*a),
+        }
+    }
+    out
 }
 
 /// The paragraphs on a page in reading order. A row of a table counts as one. Formulas, code and
@@ -122,32 +184,39 @@ pub struct PageParagraph {
 pub fn paragraphs_on(mut page: WordPage) -> Vec<PageParagraph> {
     let picture = |area| Picture { area, data: Vec::new(), is_jpeg: false };
     page.pictures = picture_areas(&page).into_iter().map(picture).collect();
+    let serifs = page.faces.iter().map(|f| (f.font.clone(), f.serif)).collect();
     let doc = layout::compose(vec![page], &[]);
     let mut out = Vec::new();
-    let mut add = |text: String, areas: Vec<PageRect>, heading: bool, in_table: bool| {
+    let mut add = |text: String, areas: Vec<PageRect>, heading: bool, in_table: bool, print: Print| {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let has_words = text.split(|c: char| !c.is_alphabetic()).any(|w| w.chars().count() > 2 || w.chars().any(|c| c as u32 > 0x2E7F));
         if has_words {
-            out.push(PageParagraph { text, areas, heading, in_table });
+            out.push(PageParagraph { text, areas, heading, in_table, print });
         }
     };
     for block in doc.sections.into_iter().flat_map(|s| s.blocks) {
         match block {
             Block::Paragraph(p) if !p.runs.iter().all(|r| r.look.mono) => {
-                let mark = if p.list.is_some() { "• " } else { "" };
-                add(format!("{mark}{}", layout::text_of(&p)), p.areas.clone(), p.role != Role::Body, false);
+                // Words that stand far apart in a line, like the heads of a table without lines.
+                let in_columns = p.runs.iter().any(|r| r.what == Inline::Tab);
+                let mark = match (&p.list, &p.marker) {
+                    (Some(_), Some(Marker::Number { counting: Counting::Digits, value, before, after })) => format!("{before}{value}{after} "),
+                    (Some(_), _) => "• ".to_string(),
+                    _ => String::new(),
+                };
+                add(format!("{mark}{}", layout::text_of(&p)), joined(&p.areas, p.leading), p.role != Role::Body, in_columns, Print::of(&p, &serifs));
             }
             Block::Table(t) => {
                 for row in layout::cells_of(&t) {
                     let cells: Vec<_> = row.into_iter().filter(|c| !c.is_empty()).collect();
-                    add(cells.join(" · "), vec![t.area], false, true);
+                    add(cells.join(" · "), vec![t.area], false, true, Print::default());
                 }
             }
             _ => {}
         }
     }
     for note in doc.notes {
-        add(layout::text_of(&Paragraph { runs: note, ..Paragraph::default() }), Vec::new(), false, false);
+        add(layout::text_of(&Paragraph { runs: note, ..Paragraph::default() }), Vec::new(), false, false, Print::default());
     }
     out
 }

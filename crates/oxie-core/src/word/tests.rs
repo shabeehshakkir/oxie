@@ -196,3 +196,10 @@ fn a_page_is_read_by_the_paragraph_with_its_places() {
     let area = all[1].areas[0];
     assert!(area.y < 110.0 && area.bottom() > 120.0 && area.bottom() < 150.0, "{area:?}");
 }
+
+#[test]
+fn parts_of_a_paragraph_are_one_area_unless_a_column_ends() {
+    let r = PageRect::new;
+    let parts = [r(50.0, 100.0, 200.0, 40.0), r(48.0, 141.5, 190.0, 30.0), r(300.0, 60.0, 200.0, 30.0)];
+    assert_eq!(super::joined(&parts, 12.0), [r(48.0, 100.0, 202.0, 71.5), r(300.0, 60.0, 200.0, 30.0)]);
+}
