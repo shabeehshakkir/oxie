@@ -30,6 +30,7 @@ use crate::mark_bar::{self, MarkBar};
 use crate::motion::set_shown;
 use crate::notes::{NoteRef, markup_color};
 use crate::ask_panel::AskPanel;
+use crate::translate_view::TranslationView;
 use crate::redact_panel::RedactPanel;
 use crate::organizer::{OrganizerCallbacks, PageOrganizerView};
 use crate::pdf_view::{OxiePdfView, PdfViewCallbacks, existing_note_target, write_pasteboard};
@@ -80,6 +81,10 @@ pub struct OxieWindowController {
     redact: Option<RedactPanel>,
     /// Made when it is first opened.
     ask: Option<AskPanel>,
+    translation: Option<TranslationView>,
+    /// The panel at the right shows the translation, not Ask.
+    side_translates: bool,
+    translate_popover: Option<TranslationView>,
     /// The place for it at the right edge, if this Mac can have it.
     ask_hid_sidebar: bool,
     ask_place: Option<(Retained<NSView>, Retained<NSSplitViewItem>)>,
@@ -762,6 +767,9 @@ impl OxieWindowController {
             organizer_hid_sidebar: false,
             redact: None,
             ask: None,
+            translation: None,
+            side_translates: false,
+            translate_popover: None,
             ask_place,
             ask_hid_sidebar: false,
             diff_view,
@@ -873,6 +881,9 @@ impl OxieWindowController {
             if let Some(panel) = &self.ask {
                 panel.pages_read();
             }
+            if let Some(panel) = &self.translation {
+                panel.pages_ready(&ready_pages);
+            }
             self.pdf_view.fulfill_pending_understand(&ready_pages);
         }
         self.pdf_view.show_preview();
@@ -932,6 +943,9 @@ impl OxieWindowController {
     }
 
     pub fn refresh_status(&self) {
+        if let Some(panel) = &self.translation {
+            panel.page_shown();
+        }
         self.watch_page(self.window.isMainWindow());
         let (
             active_page,
@@ -1318,32 +1332,68 @@ impl OxieWindowController {
 
     /// Slide the Ask panel in at the right, or out again.
     pub fn toggle_ask(&mut self) {
-        let open = !self.ask_is_open();
-        self.set_ask_open(open);
+        self.toggle_side(false);
     }
 
-    fn ask_is_open(&self) -> bool {
+    /// The same for the translation of the page, which takes the place of Ask.
+    pub fn toggle_translation(&mut self) {
+        self.toggle_side(true);
+    }
+
+    fn toggle_side(&mut self, translates: bool) {
+        let open = !self.side_is_open() || self.side_translates != translates;
+        self.set_side_open(open, translates);
+    }
+
+    /// Show the translation of the selected text beside it.
+    pub fn translate_selection(&mut self) {
+        let Some((text, at)) = self.pdf_view.selection_place() else { return };
+        let mtm = MainThreadMarker::from(&*self.window);
+        let popover = self
+            .translate_popover
+            .get_or_insert_with(|| TranslationView::in_popover(mtm, self.state.clone(), self.pdf_view.clone()));
+        popover.show_text(&text, at);
+    }
+
+    fn side_is_open(&self) -> bool {
         self.ask_place.as_ref().is_some_and(|(_, item)| !item.isCollapsed())
     }
 
-    fn set_ask_open(&mut self, open: bool) {
-        if open == self.ask_is_open() {
+    fn set_side_open(&mut self, open: bool, translates: bool) {
+        if !open && !self.side_is_open() {
             return;
+        }
+        if open {
+            self.stop_asking();
+            self.side_translates = translates;
         }
         if open {
             self.close_redact_panel();
             self.set_organizer_open(false);
         }
         let Some((place, item)) = &self.ask_place else { return };
-        if self.ask.is_none() {
-            let mtm = MainThreadMarker::from(&*self.window);
-            let panel = AskPanel::new(mtm, self.state.clone(), self.pdf_view.clone());
-            panel.view.setFrame(place.bounds());
-            panel.view.setAutoresizingMask(
+        let mtm = MainThreadMarker::from(&*self.window);
+        let put = |view: &NSView| {
+            view.setFrame(place.bounds());
+            view.setAutoresizingMask(
                 NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
             );
-            place.addSubview(&panel.view);
+            place.addSubview(view);
+        };
+        if self.side_translates && self.translation.is_none() {
+            let panel = TranslationView::new(mtm, self.state.clone(), self.pdf_view.clone());
+            put(&panel.view);
+            self.translation = Some(panel);
+        } else if !self.side_translates && self.ask.is_none() {
+            let panel = AskPanel::new(mtm, self.state.clone(), self.pdf_view.clone());
+            put(&panel.view);
             self.ask = Some(panel);
+        }
+        if let Some(panel) = &self.ask {
+            panel.view.setHidden(self.side_translates);
+        }
+        if let Some(panel) = &self.translation {
+            panel.view.setHidden(!self.side_translates);
         }
         // In a small window the page would be squeezed between the two.
         const ROOM_FOR_BOTH: f64 = 1020.0;
@@ -1355,18 +1405,26 @@ impl OxieWindowController {
                 sidebar.animator().setCollapsed(false);
             }
         }
-        if let Some(panel) = &self.ask {
+        if item.isCollapsed() == open {
             item.animator().setCollapsed(!open);
-            if open {
+        }
+        if !open {
+            self.stop_asking();
+        } else if self.side_translates {
+            if let Some(panel) = &self.translation {
                 panel.begin();
-            } else {
-                panel.end();
             }
+        } else if let Some(panel) = &self.ask {
+            panel.begin();
         }
     }
 
+    /// Stop answers and translations.
     pub fn stop_asking(&self) {
         if let Some(panel) = &self.ask {
+            panel.end();
+        }
+        if let Some(panel) = &self.translation {
             panel.end();
         }
     }

@@ -14,6 +14,7 @@ use oxie_core::{
     SaveOutcome, TileKey, TileRenderRequest,
 };
 use oxie_core::preview::{Spot, meant_by, preview_area};
+use oxie_core::word::PageParagraph;
 use parking_lot::{Condvar, Mutex};
 
 use crate::speed;
@@ -45,6 +46,7 @@ pub enum JobKey {
     Links(DocumentId, PageIndex),
     Markups(DocumentId, PageIndex),
     FormLayout(DocumentId, PageIndex),
+    Paragraphs(DocumentId, PageIndex),
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +96,11 @@ pub enum SchedulerRequest {
         page: PageIndex,
         page_text: Option<PageText>,
     },
+    ExtractParagraphs {
+        doc_id: DocumentId,
+        page: PageIndex,
+        page_text: Option<PageText>,
+    },
     ApplyCommand(DocumentCommand),
     Undo,
     Redo,
@@ -111,6 +118,7 @@ impl SchedulerRequest {
             Self::ExtractLinks { doc_id, page } => JobKey::Links(doc_id, page),
             Self::ExtractMarkups { doc_id, page } => JobKey::Markups(doc_id, page),
             Self::ExtractFormLayout { doc_id, page, .. } => JobKey::FormLayout(doc_id, page),
+            Self::ExtractParagraphs { doc_id, page, .. } => JobKey::Paragraphs(doc_id, page),
             Self::ApplyCommand(_) | Self::Undo | Self::Redo | Self::Save(_) => {
                 JobKey::Mutation(0)
             }
@@ -131,7 +139,9 @@ impl SchedulerRequest {
             Self::RenderThumbnail { .. } => JobPriority::Thumbnail,
             Self::ExtractText { priority, .. } => priority,
             Self::ExtractLinks { .. } | Self::ExtractMarkups { .. } => JobPriority::LinksExtract,
-            Self::ExtractFormLayout { .. } | Self::RenderPreview { .. } => JobPriority::VisibleText,
+            Self::ExtractFormLayout { .. } | Self::ExtractParagraphs { .. } | Self::RenderPreview { .. } => {
+                JobPriority::VisibleText
+            }
             Self::ApplyCommand(_) | Self::Undo | Self::Redo | Self::Save(_) => {
                 JobPriority::Mutation
             }
@@ -187,6 +197,10 @@ pub enum SchedulerEvent {
         doc_id: DocumentId,
         page: PageIndex,
         markups: Vec<PageMarkup>,
+    },
+    ParagraphsReady {
+        page: PageIndex,
+        paragraphs: Vec<PageParagraph>,
     },
     FormLayoutReady {
         doc_id: DocumentId,
@@ -746,6 +760,11 @@ fn worker_loop(
                         message: e.to_string(),
                     }),
                 }
+            }
+            SchedulerRequest::ExtractParagraphs { page, page_text, .. } => {
+                // A page that cannot be read has none.
+                let paragraphs = session.extract_paragraphs(page, page_text.as_ref()).unwrap_or_default();
+                Some(SchedulerEvent::ParagraphsReady { page, paragraphs })
             }
             SchedulerRequest::ExtractFormLayout {
                 doc_id,

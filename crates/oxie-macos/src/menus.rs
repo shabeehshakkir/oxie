@@ -490,6 +490,7 @@ fn add_document_tools(mtm: MainThreadMarker, menu: &NSMenu) {
     if crate::ask::may_work() {
         let ask = add_icon_item(mtm, menu, "Ask This PDF", "sparkles", sel!(askThisPdf:));
         set_shortcut(&ask, "a", NSEventModifierFlags::Option);
+        add_icon_item(mtm, menu, "Translate Page", "translate", sel!(translatePage:));
     }
     let ocr = add_icon_item(mtm, menu, "Recognize Text…", "text.viewfinder", sel!(toolsRecognizeOcr:));
     set_shortcut(&ocr, "o", NSEventModifierFlags::Shift);

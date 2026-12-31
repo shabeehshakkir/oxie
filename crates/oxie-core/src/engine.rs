@@ -14,6 +14,7 @@ use crate::form::{CheckStyle, PageFormLayout};
 use crate::geometry::{PagePoint, PageRect, PixelSize};
 use crate::signature::SignatureArt;
 use crate::shape::Shape;
+use crate::word::PageParagraph;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -446,6 +447,11 @@ pub trait PdfDocumentSession: Send {
     }
 
     /// Analyze interactive AcroForm widgets plus flat tables, checkboxes, and blank lines.
+    /// The paragraphs of a page. `text` is what was recognized if the page is a picture.
+    fn extract_paragraphs(&self, _page: PageIndex, _text: Option<&PageText>) -> Result<Vec<PageParagraph>, EngineError> {
+        Ok(Vec::new())
+    }
+
     fn extract_page_form_layout(
         &self,
         page: PageIndex,

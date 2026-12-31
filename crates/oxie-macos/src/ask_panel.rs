@@ -633,7 +633,7 @@ fn styled(text: &str, links: &[(Range<usize>, u32)]) -> Retained<NSMutableAttrib
     out
 }
 
-fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
+pub fn rect(x: f64, y: f64, w: f64, h: f64) -> NSRect {
     NSRect::new(NSPoint::new(x, y), NSSize::new(w.max(1.0), h.max(1.0)))
 }
 
@@ -649,7 +649,7 @@ fn filled_box(mtm: MainThreadMarker, fill: &NSColor, radius: f64) -> Retained<NS
     b
 }
 
-fn icon_button(
+pub fn icon_button(
     mtm: MainThreadMarker,
     symbol: &str,
     name: &str,

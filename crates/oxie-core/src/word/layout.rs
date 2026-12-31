@@ -1141,6 +1141,7 @@ impl Flow {
         p.leading = if n > 1 { ((last.base - first.base) / (n - 1) as f32).max(size) } else { size * 1.2 };
         let is_code = lines.iter().all(Line::is_code);
         let area = lines.iter().map(|l| l.rect).reduce(PageRect::union).unwrap_or(first.rect);
+        p.areas = vec![area];
         p.shade = shade_behind(&page.source, area);
         p.right_to_left = read::runs_right_to_left(lines.iter().flat_map(Line::letters));
         let text = first.text();
@@ -1358,6 +1359,7 @@ impl Flow {
         let last = self.doc.sections.iter_mut().rev().find_map(|s| s.blocks.last_mut());
         if let Some(Block::Paragraph(last)) = last {
             last.runs = to;
+            last.areas.extend(&next.areas);
             last.anchors.extend(anchors);
             last.space_after = -(d.room.max(0.0) + 1.0);
         }
@@ -1676,6 +1678,7 @@ fn join_neighbors(blocks: &mut Vec<Block>, at: usize) {
             _ => {}
         }
         a.runs.extend(b.runs);
+        a.areas.extend(b.areas);
         a.anchors.extend(b.anchors);
     }
 }

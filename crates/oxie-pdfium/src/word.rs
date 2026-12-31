@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_ulong, c_void};
 
-use oxie_core::word::{Face, Glyph, Picture as PagePicture, Shape, ShapeKind, TextMark, WordPage, area_of_picture, encode_png, picture_areas, tables_on};
-use oxie_core::{EngineError, ExtractedTable, MarkupKind, NoteKind, PageFrame, PageIndex, PageRect, PageSize, PageText};
+use oxie_core::word::{Face, Glyph, Picture as PagePicture, Shape, ShapeKind, TextMark, WordPage, area_of_picture, encode_png, picture_areas};
+use oxie_core::{EngineError, MarkupKind, NoteKind, PageFrame, PageIndex, PageRect, PageSize, PageText};
 
 use crate::bindings::*;
 use crate::picture::Picture;
@@ -104,15 +104,15 @@ impl<'a> FlatCopy<'a> {
     }
 }
 
-/// The tables on a page. `text` is what was recognized if the page is a picture.
-pub fn read_tables(lib: &PdfiumLib, doc: FPDF_DOCUMENT, index: PageIndex, size: PageSize, text: Option<&PageText>) -> Vec<ExtractedTable> {
+/// The letters and shapes on a page. `text` is what was recognized if the page is a picture.
+pub fn read_page(lib: &PdfiumLib, doc: FPDF_DOCUMENT, index: PageIndex, size: PageSize, text: Option<&PageText>) -> WordPage {
     let mut out = WordPage { size, ..WordPage::default() };
     {
         let _guard = lib.api_lock.lock();
         // SAFETY: The page is closed below, and everything read from it before that.
         let page = unsafe { (lib.fns.FPDF_LoadPage)(doc, index.0 as i32) };
         if page.is_null() {
-            return Vec::new();
+            return out;
         }
         let frame = page_frame(lib, page, size);
         match text.filter(|t| t.from_ocr) {
@@ -124,7 +124,7 @@ pub fn read_tables(lib: &PdfiumLib, doc: FPDF_DOCUMENT, index: PageIndex, size: 
         read_shapes(lib, &objects, IDENTITY, &frame, 0, &mut out.shapes);
         unsafe { (lib.fns.FPDF_ClosePage)(page) };
     }
-    tables_on(out)
+    out
 }
 
 /// Draw annotations and fields into the page. Marks on text are kept as such, and comments are

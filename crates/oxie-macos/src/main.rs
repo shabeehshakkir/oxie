@@ -64,6 +64,8 @@ mod toolbar;
 mod tools;
 mod spotlight;
 mod power;
+mod translate;
+mod translate_view;
 mod understand_popover;
 mod updates;
 mod welcome;

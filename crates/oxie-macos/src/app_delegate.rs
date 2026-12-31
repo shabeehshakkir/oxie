@@ -621,6 +621,20 @@ define_class!(
             }
         }
 
+        #[unsafe(method(translatePage:))]
+        fn action_translate_page(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                c.borrow_mut().toggle_translation();
+            }
+        }
+
+        #[unsafe(method(translateSelection:))]
+        fn action_translate_selection(&self, _sender: Option<&AnyObject>) {
+            if let Some(c) = self.active_controller() {
+                c.borrow_mut().translate_selection();
+            }
+        }
+
         #[unsafe(method(toolsRedactText:))]
         fn action_tools_redact(&self, _sender: Option<&AnyObject>) {
             if let Some(c) = self.active_controller() {

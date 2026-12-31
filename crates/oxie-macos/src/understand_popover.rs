@@ -473,7 +473,7 @@ impl UnderstandPopover {
     }
 }
 
-fn clamp_anchor_rect(rect: NSRect, bounds: NSRect) -> NSRect {
+pub fn clamp_anchor_rect(rect: NSRect, bounds: NSRect) -> NSRect {
     let min_x = bounds.origin.x + 4.0;
     let min_y = bounds.origin.y + 4.0;
     let max_x = (bounds.origin.x + bounds.size.width - 4.0).max(min_x + 4.0);

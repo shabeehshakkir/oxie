@@ -108,6 +108,50 @@ pub fn tables_on(mut page: WordPage) -> Vec<ExtractedTable> {
     tables.filter(|t| t.rows.len() > 1 && t.widths.len() > 1).map(|t| ExtractedTable { bounds: t.area, rows: layout::cells_of(&t) }).collect()
 }
 
+/// A paragraph as it is read on a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageParagraph {
+    pub text: String,
+    pub areas: Vec<PageRect>,
+    pub heading: bool,
+    pub in_table: bool,
+}
+
+/// The paragraphs on a page in reading order. A row of a table counts as one. Formulas, code and
+/// what is only numbers are left out.
+pub fn paragraphs_on(mut page: WordPage) -> Vec<PageParagraph> {
+    let picture = |area| Picture { area, data: Vec::new(), is_jpeg: false };
+    page.pictures = picture_areas(&page).into_iter().map(picture).collect();
+    let doc = layout::compose(vec![page], &[]);
+    let mut out = Vec::new();
+    let mut add = |text: String, areas: Vec<PageRect>, heading: bool, in_table: bool| {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let has_words = text.split(|c: char| !c.is_alphabetic()).any(|w| w.chars().count() > 2 || w.chars().any(|c| c as u32 > 0x2E7F));
+        if has_words {
+            out.push(PageParagraph { text, areas, heading, in_table });
+        }
+    };
+    for block in doc.sections.into_iter().flat_map(|s| s.blocks) {
+        match block {
+            Block::Paragraph(p) if !p.runs.iter().all(|r| r.look.mono) => {
+                let mark = if p.list.is_some() { "• " } else { "" };
+                add(format!("{mark}{}", layout::text_of(&p)), p.areas.clone(), p.role != Role::Body, false);
+            }
+            Block::Table(t) => {
+                for row in layout::cells_of(&t) {
+                    let cells: Vec<_> = row.into_iter().filter(|c| !c.is_empty()).collect();
+                    add(cells.join(" · "), vec![t.area], false, true);
+                }
+            }
+            _ => {}
+        }
+    }
+    for note in doc.notes {
+        add(layout::text_of(&Paragraph { runs: note, ..Paragraph::default() }), Vec::new(), false, false);
+    }
+    out
+}
+
 /// How letters look. Runs of text with the same look are written together.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Look {
@@ -204,6 +248,8 @@ pub(crate) struct Paragraph {
     pub line_below: bool,
     pub page_break: bool,
     pub right_to_left: bool,
+    /// Where it is on its page, in each column that it goes through.
+    pub areas: Vec<PageRect>,
     /// Pages that begin here, for links that lead to them.
     pub anchors: Vec<u32>,
 }

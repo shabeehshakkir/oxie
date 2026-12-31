@@ -25,6 +25,7 @@ use oxie_core::{
     paper_size_name, plan_tiles, rotate_page_rect, unrotate_page_point,
 };
 use oxie_core::preview::{Spot, meant_by};
+use oxie_core::word::PageParagraph;
 use oxie_pdfium::PdfiumEngine;
 use oxie_sign::SignatureReport;
 use oxie_renderer::{FrameScene, MetalRenderer, OverlayQuad, PageCard, TileDraw};
@@ -356,6 +357,10 @@ pub struct DocumentTabState {
     pub form_requested: HashSet<PageIndex>,
     /// Pages that were edited since their layout was read.
     stale_layouts: HashSet<PageIndex>,
+    /// Paragraphs of pages that were translated. `None` while a page is read.
+    paragraphs: HashMap<PageIndex, Option<Rc<Vec<PageParagraph>>>>,
+    /// Where the paragraph is that was clicked in the translation.
+    pub shown_areas: Option<(PageIndex, Vec<PageRect>)>,
     /// The field, button or link that is being changed, which is drawn by its tool.
     pub picked_control: Option<(PageIndex, u32)>,
     pub form_has_text: HashSet<PageIndex>,
@@ -546,6 +551,8 @@ impl DocumentTabState {
             after_save: AfterSave::Stay,
             form_requested: HashSet::new(),
             stale_layouts: HashSet::new(),
+            paragraphs: HashMap::new(),
+            shown_areas: None,
             picked_control: None,
             form_has_text: HashSet::new(),
             ocr_pages: HashSet::new(),
@@ -1160,6 +1167,23 @@ impl DocumentTabState {
         self.search_index.close_old_pages();
     }
 
+    /// The paragraphs of a page. They are read first if they are not known yet, and then the page
+    /// is in `text_pages_ready`.
+    pub fn paragraphs_of(&mut self, page: PageIndex) -> Option<Rc<Vec<PageParagraph>>> {
+        if let Some(known) = self.paragraphs.get(&page) {
+            return known.clone();
+        }
+        if !self.search_index.has_page(page) || self.pending_text_refresh.contains(&page) {
+            // A scan has to be recognized before.
+            self.ensure_page_text_priority(page);
+            return None;
+        }
+        self.paragraphs.insert(page, None);
+        let page_text = self.search_index.page_text(page).cloned();
+        self.scheduler.submit(SchedulerRequest::ExtractParagraphs { doc_id: self.doc_id, page, page_text });
+        None
+    }
+
     pub fn ensure_page_text_priority(&mut self, page: PageIndex) {
         if !self.search_index.has_page(page) {
             self.scheduler.submit(SchedulerRequest::ExtractText {
@@ -1415,6 +1439,13 @@ impl DocumentTabState {
                     }
                     self.continue_markup_scan(page);
                 }
+                SchedulerEvent::ParagraphsReady { page, paragraphs } => {
+                    // Not if the page has changed since it was asked for.
+                    if let Some(place) = self.paragraphs.get_mut(&page) {
+                        *place = Some(Rc::new(paragraphs));
+                        self.text_pages_ready.push(page);
+                    }
+                }
                 SchedulerEvent::FormLayoutReady { page, mut layout, .. } => {
                     match layout.scan_px_per_pt {
                         Some(d) => self.scan_resolution.insert(page, d),
@@ -1473,6 +1504,8 @@ impl DocumentTabState {
                                 self.form_layouts.remove(&page);
                             }
                             self.stale_layouts.insert(page);
+                            self.paragraphs.remove(&page);
+                            self.shown_areas = None;
                             self.links_requested.remove(&page);
                             self.form_requested.remove(&page);
                             self.form_has_text.remove(&page);
@@ -1504,6 +1537,8 @@ impl DocumentTabState {
                             self.links_requested.clear();
                             self.form_layouts.clear();
                             self.stale_layouts.clear();
+                            self.paragraphs.clear();
+                            self.shown_areas = None;
                             self.form_requested.clear();
                             self.form_has_text.clear();
                             self.ocr_pages.clear();
@@ -2051,6 +2086,16 @@ impl DocumentTabState {
             for r in &m.rects {
                 let rr = rotate_page_rect(*r, orig, self.rotation);
                 push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, color, 2.0);
+            }
+        }
+
+        if let Some((page, areas)) = &self.shown_areas
+            && let Some(page_layout) = self.layout.page(*page)
+            && let Some(orig) = self.page_sizes.get(page.as_usize()).copied()
+        {
+            for area in areas {
+                let rr = rotate_page_rect(*area, orig, self.rotation);
+                push_page_overlay(&mut scene.overlays, vp, page_layout.rect, rr, [0.0, 0.38, 1.0, 0.14], 3.0);
             }
         }
 

@@ -184,3 +184,15 @@ fn an_empty_page_still_makes_a_document() {
     assert!(body(vec![Sheet::new()]).contains("<w:sectPr"));
     assert!(!build_word("Test", None, Vec::new(), &[]).is_empty());
 }
+
+#[test]
+fn a_page_is_read_by_the_paragraph_with_its_places() {
+    let mut s = Sheet::new();
+    s.put(72.0, 80.0, 16.0, 1, "A Heading").text(72.0, 110.0, LINE).text(72.0, 124.0, "and the end of it.");
+    s.text(72.0, 160.0, "Another one that is short.").text(300.0, 780.0, "12");
+    let all = paragraphs_on(s.0);
+    let texts: Vec<_> = all.iter().map(|p| p.text.as_str()).collect();
+    assert_eq!(texts, ["A Heading", &format!("{LINE} and the end of it."), "Another one that is short."]);
+    let area = all[1].areas[0];
+    assert!(area.y < 110.0 && area.bottom() > 120.0 && area.bottom() < 150.0, "{area:?}");
+}

@@ -41,21 +41,26 @@ thread_local! {
     static LISTENER: RefCell<Option<(u64, std::rc::Rc<Listener>)>> = const { RefCell::new(None) };
 }
 
+/// A function of the Swift library, which is loaded with the first one and stays.
+pub fn find(name: &CStr) -> Option<*mut libc::c_void> {
+    let folder = PathBuf::from(NSBundle::mainBundle().privateFrameworksPath()?.to_string());
+    let file = CString::new(folder.join("libOxieAsk.dylib").as_os_str().as_bytes()).ok()?;
+    // SAFETY: The library is part of the app. Loading it again gives the same one.
+    let f = unsafe {
+        let library = libc::dlopen(file.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+        if library.is_null() {
+            return None;
+        }
+        libc::dlsym(library, name.as_ptr())
+    };
+    (!f.is_null()).then_some(f)
+}
+
 fn helper() -> Option<&'static Helper> {
     static HELPER: OnceLock<Option<Helper>> = OnceLock::new();
     let load = || {
-        let folder = PathBuf::from(NSBundle::mainBundle().privateFrameworksPath()?.to_string());
-        let file = CString::new(folder.join("libOxieAsk.dylib").as_os_str().as_bytes()).ok()?;
-        // SAFETY: The library is part of the app, stays loaded, and its functions have these types.
+        // SAFETY: The functions have these types.
         unsafe {
-            let library = libc::dlopen(file.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-            if library.is_null() {
-                return None;
-            }
-            let find = |name: &CStr| {
-                let f = libc::dlsym(library, name.as_ptr());
-                (!f.is_null()).then_some(f)
-            };
             Some(Helper {
                 status: std::mem::transmute::<*mut libc::c_void, extern "C" fn() -> i32>(find(c"oxie_ask_status")?),
                 ask: std::mem::transmute::<

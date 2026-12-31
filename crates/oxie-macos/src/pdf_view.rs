@@ -610,6 +610,10 @@ define_class!(
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
             self.ivars().preview.close();
+            let shown = self.ivars().state.borrow().as_ref().and_then(|rc| rc.borrow_mut().shown_areas.take());
+            if shown.is_some() {
+                self.render_now();
+            }
             let was_editing = self.ivars().active_editor.borrow().is_some();
             self.commit_inline_editor(true);
             if self.ivars().placement.borrow().is_some() {
@@ -1274,6 +1278,9 @@ define_class!(
                         format!("Look Up \"{short}\"")
                     };
                     add(&label, sel!(lookupSelection:));
+                    if crate::ask::may_work() {
+                        add("Translate", sel!(translateSelection:));
+                    }
                     let hl_label = format!("Highlight ({})", active_color.label());
                     add(&hl_label, sel!(quickHighlight:));
 
@@ -2343,6 +2350,16 @@ impl OxiePdfView {
             let live_pt = self.live_or_last_point();
             self.trigger_understand_at(live_pt, true, LookupMode::Annotate);
         }
+    }
+
+    /// The selected text, and where it begins in this view.
+    pub fn selection_place(&self) -> Option<(String, NSRect)> {
+        let rc = self.ivars().state.borrow().clone()?;
+        let st = rc.borrow();
+        let (page, rects, _) = st.selection_snapshot()?;
+        let start = rects.first().and_then(|r| st.page_rect_to_screen(page, *r)).map(screen_arr_to_rect);
+        let anchor = start.unwrap_or_else(|| point_anchor(self.ivars().last_click_pt.get()));
+        Some((st.selected_clean_text()?, crate::understand_popover::clamp_anchor_rect(anchor, self.bounds())))
     }
 
     fn open_existing_highlight_at(&self, loc: ViewportPoint) {

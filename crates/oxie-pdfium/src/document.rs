@@ -815,6 +815,11 @@ impl PdfDocumentSession for PdfiumDocumentSession {
         markup::extract_page_markups(&self.lib, self.doc, page, size)
     }
 
+    fn extract_paragraphs(&self, page: PageIndex, text: Option<&PageText>) -> Result<Vec<word::PageParagraph>, EngineError> {
+        let size = self.page_sizes.get(page.as_usize()).copied().ok_or(EngineError::PageOutOfRange(page.0))?;
+        Ok(word::paragraphs_on(crate::word::read_page(&self.lib, self.doc, page, size, text)))
+    }
+
     fn extract_page_form_layout(
         &self,
         page: PageIndex,
@@ -828,7 +833,7 @@ impl PdfDocumentSession for PdfiumDocumentSession {
         let mut layout =
             form::extract_page_form_layout(&self.lib, self.doc, self.form_handle, page, size, page_text)?;
         self.describe_buttons(page, &mut layout);
-        layout.tables = crate::word::read_tables(&self.lib, self.doc, page, size, page_text);
+        layout.tables = word::tables_on(crate::word::read_page(&self.lib, self.doc, page, size, page_text));
         Ok(layout)
     }
 
